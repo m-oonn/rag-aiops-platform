@@ -72,6 +72,48 @@ def test_watch_binds_run_before_planning_and_preserves_review_draft(store, monke
         assert (row.diagnosis_status, row.diagnosis_report) == ("completed", "approved report")
 
 
+@pytest.mark.asyncio
+async def test_watch_binding_failure_closes_the_diagnosis_before_publishing_result(store, monkeypatch):
+    from src.agent.aiops.graph import AIOpsService
+    import src.agent.aiops as package
+
+    incident(store)
+    service = AIOpsService()
+    start_graph = AsyncMock()
+    monkeypatch.setattr(service, "_persistent_graph", start_graph)
+    monkeypatch.setattr(package, "aiops_service", service)
+    session_calls = 0
+
+    def session_with_binding_failure():
+        nonlocal session_calls
+        session_calls += 1
+        session = store()
+        if session_calls == 2:
+            def fail_commit():
+                raise OSError("link temporarily unavailable")
+            session.commit = fail_commit
+        return session
+
+    monkeypatch.setattr(monitor, "SessionLocal", session_with_binding_failure)
+    await monitor._diagnose_incident("watch-case", "mall", asyncio.Semaphore(1))
+    start_graph.assert_not_awaited()
+    with store() as db:
+        row = db.query(OpsWatchIncident).one()
+        run = run_store.get_run(row.diagnosis_thread_id)
+        assert run.status == row.diagnosis_status == "failed"
+        assert run.report == row.diagnosis_report
+
+
+@pytest.mark.parametrize("invalid_value", [None, 10 ** 400])
+def test_watch_prompt_does_not_assert_prometheus_failure_for_unreadable_samples(invalid_value):
+    now = datetime.now(timezone.utc).isoformat()
+    prompt = monitor._diagnosis_prompt("legacy", "mall", now, {"trigger_samples": [
+        {"observed_at": now, "samples": [{"value": invalid_value, "sample_time": now}]}
+    ]})
+    assert "up 值为 0" not in prompt
+    assert "触发样本缺失或不可读取" in prompt
+
+
 def test_admin_reads_only_linked_system_run(store, client, test_user, auth_headers, db, monkeypatch):
     from src.api.routers import aiops
     monkeypatch.setattr(aiops.aiops_service, "run_details", AsyncMock(return_value={}))
@@ -107,10 +149,13 @@ def test_report_review_endpoint_keeps_review_and_terminal_separate(store, client
     monkeypatch.setattr(aiops.aiops_service, "resume", resume)
     root = "/api/v1/aiops/runs/system-run"
     assert client.post(root + "/continue", headers=auth_headers).status_code == 409
-    response = client.post(root + "/review", json={"action": "approve"}, headers=auth_headers)
+    revision = run_store._utc_iso(run_store.get_run("system-run").updated_at)
+    body = {"action": "approve", "expected_updated_at": revision}
+    response = client.post(root + "/review", json=body, headers=auth_headers)
     assert response.status_code == 200 and '"complete"' in response.text
-    assert decisions == [{"action": "approve", "instruction": None, "reviewer_id": test_user.id}]
-    assert client.post(root + "/review", json={"action": "approve"}, headers=auth_headers).status_code == 409
+    assert decisions == [{"action": "approve", "instruction": None, "reviewer_id": test_user.id,
+                          "expected_updated_at": revision, "expected_status": run_store.STATUS_PENDING_REVIEW}]
+    assert client.post(root + "/review", json=body, headers=auth_headers).status_code == 409
     with store() as session:
         assert session.query(OpsWatchIncident).one().diagnosis_report == "approved"
 

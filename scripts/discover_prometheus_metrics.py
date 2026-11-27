@@ -73,14 +73,14 @@ def _suggest_templates(cpu_names: set, mem_names: set, label_key: str) -> list:
 
     if "container_cpu_usage_seconds_total" in cpu_names:
         suggestions.append(
-            'PROMETHEUS_CPU_PROMQL=100 * sum(rate(container_cpu_usage_seconds_total'
-            f'{{{sel},container!="",container!="POD"}}[5m])) / sum(container_spec_cpu_quota'
+            'PROMETHEUS_CPU_PROMQL=100 * sum by (instance,pod,container)(rate(container_cpu_usage_seconds_total'
+            f'{{{sel},container!="",container!="POD"}}[5m])) / sum by (instance,pod,container)(container_spec_cpu_quota'
             f'{{{sel},container!=""}} / container_spec_cpu_period{{{sel},container!=""}})')
     elif "process_cpu_usage" in cpu_names:
-        suggestions.append(f'PROMETHEUS_CPU_PROMQL=100 * avg(process_cpu_usage{{{sel}}})')
+        suggestions.append(f'PROMETHEUS_CPU_PROMQL=100 * process_cpu_usage{{{sel}}}')
     elif "node_cpu_seconds_total" in cpu_names:
         suggestions.append(
-            f'PROMETHEUS_CPU_PROMQL=100 - avg(rate(node_cpu_seconds_total{{mode="idle",'
+            f'PROMETHEUS_CPU_PROMQL=100 - avg by (instance)(rate(node_cpu_seconds_total{{mode="idle",'
             f' {sel}}}[5m])) * 100')
     else:
         suggestions.append("# CPU: 未能识别指标族,请从上面的 CPU 候选中挑一个,"
@@ -88,13 +88,13 @@ def _suggest_templates(cpu_names: set, mem_names: set, label_key: str) -> list:
 
     if {"container_memory_working_set_bytes", "container_spec_memory_limit_bytes"} <= mem_names:
         suggestions.append(
-            f'PROMETHEUS_MEMORY_PROMQL=100 * sum(container_memory_working_set_bytes'
-            f'{{{sel},container!=""}}) / sum(container_spec_memory_limit_bytes'
+            f'PROMETHEUS_MEMORY_PROMQL=100 * sum by (instance,pod,container)(container_memory_working_set_bytes'
+            f'{{{sel},container!=""}}) / sum by (instance,pod,container)(container_spec_memory_limit_bytes'
             f'{{{sel},container!=""}})')
     elif {"jvm_memory_used_bytes", "jvm_memory_max_bytes"} <= mem_names:
         suggestions.append(
-            f'PROMETHEUS_MEMORY_PROMQL=100 * sum(jvm_memory_used_bytes{{{sel},area="heap"}})'
-            f' / sum(jvm_memory_max_bytes{{{sel},area="heap"}})')
+            f'PROMETHEUS_MEMORY_PROMQL=100 * sum by (instance,pod)(jvm_memory_used_bytes{{{sel},area="heap"}})'
+            f' / sum by (instance,pod)(jvm_memory_max_bytes{{{sel},area="heap"}})')
     elif {"node_memory_MemAvailable_bytes", "node_memory_MemTotal_bytes"} <= mem_names:
         suggestions.append(
             f'PROMETHEUS_MEMORY_PROMQL=100 * (1 - node_memory_MemAvailable_bytes{{{sel}}}'

@@ -27,6 +27,22 @@ def test_classify_rejects_mock_missing_and_stale_samples():
     assert classify_up_samples(_payload(1, now.timestamp() - 61), now, 60)[0] == "unknown"
 
 
+def test_monitor_uses_newest_timestamp_across_series(db):
+    now = datetime(2026, 11, 20, 12, tzinfo=timezone.utc)
+    payload = {
+        "data_source": "prometheus",
+        "samples": [
+            {"series_key": "mall-api|instance=a", "instance": "a",
+             "sample_time_unix": (now - timedelta(seconds=50)).timestamp(), "value": 1.0},
+            {"series_key": "mall-api|instance=b", "instance": "b",
+             "sample_time_unix": (now - timedelta(seconds=5)).timestamp(), "value": 1.0},
+        ],
+    }
+    record_observation(db, "mall-api", payload, now, 60)
+    state = db.query(OpsWatchServiceState).filter_by(service_name="mall-api").one()
+    assert state.latest_sample_at == (now - timedelta(seconds=5)).replace(tzinfo=None)
+    from src.api.routers.monitor import _watch_state
+    assert _watch_state(state, enabled=True)["latest_sample_at"] == (now - timedelta(seconds=5)).isoformat()
 def test_repeated_prometheus_sample_does_not_count_as_new_failure(db):
     now = datetime(2026, 11, 17, 12, tzinfo=timezone.utc)
     sample_time = now.timestamp()
@@ -108,13 +124,16 @@ def test_query_up_preserves_real_sample_timestamp(monkeypatch):
     calls = []
 
     class Response:
+        def __init__(self, query):
+            self.query = query
+
         def raise_for_status(self):
             pass
 
         def json(self):
             return {"status": "success", "data": {"result": [{
                 "metric": {"__name__": "up", "instance": "mall-api-1", "job": "mall-api"},
-                "value": [sample_time, "0"],
+                "value": [sample_time + 30, str(sample_time) if self.query.startswith('timestamp(') else "0"],
             }]}}
 
     monkeypatch.setattr(module.settings, "MONITOR_BACKEND", "prometheus")
@@ -123,13 +142,13 @@ def test_query_up_preserves_real_sample_timestamp(monkeypatch):
 
     def fake_get(*args, **kwargs):
         calls.append(kwargs["params"].copy())
-        return Response()
+        return Response(kwargs['params']['query'])
 
     monkeypatch.setattr(module.requests, "get", fake_get)
 
     result = module.PrometheusClient().query_up("mall-api")
     assert result["data_source"] == "prometheus"
-    assert len(calls) == 1
+    assert len(calls) == 2 and calls[0]['time'] == calls[1]['time']
     assert result["samples"] == [{
         "instance": "mall-api-1", "series_key": result["samples"][0]["series_key"],
         "sample_time_unix": sample_time, "value": 0.0,

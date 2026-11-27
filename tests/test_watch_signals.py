@@ -69,3 +69,30 @@ def test_business_signal_incident_keeps_original_evidence_and_duplicates_do_not_
     second = monitor.record_observation(db, 'mall', payload, NOW + timedelta(seconds=5))
     assert second['transition'] is None
     assert db.query(OpsWatchIncident).one().status == 'open'
+
+
+def test_health_redirect_is_not_a_successful_business_response(db, monkeypatch):
+    from src.agent.aiops.watch_signals import classify_probe_check
+    monkeypatch.setattr(monitor.settings, 'OPS_WATCH_AUTO_DIAGNOSE', False)
+    config = {'kind': 'http', 'dependency': 'mall-business', 'max_elapsed_ms': 500}
+    for seconds in range(3):
+        now = NOW + timedelta(seconds=seconds)
+        raw = evidence(target_id='local', operation='dependency_probe', collected_at=now.isoformat(),
+            payload={'dependency': 'mall-business', 'tcp': 'ok', 'http': {'status': 302}, 'elapsed_ms': 20})
+        result = monitor.record_observation(db, 'mall', classify_probe_check(raw, config), now)
+    assert result['transition'] == 'opened'
+    assert db.query(OpsWatchIncident).one().status == 'open'
+
+
+@pytest.mark.parametrize('complete', [True, False])
+def test_complete_latest_desktop_snapshot_survives_truncated_older_history(complete):
+    from src.agent.aiops.watch_signals import classify_probe_check
+    snapshot = {'recorded_at': NOW.isoformat(), 'simulation': False, 'errors': [],
+                'window_complete': True, 'event_loop_lag_ms': 10}
+    tail = json.dumps(snapshot) if complete else json.dumps(snapshot)[20:]
+    raw = evidence(target_id='local', operation='text_logs', truncated=True,
+        payload={'service': 'dsh', 'path': 'fixed.json', 'lines': ['older partial row', tail]},
+        collected_at=NOW.isoformat())
+    config = {'kind': 'desktop', 'path': 'fixed.json', 'max_event_loop_lag_ms': 200}
+    status = monitor.classify_up_samples(classify_probe_check(raw, config), NOW, 120)[0]
+    assert status == ('healthy' if complete else 'unknown')

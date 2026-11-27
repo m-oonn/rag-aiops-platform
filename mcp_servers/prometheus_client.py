@@ -10,7 +10,7 @@ monitor_server 的 query_cpu_metrics / query_memory_metrics 把取数交给本�
   - 只用 requests 直连 Prometheus HTTP API(/api/v1/query_range),不引入
     prometheus-api-client 之类额外 SDK,生产部署依赖越少越省事。
   - 实例化时探活一次。连接层失败(不可达/超时)标记 available=False,后续调用由
-    monitor_server 返回"不可用"声明;查询本身报错(如 PromQL 非法)则返回空
+    monitor_server 在下次调用时重新探活，仍失败则返回"不可用"声明;查询本身报错(如 PromQL 非法)则返回空
     data_points + error —— 宁可让 Agent 看到"取数失败",也不伪造指标数据污染根因判断。
 
 由 monitor_server.py 在独立进程中 import 使用。
@@ -19,8 +19,9 @@ monitor_server 的 query_cpu_metrics / query_memory_metrics 把取数交给本�
 import hashlib
 import json
 import logging
+import math
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List
 
 import requests
@@ -83,7 +84,7 @@ def _summarize(points: List[Dict[str, Any]], threshold: float) -> Dict[str, Any]
         "alert_info": {
             "triggered": triggered,
             "threshold": threshold,
-            "message": (f"峰值 {round(peak, 2)}% 超过阈值 {threshold}%,触发告警"
+            "message": (f"峰值 {peak}% 超过阈值 {threshold}%,触发告警"
                         if triggered
                         else f"峰值 {round(peak, 2)}% 未超过阈值 {threshold}%,无告警"),
         },
@@ -120,6 +121,25 @@ def _service_regex(service_name: str) -> str:
     """
     alternatives = "|".join(_escape_metachars(c) for c in resolve_service(service_name, "monitor"))
     return f"(?:{alternatives})"
+
+
+def _render_service_promql(template: str, service_name: str) -> str:
+    """Escape literal service prefixes in both the regex and PromQL string layers."""
+    regex = _service_regex(service_name)
+
+    def replace_literal(match):
+        literal = match.group()
+        if "{service}" not in literal:
+            return literal
+        if literal[0] == "`":
+            return json.dumps(literal[1:-1].replace("{service}", regex), ensure_ascii=False)
+        escaped = json.dumps(regex, ensure_ascii=False)[1:-1]
+        if literal[0] == "'":
+            escaped = escaped.replace(r'\"', '"').replace("'", r"\'")
+        return literal.replace("{service}", escaped)
+
+    return re.sub(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`''',
+                  replace_literal, template)
 
 
 def _series_key(metric: Dict[str, Any]) -> str:
@@ -176,39 +196,54 @@ class PrometheusClient:
         if not self.available:
             return {"data_source": "unavailable", "samples": [], "error": "Prometheus is unavailable"}
 
-        selector = f'up{{instance=~"{_service_regex(service_name)}.*"}}'
+        selector = _render_service_promql('up{instance=~"{service}.*"}', service_name)
         evaluation_time = datetime.now().timestamp()
         try:
-            response = requests.get(
-                f"{self.base_url}/api/v1/query",
-                params={"query": selector, "time": evaluation_time},
-                timeout=self.timeout,
-                **_request_kwargs(),
-            )
-            response.raise_for_status()
-            body = response.json()
-            if body.get("status") != "success":
-                raise ValueError("Prometheus returned a non-success response")
-            result = body.get("data", {}).get("result", [])
-            if not isinstance(result, list):
-                raise ValueError("Prometheus returned an invalid vector result")
+            def query_vector(query):
+                response = requests.get(
+                    f"{self.base_url}/api/v1/query",
+                    params={"query": query, "time": evaluation_time},
+                    timeout=self.timeout, **_request_kwargs(),
+                )
+                response.raise_for_status()
+                body = response.json()
+                if body.get("status") != "success":
+                    raise ValueError("Prometheus returned a non-success response")
+                result = body.get("data", {}).get("result")
+                if not isinstance(result, list):
+                    raise ValueError("Prometheus returned an invalid vector result")
+                return result
+
+            result = query_vector(selector)
+            # Instant vectors use evaluation time; timestamp() exposes the actual scrape.
+            timestamps = {}
+            for series in query_vector(f'timestamp({selector})'):
+                value = series.get("value")
+                key = _series_key(series.get("metric"))
+                if not isinstance(value, list) or len(value) != 2 or key in timestamps:
+                    raise ValueError("Prometheus returned invalid scrape timestamps")
+                timestamps[key] = float(value[1])
             samples = []
             for series in result:
                 value = series.get("value")
                 if not isinstance(value, list) or len(value) != 2:
                     raise ValueError("Prometheus returned an invalid up sample")
                 try:
-                    sample_time = float(value[0])
                     sample_value = float(value[1])
                 except (TypeError, ValueError):
                     raise ValueError("Prometheus returned a non-numeric up sample") from None
                 series_key = _series_key(series.get("metric"))
+                if series_key not in timestamps:
+                    raise ValueError("Prometheus up and scrape timestamp series differ")
+                sample_time = timestamps.pop(series_key)
                 samples.append({
                     "instance": str(series.get("metric", {}).get("instance", "")),
                     "series_key": series_key,
                     "sample_time_unix": sample_time,
                     "value": sample_value,
                 })
+            if timestamps:
+                raise ValueError("Prometheus up and scrape timestamp series differ")
             return {"data_source": "prometheus", "samples": samples}
         except Exception as exc:
             self.available = False
@@ -222,7 +257,7 @@ class PrometheusClient:
                      threshold: float) -> Dict[str, Any]:
         metric_name = "cpu_usage_percent" if metric == "cpu" else "memory_usage_percent"
         interval_str = f"{interval_min}m"
-        promql = promql_template.replace("{service}", _service_regex(service_name))
+        promql = _render_service_promql(promql_template, service_name)
         logger.debug("PromQL(%s, service=%s): %s", metric, service_name, promql)
 
         def _payload(points: List[Dict[str, Any]], error: str = "") -> Dict[str, Any]:
@@ -231,6 +266,7 @@ class PrometheusClient:
             data = {"service_name": service_name, "metric_name": metric_name,
                     "scenario": "prometheus", "interval": interval_str,
                     "data_source": "unavailable" if error else "prometheus",
+                    "aggregation": "per_series",
                     "data_points": points, **_summarize(points, threshold)}
             if error:
                 data["error"] = error
@@ -252,6 +288,8 @@ class PrometheusClient:
             if body.get("status") != "success":
                 raise RuntimeError(body.get("error") or "Prometheus 返回非 success")
             points = self._to_points(body.get("data", {}).get("result", []))
+            if not points:
+                return _payload([], "Prometheus 查询未返回有效数值采样")
         except (requests.ConnectionError, requests.Timeout) as e:
             # 连接层失败 = 后端真的不可达,标记 available=False 后由 monitor_server
             # 返回"不可用"声明(不回退 mock)
@@ -269,17 +307,21 @@ class PrometheusClient:
 
     @staticmethod
     def _to_points(result: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """把 Prometheus series 拍平成 [{timestamp: HH:MM, value: float}](与 mock 同构)。
-
-        多序列(多实例/多核)时按时间戳求均值聚合。
-        """
-        buckets: Dict[int, List[float]] = {}
+        """保留每条序列的实际采样；实例均值会掩盖局部超阈值故障。"""
+        points = []
         for series in result:
+            labels = series.get("metric") or {}
+            if not isinstance(labels, dict):
+                raise ValueError("Prometheus returned invalid metric labels")
             for ts, raw in series.get("values", []) or []:
                 try:
-                    buckets.setdefault(int(float(ts)), []).append(float(raw))
-                except (TypeError, ValueError):
+                    timestamp, value = float(ts), float(raw)
+                    if not math.isfinite(timestamp) or not math.isfinite(value):
+                        continue
+                    stamp = datetime.fromtimestamp(timestamp, timezone.utc)
+                    points.append({"timestamp": stamp.isoformat().replace("+00:00", "Z"),
+                                   "sample_time_unix": timestamp,
+                                   "labels": dict(labels), "value": value})
+                except (TypeError, ValueError, OverflowError, OSError):
                     continue
-        return [{"timestamp": datetime.fromtimestamp(ts).strftime("%H:%M"),
-                 "value": round(sum(vals) / len(vals), 1)}
-                for ts, vals in sorted(buckets.items())]
+        return sorted(points, key=lambda point: (point["sample_time_unix"], json.dumps(point["labels"], sort_keys=True)))

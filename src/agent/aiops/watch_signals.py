@@ -3,6 +3,7 @@ import json
 import math
 from datetime import datetime
 
+from src.agent.aiops.observations import dependency_http_status
 from src.probe.protocol import redact
 
 
@@ -32,20 +33,26 @@ def classify_probe_check(raw: dict, check: dict) -> dict:
     if not isinstance(raw, dict) or raw.get("data_source") != "probe_target" or raw.get("platform") != "windows":
         return unknown
     body = raw.get("payload") or {}
-    if body.get("error") or raw.get("truncated"):
+    if not isinstance(body, dict) or body.get("error"):
         return unknown
     source_time = raw.get("collected_at")
     rule = redact(check)
     if check["kind"] == "http":
+        if raw.get('truncated'):
+            return unknown
         if raw.get("operation") != "dependency_probe" or body.get("dependency") != check["dependency"]:
             return unknown
-        http = body.get("http") or {}
-        status, elapsed = http.get("status"), body.get("elapsed_ms")
+        http = body.get("http")
+        if not isinstance(http, dict):
+            return unknown
+        if http.get("error") == "ProbeConfigError":
+            return {**unknown, "error": "Probe HTTP authentication configuration unavailable"}
+        status, elapsed = dependency_http_status(http), body.get("elapsed_ms")
         if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0:
             return unknown
-        if type(status) is not int and not http.get("error"):
+        if status is None and not http.get("error"):
             return unknown
-        bad = bool(http.get("error")) or not (200 <= status < 400) or elapsed > check["max_elapsed_ms"]
+        bad = bool(http.get("error")) or not (200 <= status < 300) or elapsed > check["max_elapsed_ms"]
         kind = "business_http"
         measurement = {"http_status": status, "elapsed_ms": elapsed, "http_error": bool(http.get("error"))}
     else:

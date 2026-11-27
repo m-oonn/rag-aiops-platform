@@ -43,12 +43,16 @@ from mcp_servers.prometheus_client import (
 from mcp_servers.site_probe import (
     DEFAULT_HEALTH_PATHS,
     deep_check,
+    health_endpoint_state,
+    parse_ports,
+    parse_probe_headers,
     probe_http_api,
     probe_website,
     summarize_probe,
     tcp_connect,
 )
 from src.settings import settings
+from src.probe.protocol import redact
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
@@ -76,34 +80,40 @@ def log_tool_call(func):
     def wrapper(*args, **kwargs):
         logger.info("=" * 60)
         logger.info("调用工具: %s", func.__name__)
-        logger.info("参数: %s", json.dumps(kwargs, ensure_ascii=False) if kwargs else "无")
+        logger.info("参数: %s", json.dumps(redact(kwargs), ensure_ascii=False) if kwargs else "无")
         try:
             result = func(*args, **kwargs)
             logger.info("返回: SUCCESS")
             return result
         except Exception as e:
-            logger.error("返回: ERROR - %s", e)
+            logger.error("返回: ERROR - %s", redact(str(e)))
             raise
     return wrapper
 
 
 def _parse_time(time_str: Optional[str], default_offset_hours: int = 0) -> datetime:
-    """把 "YYYY-MM-DD HH:MM:SS" 解析成 datetime;解析失败或为空则用 当前时间+偏移。"""
-    if time_str:
-        try:
-            return datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S")
-        except ValueError:
-            pass
-    return datetime.now() + timedelta(hours=default_offset_hours)
+    """解析显式时间；仅省略参数时使用相对当前时间的默认值。"""
+    if time_str is None:
+        return datetime.now() + timedelta(hours=default_offset_hours)
+    try:
+        return datetime.strptime(time_str, "%Y-%m-%d %H:%M:%S")
+    except (TypeError, ValueError):
+        raise ValueError("time must use YYYY-MM-DD HH:MM:SS") from None
 
 
 def _interval_minutes(interval: str) -> int:
     """把 "1m"/"5m"/"1h" 这种间隔字符串转成分钟数。"""
-    if interval.endswith("h"):
-        return int(interval[:-1]) * 60
-    if interval.endswith("m"):
-        return int(interval[:-1])
-    return 1
+    if isinstance(interval, str) and len(interval) > 1 and interval[-1] in {"m", "h"}:
+        value = interval[:-1]
+        if value.isdigit() and int(value) > 0:
+            return int(value) * (60 if interval[-1] == "h" else 1)
+    raise ValueError("interval must be a positive integer followed by m or h")
+
+
+def _validate_metric_window(start: datetime, end: datetime) -> None:
+    duration = end - start
+    if duration <= timedelta(0) or duration > timedelta(hours=24):
+        raise ValueError("time window must be positive and no longer than 24 hours")
 
 
 # ── 数据来源标记(2026-10-10): 消除 Mock 假数据污染根因判断 ───────────────
@@ -140,6 +150,8 @@ def _real_metric(service_name: str, metric: str, start: datetime, end: datetime,
                                    "PROMETHEUS_URL 未配置", threshold)
     client = _get_prom_client()
     if not client.available:
+        client.available = client._probe()
+    if not client.available:
         logger.warning("Prometheus 不可达(%s)", settings.PROMETHEUS_URL)
         return _unavailable_metric(service_name, metric_name, interval,
                                    f"Prometheus({settings.PROMETHEUS_URL}) 不可达", threshold)
@@ -165,6 +177,7 @@ def query_cpu_metrics(service_name: str, start_time: Optional[str] = None,
     """
     start = _parse_time(start_time, -1)
     end = _parse_time(end_time, 0)
+    _validate_metric_window(start, end)
     return _real_metric(service_name, "cpu", start, end, _interval_minutes(interval),
                         "cpu_usage_percent", interval, CPU_ALERT_THRESHOLD)
 
@@ -181,6 +194,7 @@ def query_memory_metrics(service_name: str, start_time: Optional[str] = None,
     """
     start = _parse_time(start_time, -1)
     end = _parse_time(end_time, 0)
+    _validate_metric_window(start, end)
     return _real_metric(service_name, "memory", start, end, _interval_minutes(interval),
                         "memory_usage_percent", interval, MEMORY_ALERT_THRESHOLD)
 
@@ -223,7 +237,7 @@ def check_website(url: str, timeout_s: float = 10.0, deep: bool = False) -> Dict
     payload: Dict[str, Any] = {"url": url, "timeout_s": timeout_s, "deep": deep,
                                "summary": summary, **result}
 
-    if deep and result.get("reachable") and result.get("http_status") == 200:
+    if deep and result.get("reachable") and result.get("http_status") == 200 and not result.get("body_error"):
         sub_checks, issues = deep_check(url, result, timeout_s)
         payload["sub_checks"] = sub_checks
         payload["issues"] = issues
@@ -252,23 +266,31 @@ def check_ports(host: str, ports: str = "80,443,8000,8080,3000,5000") -> Dict[st
     Returns:
         results(逐端口 open/refused/timeout)、open_ports(有监听的端口)、summary(人话结论)。
     """
-    port_list = [int(p.strip()) for p in str(ports).split(",") if p.strip().isdigit()]
+    try:
+        port_list = parse_ports(ports)
+    except ValueError as exc:
+        return {"host": host, "ports": [], "results": [], "open_ports": [],
+                "data_source": "unavailable", "error": str(exc), "summary": str(exc)}
     # 超时 4s: 部分 Windows 环境对本地关闭端口的"拒绝"回包延迟约 2s, 留足余量避免误判为超时
     results = [tcp_connect(host, p, 4.0) for p in port_list]
     open_ports = [r["port"] for r in results if r["open"]]
     refused = [r["port"] for r in results if r["status"] == "refused"]
     timeouts = [r["port"] for r in results if r["status"] == "timeout"]
+    errors = [r for r in results if r["status"] not in {"open", "refused", "timeout"}]
 
     if open_ports:
         summary = f"{host} 上 {open_ports} 端口有服务在监听。"
-    elif refused and not timeouts:
+    elif refused and not timeouts and not errors:
         summary = f"{host} 上被探测的端口均无监听(连接被拒绝), 对应服务很可能未启动。"
-    elif timeouts and not refused:
+    elif timeouts and not refused and not errors:
         summary = f"{host} 不可达(连接超时), 无法判断服务是否启动——请先确认网络与防火墙。"
     else:
         summary = f"{host} 端口探测: 拒绝 {refused}, 超时 {timeouts}。"
+    if errors:
+        summary += f" {len(errors)}个端口检查未完成，请核对主机名和网络后重试：" + "; ".join(
+            f"{r['port']}: {r.get('hint', r['status'])}" for r in errors)
     return {"host": host, "ports": port_list, "results": results,
-            "open_ports": open_ports, "summary": summary}
+            "open_ports": open_ports, "errors": errors, "summary": summary}
 
 
 @mcp.tool()
@@ -287,7 +309,8 @@ def check_service_health(base_url: str, health_path: Optional[str] = None,
         timeout_s: 超时秒数(可选, 默认 10)
 
     Returns:
-        checked(逐个端点的探测结果)、healthy(是否有端点返回 2xx)、summary(人话结论)。
+        checked(逐端点结果)、healthy、health_state(healthy/unhealthy/unknown)、summary。
+        HTTP 2xx还需有明确健康声明；HTML兜底页及无健康字段的业务JSON不能证明健康。
     """
     base = base_url.rstrip("/")
     paths = [health_path] if health_path else list(DEFAULT_HEALTH_PATHS)
@@ -295,10 +318,11 @@ def check_service_health(base_url: str, health_path: Optional[str] = None,
     for p in paths:
         path = p if str(p).startswith("/") else "/" + str(p)
         r = probe_http_api(base + path, "GET", None, timeout_s)
-        checked.append({"endpoint": base + path, **r})
-    healthy = [c for c in checked
-               if isinstance(c.get("http_status"), int) and 200 <= c["http_status"] < 300]
-    if healthy:
+        checked.append({"endpoint": base + path, **r, "health_state": health_endpoint_state(r)})
+    healthy = [c for c in checked if c["health_state"] == "healthy"]
+    unhealthy = any(c["health_state"] == "unhealthy" for c in checked)
+    state = "unhealthy" if unhealthy else "healthy" if healthy else "unknown"
+    if state == "healthy":
         h = healthy[0]
         summary = (f"服务健康检查通过: {h['endpoint']} 返回 HTTP {h['http_status']}, "
                    f"耗时 {h['response_ms']} ms。")
@@ -308,9 +332,10 @@ def check_service_health(base_url: str, health_path: Optional[str] = None,
             + (f"HTTP {c['http_status']}" if c.get("http_status") else str(c.get("error_type")))
             for c in checked
         )
-        summary = (f"未找到可用的健康检查端点({detail})。"
-                   f"注意: 没有健康端点不等于服务一定异常, 需结合业务接口判断。")
-    return {"base_url": base_url, "checked": checked, "healthy": bool(healthy), "summary": summary}
+        summary = (f"健康检查未通过({detail})，请核对失败端点和业务接口后重试。" if unhealthy else
+                   f"尚不能确认服务健康({detail})。请核对实际健康路径；HTTP可达或HTML页面不代表服务健康。")
+    return {"base_url": base_url, "checked": checked, "healthy": state == "healthy",
+            "health_state": state, "summary": summary}
 
 
 @mcp.tool()
@@ -336,22 +361,27 @@ def check_api_endpoint(url: str, method: str = "GET", payload: Optional[str] = N
         reachable、http_status、response_ms、body_snippet(响应体摘要)、
         failure_layer; 不可达时含 error_type/error_hint。
     """
-    extra = None
-    if headers:
-        try:
-            extra = json.loads(headers)
-        except Exception:
-            extra = None
+    try:
+        extra = parse_probe_headers(headers)
+    except ValueError as exc:
+        return {"url": url, "method": str(method).upper(), "data_source": "unavailable",
+                "error": str(exc), "summary": str(exc)}
     r = probe_http_api(url, method, payload, timeout_s, extra)
     code = r.get("http_status")
     if not r.get("reachable"):
         r["summary"] = f"业务接口不可达: {r.get('error_type')}({r.get('error_hint') or '无'})。"
+    elif r.get("body_error"):
+        r["summary"] = f"业务接口已响应HTTP {code}，{r['body_error']}；尚不能确认完整处理结果。"
+    elif r.get("body_truncated"):
+        r["summary"] = f"业务接口已响应HTTP {code}，仅采集前{r['body_bytes_read']}字节正文；其余处理结果未核查。"
     elif isinstance(code, int) and 200 <= code < 300:
         r["summary"] = f"业务接口正常: HTTP {code}, 耗时 {r.get('response_ms')} ms。"
     elif isinstance(code, int) and code >= 500:
         r["summary"] = f"业务接口服务端异常: HTTP {code}, 说明后台服务在运行但处理失败(需查后台日志)。"
     elif isinstance(code, int) and code >= 400:
         r["summary"] = f"业务接口返回客户端错误: HTTP {code}(请求/权限问题)。"
+    elif isinstance(code, int) and 300 <= code < 400:
+        r["summary"] = f"业务接口返回重定向: HTTP {code}，目标 {r.get('redirect_location') or '未提供'}；请核对接口地址及认证后重试。"
     else:
         r["summary"] = f"业务接口返回 HTTP {code}。"
     return {"url": url, "method": str(method).upper(), **r}

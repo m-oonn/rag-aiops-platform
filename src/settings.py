@@ -245,11 +245,11 @@ class Settings(BaseSettings):
     # CLS_BACKEND=elasticsearch)却不可达时,**一律不回退 Mock** —— 宁可如实返回
     # "数据不可用",也不拿编造的指标/日志当真实证据(实测中 Mock 日志的 OOM 堆栈
     # 曾让 Agent 编出错误根因)。
-    # PromQL 模板,{service} 为**值**占位(经 service_map 展开成候选正则);
+    # PromQL 模板,{service} 放在引号内作为值占位(经 service_map 展开、正则及字符串转义);
     # 标签键(instance/service/pod...)随监控栈而变,生产集群需按实际调整 —— 用
     # scripts/discover_prometheus_metrics.py 可自动发现指标名与服务名所在标签。
     PROMETHEUS_CPU_PROMQL: str = (
-        'clamp_min(100 - avg(rate(node_cpu_seconds_total{mode="idle", '
+        'clamp_min(100 - avg by (instance)(rate(node_cpu_seconds_total{mode="idle", '
         'instance=~"{service}.*"}[5m])) * 100, 0)'
     )
     # 内存模板同样带 {service} 过滤: 不加就变成"整机内存",会被 Agent 误当成该服务的内存

@@ -17,9 +17,15 @@ router = APIRouter()
 
 def _watch_state(state, enabled):
     now = datetime.now(timezone.utc)
-    times = [_utc_datetime(value) for value in (state.last_observed_at, state.latest_sample_at)]
-    stale = not enabled or any(value is None or not -5 <= (now - value).total_seconds()
-                              <= settings.OPS_WATCH_STALE_AFTER_SECONDS for value in times)
+    def fresh(value):
+        value = _utc_datetime(value)
+        return value is not None and -5 <= (now - value).total_seconds() <= settings.OPS_WATCH_STALE_AFTER_SECONDS
+
+    observation_fresh = enabled and fresh(state.last_observed_at)
+    stale = not observation_fresh or not fresh(state.latest_sample_at)
+    last_error = state.last_error if observation_fresh else None
+    if stale and not last_error:
+        last_error = "监察未启用或样本已过期，等待新鲜观测"
     return {
         "service_name": state.service_name,
         "status": ("alerting" if state.active_incident_id else "unknown") if stale else state.status,
@@ -30,7 +36,7 @@ def _watch_state(state, enabled):
         "latest_sample_at": _utc_iso(state.latest_sample_at),
         "last_observed_at": _utc_iso(state.last_observed_at),
         "data_source": state.data_source,
-        "last_error": ("监察未启用或样本已过期，等待新鲜观测" if stale else state.last_error),
+        "last_error": last_error,
         "active_incident_id": state.active_incident_id,
         "stale": stale,
     }
