@@ -85,3 +85,15 @@ def test_fallback_skips_failed_process_and_checks_next_registered_process():
     selected = inv._uncovered_scope_followup(current, inv.evidence_index(current))
     assert selected['check']['next_arguments'] == {
         'probe_process_snapshot': {'service': 'entry', 'sort_by': 'memory'}}
+
+
+def test_fallback_checks_next_unobserved_registered_listener():
+    current = state(('ports', {'local_port': 8310, 'listening_only': True, 'ports': []}))
+    current['investigation_tools'] = [{'name': 'probe_port_snapshot'}]
+    current['target_resolution'] = {'status': 'resolved', 'target_id': settings.PROBE_TARGET_ID,
+        'allowed_dependencies': [], 'allowed_services': ['web'],
+        'services': {'shop': {'probe_service': 'web', 'expected_ports': [8310, 8311, 8312]}}}
+    failed_attempt(current, 'probe_port_snapshot', {'local_port': 8311, 'listening_only': True})
+    selected = inv._uncovered_scope_followup(current, inv.evidence_index(current))
+    assert selected is not None
+    assert selected['check']['next_arguments'] == {'probe_port_snapshot': {'local_port': 8312, 'listening_only': True}}

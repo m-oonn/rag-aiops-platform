@@ -682,6 +682,7 @@ def download_qa_pairs(
 def get_document_chunks(
     doc_id: int,
     limit: int = 100,
+    chunk_uid: Optional[str] = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
@@ -693,7 +694,10 @@ def get_document_chunks(
     if not kb or kb.owner_id != current_user.id:
         raise HTTPException(status_code=403, detail="Not authorized")
 
-    return db.query(DocumentChunk).filter(DocumentChunk.doc_id == doc_id).limit(limit).all()
+    query = db.query(DocumentChunk).filter(DocumentChunk.doc_id == doc_id)
+    if chunk_uid is not None:
+        query = query.filter(DocumentChunk.chunk_uid == chunk_uid)
+    return query.limit(limit).all()
 
 @router.post("/documents/{doc_id}/reprocess")
 def reprocess_document(

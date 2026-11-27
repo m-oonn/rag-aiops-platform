@@ -26,6 +26,7 @@ from langgraph.types import Command, interrupt
 
 from src.agent.aiops import run_store
 from src.agent.aiops.events import (
+    completed_step_summaries,
     investigation_summary,
     make_complete_event,
     make_draft_event,
@@ -86,14 +87,15 @@ def _snapshot_payload(node_name: str, state: Dict | None) -> Dict[str, Any]:
     evidence_ids = [row["evidence_id"] for row in st.get("evidence_events", []) or []
                     if isinstance(row, dict) and row.get("evidence_id")]
     links = {"evidence_ids": evidence_ids} if evidence_ids else {}
-    if node_name == NODE_PLANNER:
+    if node_name == NODE_PLANNER or (node_name == NODE_HUMAN_REVIEW and "plan" in st):
         return {**links, "plan": list(st.get("plan", []) or []),
                 **({"plan_limits": st["plan_limits"]} if st.get("plan_limits") else {})}
-    if node_name == NODE_EXECUTOR:
+    if node_name in {NODE_EXECUTOR, NODE_TERMINAL_REVIEW}:
         past = st.get("past_steps", []) or []
         if past:
-            step, result = past[-1]
-            return {**links, "last_step": step, "result_digest": str(result)[:200], "digest_truncated": len(str(result)) > 200}
+            completed = completed_step_summaries(past)
+            return {**links, **completed[-1],
+                    **({"completed_steps": completed} if len(completed) > 1 else {})}
         return links
     if node_name == NODE_REPLANNER:
         return {
@@ -152,18 +154,36 @@ class AIOpsService:
         graph = await self._persistent_graph(self._create_strategy())
         snapshot = await graph.aget_state({'configurable': {'thread_id': thread_id}})
         values = (snapshot.values or {}) if snapshot else {}
-        return {'diagnosis': values.get('diagnosis'), 'investigation': investigation_summary(values),
-                'knowledge_references': knowledge_context(values.get('raw_evidence')),
-                'investigation_failure': values.get('investigation_failure')}
+        missing = not values and getattr(snapshot, 'created_at', None) is None
+        return {
+            'details_status': 'missing' if missing else 'available',
+            'diagnosis': values.get('diagnosis'),
+            'investigation': investigation_summary(values),
+            'knowledge_references': knowledge_context(values.get('raw_evidence')),
+            'investigation_failure': values.get('investigation_failure'),
+            'hypothesis_space': values.get('hypothesis_space', []),
+            'sidebar_branches': values.get('sidebar_branches', []),
+            'belief_history': values.get('belief_history', []),
+            'evidence_source_availability': values.get('evidence_source_availability', []),
+        }
 
     async def _persistent_graph(self, strategy: BaseReplanStrategy):
         async with self._checkpoint_lock:
             if self._persistent_checkpointer is None:
                 checkpoint_path = Path(settings.AIOPS_CHECKPOINT_DB_PATH)
                 checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-                self._persistent_context = AsyncSqliteSaver.from_conn_string(str(checkpoint_path))
-                self._persistent_checkpointer = await self._persistent_context.__aenter__()
-                await self._persistent_checkpointer.setup()
+                context = AsyncSqliteSaver.from_conn_string(str(checkpoint_path))
+                saver = await context.__aenter__()
+                try:
+                    await saver.setup()
+                except BaseException:
+                    try:
+                        await context.__aexit__(None, None, None)
+                    except Exception:
+                        logger.exception("Failed to close checkpoint connection after setup error")
+                    raise
+                self._persistent_context = context
+                self._persistent_checkpointer = saver
         return self._build_graph(strategy, checkpointer=self._persistent_checkpointer)
 
     def _build_graph(self, strategy: BaseReplanStrategy, checkpointer=None):
@@ -189,7 +209,7 @@ class AIOpsService:
                     "terminal_approval": {},
                 }
 
-            from src.agent.aiops.executor import _build_tool_map, _get_tools_cached
+            from src.agent.aiops.executor import _build_tool_map, _get_tools_cached, _TOOL_INVOKE_TIMEOUT, _tool_result_failure
             from src.agent.aiops.termcp_tools import register_shell_session
             register_shell_session(approval["shell_id"], approval["session_id"])
             tools, err = await _get_tools_cached(True)
@@ -207,16 +227,26 @@ class AIOpsService:
                 raise RuntimeError("tool_call_audit_unavailable; shell_output was not invoked")
             started = time.monotonic()
             try:
-                result = await tool.ainvoke(tool_args)
+                result = await asyncio.wait_for(tool.ainvoke(tool_args), timeout=_TOOL_INVOKE_TIMEOUT)
             except asyncio.CancelledError:
                 run_store.finish_tool_call_or_raise(call_uid, status="cancelled", reason="tool_call_cancelled",
+                    elapsed_ms=(time.monotonic() - started) * 1000)
+                raise
+            except asyncio.TimeoutError:
+                run_store.finish_tool_call_or_raise(call_uid, status="failed", reason="terminal_output_timeout",
+                    result="读取已批准命令的输出超时；请在终端核对执行结果，避免重复提交命令",
                     elapsed_ms=(time.monotonic() - started) * 1000)
                 raise
             except Exception as exc:
                 run_store.finish_tool_call_or_raise(call_uid, status="failed", reason=type(exc).__name__,
                     result={"error": type(exc).__name__}, elapsed_ms=(time.monotonic() - started) * 1000)
                 raise
-            output = str(result)
+            failure = _tool_result_failure(result, "shell_output")
+            output = json.dumps(result, ensure_ascii=False) if isinstance(result, (dict, list)) else str(result)
+            if failure:
+                run_store.finish_tool_call_or_raise(call_uid, status="failed", reason="terminal_output_unavailable",
+                    result=output, elapsed_ms=(time.monotonic() - started) * 1000)
+                raise RuntimeError("无法读取已批准命令的输出；请先在终端核对执行结果，避免重复提交命令")
             run_store.finish_tool_call_or_raise(call_uid, status="success", result=output,
                 elapsed_ms=(time.monotonic() - started) * 1000)
             raw_output = json.dumps({
@@ -358,8 +388,8 @@ class AIOpsService:
         finally:
             terminal_scope.reset(scope_token)
 
-    def _yield_pending_review(self, thread_id: str, draft: str) -> Dict[str, Any]:
-        return make_pending_review_event(thread_id, draft)
+    def _yield_pending_review(self, thread_id: str, draft: str, revision: str) -> Dict[str, Any]:
+        return make_pending_review_event(thread_id, draft, expected_updated_at=revision)
 
     def _failed_investigation(self, thread_id: str, final_state, *, managed: bool = True) -> Dict[str, Any] | None:
         values = (final_state.values or {}) if final_state else {}
@@ -368,7 +398,7 @@ class AIOpsService:
             return None
         report = values.get('response', '')
         if managed:
-            run_store.mark_failed(thread_id, failure['message'], report=report)
+            run_store.mark_failed(thread_id, failure['message'], report=report if report.strip() else None)
             self._thread_runs.pop(thread_id, None)
         clear_terminal_context(thread_id)
         return {**make_error_event(failure['message'], stage='investigation_failed'),
@@ -393,12 +423,8 @@ class AIOpsService:
         terminal_enabled = bool(terminal_enabled and settings.TERMCP_ENABLED)
         managed_run = (settings.ENABLE_HITL or settings.TERMCP_ENABLED
                        or settings.PROBE_ENABLED or persist_run)
-        if managed_run:
-            strategy = self._create_run_strategy(terminal_enabled)
-            graph = await self._persistent_graph(strategy)
-            self._thread_runs[unique_session] = (strategy, graph)
-            run_store.create_run(unique_session, user_id, user_input)
-        else:
+        run_created = False
+        if not managed_run:
             # 会话隔离: 策略实例跨诊断复用(全局单例),必须先清理上一轮的有状态内存
             reset = getattr(self.replan_strategy, "reset", None)
             if callable(reset):
@@ -432,8 +458,13 @@ class AIOpsService:
 
             try:
                 if managed_run:
+                    run_store.create_run(unique_session, user_id, user_input)
+                    run_created = True
                     yield {"type": "status", "thread_id": unique_session,
                            "message": "诊断已保存，正在准备排查；切换页面后可继续查看"}
+                    strategy = self._create_run_strategy(terminal_enabled)
+                    graph = await self._persistent_graph(strategy)
+                    self._thread_runs[unique_session] = (strategy, graph)
                 async for event in self._stream_events(graph, config, initial):
                     yield event
 
@@ -460,14 +491,16 @@ class AIOpsService:
                 if (settings.ENABLE_HITL and final_state
                         and NODE_HUMAN_REVIEW in (final_state.next or ())):
                     draft = (final_state.values or {}).get("response", "")
-                    run_store.mark_pending_review(unique_session, draft)
+                    revision = run_store.mark_pending_review(unique_session, draft)
                     logger.info(f"[aiops][{session_id}] 报告草稿待人工审批")
-                    yield self._yield_pending_review(unique_session, draft)
+                    yield self._yield_pending_review(unique_session, draft, revision)
                     return
 
                 final_response = ""
                 if final_state and final_state.values:
                     final_response = final_state.values.get("response", "")
+                if not isinstance(final_response, str) or not final_response.strip():
+                    raise RuntimeError("诊断结束但未生成有效报告，已有材料已保留，请重新发起诊断")
                 if managed_run:
                     run_store.mark_completed(unique_session, final_response)
                     self._thread_runs.pop(unique_session, None)
@@ -475,7 +508,7 @@ class AIOpsService:
                 yield make_complete_event(final_response, thread_id=unique_session, **_diagnostic_extras(final_state))
                 logger.info(f"[aiops][{session_id}] 诊断完成")
             except (asyncio.CancelledError, GeneratorExit):
-                if managed_run:
+                if run_created:
                     record = run_store.get_run(unique_session)
                     if record and record.status in {run_store.STATUS_RUNNING, run_store.STATUS_APPROVED}:
                         run_store.mark_failed(unique_session, "诊断连接已取消，已停止选择后续检查")
@@ -484,22 +517,27 @@ class AIOpsService:
                 raise
             except Exception as e:
                 logger.exception("[aiops][{}] 诊断失败: {}", session_id, e)
-                if managed_run:
+                if run_created:
                     run_store.mark_failed(unique_session, str(e))
                     self._thread_runs.pop(unique_session, None)
                 clear_terminal_context(unique_session)
-                yield make_error_event(f"诊断出错: {e}")
+                yield {**make_error_event(f"诊断出错: {e}"),
+                       **({"thread_id": unique_session} if run_created else {})}
 
     async def resume(
         self, thread_id: str, decision: Dict[str, Any]
     ) -> AsyncGenerator[Dict[str, Any], None]:
         lock = self._resume_locks.setdefault(thread_id, asyncio.Lock())
-        if lock.locked():
-            yield make_error_event("诊断正在续跑，请勿重复提交", stage="resume_conflict")
-            return
-        async with lock:
-            async for event in self._resume(thread_id, decision):
-                yield event
+        try:
+            if lock.locked():
+                yield make_error_event("诊断正在续跑，请勿重复提交", stage="resume_conflict")
+                return
+            async with lock:
+                async for event in self._resume(thread_id, decision):
+                    yield event
+        finally:
+            if self._resume_locks.get(thread_id) is lock and not lock.locked():
+                self._resume_locks.pop(thread_id, None)
 
     async def _resume(
         self, thread_id: str, decision: Dict[str, Any]
@@ -510,44 +548,72 @@ class AIOpsService:
             thread_id: execute() 挂起时下发的 thread_id。
             decision: {"action": "approve"|"reject", "instruction": str|None}。
         """
-        run = self._thread_runs.get(thread_id)
-        if not run:
-            record = run_store.get_run(thread_id)
-            if not record or record.status not in {
-                run_store.STATUS_PENDING_REVIEW, run_store.STATUS_PENDING_TERMINAL
-            }:
-                logger.warning(f"[aiops] 恢复失败: 线程 {thread_id} 不存在或非待审状态")
-                yield make_error_event(f"诊断 {thread_id} 不存在或不在待恢复状态", stage="not_found")
-                return
-            strategy = self._create_strategy()
-            graph = await self._persistent_graph(strategy)
-            run = (strategy, graph)
-            self._thread_runs[thread_id] = run
-
-        strategy, graph = run
-        config = {"configurable": {"thread_id": thread_id}}
-        checkpoint = await graph.aget_state(config)
-        if not checkpoint or not checkpoint.next:
-            yield make_error_event("找不到待恢复的持久化诊断，请重新诊断", stage="not_found")
+        record = run_store.get_run(thread_id)
+        if not record or record.status not in {run_store.STATUS_PENDING_REVIEW, run_store.STATUS_PENDING_TERMINAL}:
+            yield {**make_error_event("诊断正在续跑或已不在待恢复状态，请重新读取", stage="resume_conflict"),
+                   "thread_id": thread_id, "recoverable": True}
             return
-        if ((checkpoint.values or {}).get("terminal_enabled")
-                and isinstance(strategy, DefaultReplanStrategy)):
-            strategy = DynamicClassificationStrategy()
-            graph = await self._persistent_graph(strategy)
-            self._thread_runs[thread_id] = (strategy, graph)
+        expected_status = record.status
+        requested_status = decision.get("expected_status", expected_status)
+        if (requested_status != expected_status or ("expected_updated_at" in decision
+                and decision["expected_updated_at"] != run_store._utc_iso(record.updated_at))):
+            message = ("报告版本已变化，请重新读取并复核新草稿"
+                       if requested_status == expected_status == run_store.STATUS_PENDING_REVIEW
+                       else "审批状态或版本已变化，请重新读取后核对当前审批")
+            yield {**make_error_event(message, stage="resume_conflict"),
+                   "thread_id": thread_id, "recoverable": True}
+            return
+        run = self._thread_runs.get(thread_id)
+        config = {"configurable": {"thread_id": thread_id}}
+        try:
+            if not run:
+                strategy = self._create_strategy()
+                graph = await self._persistent_graph(strategy)
+                run = (strategy, graph)
+                self._thread_runs[thread_id] = run
+            strategy, graph = run
             checkpoint = await graph.aget_state(config)
+            if (checkpoint and (checkpoint.values or {}).get("terminal_enabled")
+                    and isinstance(strategy, DefaultReplanStrategy)):
+                strategy = DynamicClassificationStrategy()
+                graph = await self._persistent_graph(strategy)
+                self._thread_runs[thread_id] = (strategy, graph)
+                checkpoint = await graph.aget_state(config)
+        except Exception:
+            logger.exception("[aiops] 续跑检查点暂不可读取(thread={})", thread_id)
+            yield {**make_error_event("续跑状态暂不可读取，请稍后重新读取并重试", stage="checkpoint_read_error"),
+                   "thread_id": thread_id, "recoverable": True}
+            return
+        expected_node = (NODE_HUMAN_REVIEW if expected_status == run_store.STATUS_PENDING_REVIEW
+                         else NODE_TERMINAL_REVIEW)
+        if not checkpoint or tuple(checkpoint.next or ()) != (expected_node,):
+            message = "待恢复的诊断检查点已缺失或与审批状态不一致；已有报告和证据已保留，请重新发起诊断"
+            if run_store.fail_pending(thread_id, expected_status, getattr(record, "updated_at", None), message):
+                self._thread_runs.pop(thread_id, None)
+                clear_terminal_context(thread_id)
+                yield {**make_error_event(message, stage="checkpoint_unavailable"), "thread_id": thread_id}
+            else:
+                yield {**make_error_event("诊断状态已变化，请重新读取", stage="resume_conflict"),
+                       "thread_id": thread_id, "recoverable": True}
+            return
         if NODE_TERMINAL_REVIEW in checkpoint.next and decision.get("action") == "approve":
             try:
                 await verify_terminal_approval(checkpoint.values.get("terminal_approval") or {})
             except TerminalApprovalStatusError as exc:
-                if exc.terminal:
-                    run_store.mark_failed(thread_id, str(exc))
+                if exc.terminal and run_store.fail_pending(
+                    thread_id, expected_status, getattr(record, "updated_at", None), str(exc)
+                ):
                     self._thread_runs.pop(thread_id, None)
                     clear_terminal_context(thread_id)
-                yield make_error_event(str(exc), stage="terminal_approval_invalid")
+                yield {**make_error_event(str(exc), stage="terminal_approval_invalid"),
+                       "thread_id": thread_id, "recoverable": True}
                 return
         async with trace_span("aiops.resume", session_id=thread_id):
             logger.info(f"[aiops] 恢复诊断 {thread_id}: {decision}")
+            if not run_store.claim_resume(thread_id, expected_status, getattr(record, "updated_at", None)):
+                yield {**make_error_event("诊断正在续跑或状态已变化，请重新读取", stage="resume_conflict"),
+                       "thread_id": thread_id, "recoverable": True}
+                return
             try:
                 if NODE_HUMAN_REVIEW in checkpoint.next and "reviewer_id" in decision:
                     run_store.add_approval(thread_id, decision["reviewer_id"], decision["action"],
@@ -575,11 +641,13 @@ class AIOpsService:
                 # 驳回重诊后再次 respond → 再次挂起等待审批
                 if final_state and NODE_HUMAN_REVIEW in (final_state.next or ()):
                     draft = (final_state.values or {}).get("response", "")
-                    run_store.mark_pending_review(thread_id, draft)
-                    yield self._yield_pending_review(thread_id, draft)
+                    revision = run_store.mark_pending_review(thread_id, draft)
+                    yield self._yield_pending_review(thread_id, draft, revision)
                     return
 
                 final_response = (final_state.values or {}).get("response", "") if final_state else ""
+                if not isinstance(final_response, str) or not final_response.strip():
+                    raise RuntimeError("诊断结束但未生成有效报告，已有材料已保留，请重新发起诊断")
                 run_store.mark_completed(thread_id, final_response)
                 self._thread_runs.pop(thread_id, None)
                 clear_terminal_context(thread_id)
@@ -605,6 +673,9 @@ class AIOpsService:
         state = state or {}
         if node_name == NODE_PLANNER:
             return make_plan_event(state.get("plan", []))
+        if node_name == NODE_HUMAN_REVIEW and "plan" in state:
+            return {**make_plan_event(state["plan"]), "diagnosis": state.get("diagnosis"),
+                    "message": "已根据复核意见继续排查，上一版结论待重新核实"}
         if node_name == NODE_EXECUTOR:
             past_steps = state.get("past_steps", [])
             plan = state.get("plan", [])
@@ -618,7 +689,8 @@ class AIOpsService:
                 else:
                     done = len(past_steps)
                     total = done + len(plan)
-                return make_step_complete_event(done, total, last_step, len(plan))
+                return make_step_complete_event(done, total, last_step, len(plan),
+                                                completed_steps=completed_step_summaries(past_steps))
             return make_status_event("executor", ROLE_EXECUTOR, "执行步骤中")
         if node_name == NODE_TERMINAL_REVIEW:
             if state.get("response"):
@@ -641,7 +713,7 @@ class AIOpsService:
             if response:
                 # HITL 开启时 replanner 产出的是"草稿"，最终报告需人工审批
                 if settings.ENABLE_HITL and not state.get('investigation_failure'):
-                    return {**make_draft_event(response), **extra}
+                    return {**make_draft_event(response, state.get('diagnosis')), **extra}
                 event = {**make_report_event(response, state.get('diagnosis')), **extra}
                 if state.get('investigation_failure'):
                     event['message'] = '调查未完成，已保留已有证据与失败说明'

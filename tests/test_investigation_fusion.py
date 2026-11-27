@@ -52,6 +52,48 @@ def test_registered_operation_url_with_query_resolves_without_expanding_scope():
         normalized_url('http://localhost:8324/search?q=商品')
 
 
+@pytest.mark.parametrize('invalid_url', [
+    'http://localhost:0/search', 'https://localhost:0/search',
+    'http://@localhost/search', 'http://:@localhost/search',
+])
+def test_invalid_authority_never_resolves_to_registered_default_endpoint(invalid_url):
+    raw = catalog(mall={'entries': {
+        'http://localhost/search': 'search', 'https://localhost/search': 'search'}})
+    found = resolve_target(raw, 'mall ' + invalid_url, {'configured_dependencies': ['search']},
+                           settings.PROBE_TARGET_ID)
+    assert found['status'] == 'unmatched'
+    assert found.get('allowed_dependencies', []) == []
+    with pytest.raises(ValueError):
+        normalized_url(invalid_url)
+    invalid_catalog = catalog(mall={'entries': {invalid_url: 'search'}})
+    assert resolve_target(invalid_catalog, 'mall', {}, settings.PROBE_TARGET_ID)['status'] == 'invalid_catalog'
+
+
+@pytest.mark.parametrize('query', [
+    '检查(http://localhost:8324/search)',
+    '检查（http://localhost:8324/search）',
+    '检查（http://localhost:8324/search）失败',
+    '检查 "http://localhost:8324/search"',
+    '检查“http://localhost:8324/search”',
+    '检查[http://localhost:8324/search]',
+    '检查 HTTP://LOCALHOST:8324/search',
+])
+def test_wrapped_registered_urls_resolve_the_same_business_operation(query):
+    raw = catalog(mall={'entries': {'http://localhost:8324/search': 'search'}})
+    result = resolve_target(raw, query, {'configured_dependencies': ['search']}, settings.PROBE_TARGET_ID)
+    assert result['status'] == 'resolved'
+    assert result['allowed_dependencies'] == ['search']
+
+
+def test_url_delimiters_do_not_expand_paths_or_hide_uppercase_unknown_urls():
+    raw = catalog(mall={'entries': {'http://localhost:8324/search': 'search'}})
+    for query in ('mall HTTP://unknown:8324/search', 'http://localhost:8324/search)',
+                  '(http://localhost:8324/search/extra)', 'http://localhost:8324/search/extra'):
+        assert resolve_target(raw, query, {}, settings.PROBE_TARGET_ID)['status'] != 'resolved'
+    literal = catalog(mall={'entries': {'http://localhost:8324/search(x)': 'search'}})
+    assert resolve_target(literal, '(http://localhost:8324/search(x))', {}, settings.PROBE_TARGET_ID)['status'] == 'resolved'
+
+
 def test_dependency_service_mapping_is_explicit_and_inventory_restricted():
     catalog = {'version': 1, 'target_id': settings.PROBE_TARGET_ID, 'services': {
         'entry': {'dependencies': ['db'], 'dependency_services': {'db': 'db-worker', 'rogue': 'other'}}}}
@@ -405,6 +447,55 @@ def test_endpoint_missing_configured_upstream_probe_is_scheduled_before_localize
         'probe_dependency_probe': {'dependency': 'localapp_upstream'}}
     assert result['investigation_memory']['hypothesis_tracking']['endpoint_cause_followup']['dependency'] == 'localapp_upstream'
     assert result.get('diagnosis', {}).get('kind') != 'confirmed_cause'
+
+
+@pytest.mark.parametrize('entry_result', ['matched', 'other_request', 'empty', 'unreadable'])
+def test_endpoint_missing_entry_log_is_scheduled_once_before_localized_stop(entry_result):
+    state = _endpoint_state_with_request_logs()
+    _, edge = state['raw_evidence'].pop()
+    edge_payload = json.loads(edge)['payload']
+    path = 'D:/allowed/edge.log'
+    arguments = {'service': 'edge', 'path': path, 'lines': 100}
+    state['investigation_tools'] = [{'name': 'probe_text_log'}]
+    state['raw_evidence'].append(('inventory', json.dumps(evidence(target_id=settings.PROBE_TARGET_ID,
+        operation='inventory', payload={'configured_services': {
+            'edge': {'text_logs_available': True, 'text_logs': [path]}}}))))
+    records = inv.evidence_index(state)
+    decision = _endpoint_cause_decision(state, records, evidence_ids=('e1.1', 'e2.1', 'e3.1', 'e4.1'))
+
+    pending = inv.decide_from_evidence(state, decision, records)
+
+    assert pending['plan'] == [pending['investigation_memory']['next_check']]
+    assert pending['investigation_memory']['next_arguments'] == {'probe_text_log': arguments}
+    assert not pending.get('diagnosis')
+    state.update(pending)
+    step = pending['plan'][0]
+    state['past_steps'] = [(step, '')]
+    if entry_result == 'unreadable':
+        state['raw_evidence'].append((step, json.dumps({'data_source': 'tool_execution',
+            'tool': 'probe_text_log', 'arguments': arguments, 'status': 'unavailable', 'reason': 'access denied'})))
+    else:
+        if entry_result == 'other_request':
+            event = json.loads(edge_payload['lines'][0])
+            edge_payload['lines'] = [json.dumps({**event, 'request_id': 'other-request'})]
+        elif entry_result == 'empty':
+            edge_payload['lines'] = []
+        state['raw_evidence'].append((step, json.dumps(evidence(target_id=settings.PROBE_TARGET_ID,
+            operation='text_logs', payload={**edge_payload, 'path': path, 'line_limit': 100}))))
+    records = inv.evidence_index(state)
+    if entry_result == 'matched':
+        decision = _endpoint_cause_decision(state, records)
+
+    finished = inv.decide_from_evidence(state, decision, records)
+
+    assert finished['plan'] == []
+    if entry_result == 'matched':
+        assert finished['diagnosis']['kind'] == 'confirmed_cause'
+    else:
+        assert finished['diagnosis']['kind'] == 'localized_fault'
+        assert '入口日志' in finished['diagnosis']['stop_reason']
+        if entry_result == 'unreadable':
+            assert 'access denied' in finished['diagnosis']['stop_reason']
 
 
 def test_endpoint_root_cause_normalizes_older_identical_log_citation():

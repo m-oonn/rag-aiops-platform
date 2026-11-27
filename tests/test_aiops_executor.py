@@ -5,6 +5,7 @@
 """
 
 import asyncio
+import json
 import time
 from unittest.mock import AsyncMock, MagicMock
 
@@ -16,6 +17,192 @@ from src.agent.aiops.executor import (
     _run_tool_calls,
 )
 from src.agent.aiops.tool_guards import _reanchor_change_time_window
+
+
+@pytest.mark.parametrize("result", [
+    {"topics": [{"topic_id": "orders-live"}], "task_id": "check-12", "kb_id": 3},
+    json.dumps({"topics": [{"topic_id": "orders-live"}], "task_id": "check-12", "kb_id": 3}),
+    json.dumps([{"type": "text", "text": json.dumps({"topics": [{"topic_id": "orders-live"}],
+        "task_id": "check-12", "kb_id": 3})}]),
+    json.dumps({"topic_id": "orders-live"}) + "\n" + json.dumps({"task_id": "check-12", "kb_id": 3}),
+])
+def test_identifiers_from_actual_mcp_result_encodings(result):
+    from src.agent.aiops.executor import _extract_real_identifiers
+    identifiers = _extract_real_identifiers([("定位订单日志", result)])
+    assert "topic_id = orders-live" in identifiers
+    assert "task_id = check-12" in identifiers
+    assert "kb_id = 3" in identifiers
+
+
+def test_identifiers_keep_legacy_text_and_filter_placeholders():
+    from src.agent.aiops.executor import _extract_real_identifiers
+    result = _extract_real_identifiers([("旧记录", "topic_id = topic-a\ntask_id: task-12"),
+        ("占位记录", {"topic_id": "log-topic-example", "kb_id": True})])
+    assert "topic_id = topic-a" in result and "task_id = task-12" in result
+    assert "log-topic-example" not in result and "kb_id" not in result
+
+
+def test_log_fallback_rejects_legacy_snapshot_without_query_provenance(tmp_path, monkeypatch):
+    from importlib import import_module
+    executor = import_module("src.agent.aiops.executor")
+    monkeypatch.setattr(executor, "_LOG_CACHE_DIR", str(tmp_path))
+    (tmp_path / "orders.json").write_text(json.dumps({"topic_id": "orders", "logs": [
+        {"timestamp": "2020-01-01 00:00:00", "message": "old unrelated failure"}]}), encoding="utf-8")
+    assert executor._local_log_fallback({"topic_id": "orders", "start_time": 100,
+        "end_time": 200, "query": "request_id:current", "limit": 1}) is None
+
+
+def test_log_fallback_does_not_read_paths_outside_cache(tmp_path, monkeypatch):
+    from importlib import import_module
+    executor = import_module("src.agent.aiops.executor")
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    monkeypatch.setattr(executor, "_LOG_CACHE_DIR", str(cache))
+    (tmp_path / "outside.json").write_text(json.dumps({"logs": [{"message": "private"}]}), encoding="utf-8")
+    assert executor._local_log_fallback({"topic_id": "../outside"}) is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["offline", "connection", "timeout"])
+async def test_loaded_log_service_failure_can_recover_from_matching_snapshot(
+        tmp_path, monkeypatch, engine, failure):
+    from importlib import import_module
+    from sqlalchemy.orm import sessionmaker
+    from src.utils.log_cache import write_log_cache
+    executor = import_module("src.agent.aiops.executor")
+    monkeypatch.setattr(executor, "_LOG_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(executor.run_store, "SessionLocal", sessionmaker(bind=engine))
+    args = {"topic_id": "orders-live", "start_time": 100, "end_time": 200, "query": "level:ERROR", "limit": 10}
+    write_log_cache(tmp_path, {**args, "data_source": "elasticsearch", "logs": [{"message": "observed"}], "total": 1})
+    tool = _make_fake_tool("search_log", 0)
+    if failure == "offline":
+        tool.ainvoke = AsyncMock(return_value={"data_source": "unavailable", "logs": [], "total": 0})
+    else:
+        tool.ainvoke = AsyncMock(side_effect=ConnectionError() if failure == "connection" else asyncio.TimeoutError())
+    message = await _run_single_tool({"name": "search_log", "id": "cached", "args": args},
+        {"search_log": tool}, state={"thread_id": "log-recovery", "user_id": 1})
+    assert message.artifact["status"] == "fallback"
+    assert "local_cache" in message.content and "observed" in message.content
+    assert executor.run_store.list_tool_calls("log-recovery", 1)[0]["status"] == "fallback"
+
+
+@pytest.mark.asyncio
+async def test_forced_log_query_does_not_guess_between_services():
+    tool = _make_fake_tool("search_log", 0)
+    result = await _forced_search_log({"search_log": tool},
+        "  topic_id = topic-a\n  topic_id = topic-b", [],
+        state={"thread_id": "ambiguous-service", "user_id": 1})
+    assert result == ""
+    tool.ainvoke.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_log_target_selection_survives_guard_and_ledger(engine, monkeypatch):
+    from importlib import import_module
+    from sqlalchemy.orm import sessionmaker
+    executor = import_module("src.agent.aiops.executor")
+    monkeypatch.setattr(executor.run_store, "SessionLocal", sessionmaker(bind=engine))
+    tool = _make_fake_tool("search_log", 0)
+    await _run_single_tool({"id": "selected-topic", "name": "search_log", "args": {"topic_id": "topic-b"}},
+        {"search_log": tool}, "  topic_id = topic-a\n  topic_id = topic-b",
+        {"thread_id": "selected-log-service", "user_id": 1})
+    assert tool.ainvoke.call_args.args[0]["topic_id"] == "topic-b"
+    row, = executor.run_store.list_tool_calls("selected-log-service", 1)
+    assert row["arguments"]["executed"]["topic_id"] == "topic-b"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("parallel", [False, True])
+async def test_non_autonomous_executor_keeps_actual_tool_failure(monkeypatch, engine, parallel):
+    from importlib import import_module
+    from types import SimpleNamespace
+    from langchain_core.messages import AIMessage
+    from sqlalchemy.orm import sessionmaker
+    from src.agent.aiops.strategies.investigation import execution_checks
+
+    module = import_module("src.agent.aiops.executor")
+    monkeypatch.setattr(module.run_store, "SessionLocal", sessionmaker(bind=engine))
+    monkeypatch.setattr(module.settings, "ENABLE_PARALLEL_OBSERVATION", parallel)
+    tool = MagicMock()
+    tool.name = "search_changes"
+    tool.ainvoke = AsyncMock(return_value={"data_source": "unavailable", "changes": [], "total": 0,
+                                         "message": "backend offline"})
+    monkeypatch.setattr(module, "_get_tools_for_state", AsyncMock(return_value=([tool], None)))
+    monkeypatch.setattr(module, "create_agent_llm", lambda **kwargs: SimpleNamespace(bind_tools=lambda _: object()))
+    async def respond(_, messages, **kwargs):
+        if len(messages) == 2:
+            return AIMessage(content="", tool_calls=[{"id": "change-query", "name": tool.name, "args": {}}])
+        return AIMessage(content="变更源离线，未完成检查")
+    monkeypatch.setattr(module, "ainvoke_with_retry", respond)
+    state = {"thread_id": "ordinary-failure", "user_id": 1, "plan": ["[并行] 检查变更", "[并行] 核对发布"]}
+    result = await module.executor(state)
+    checks = execution_checks(result)
+    assert len(checks) == (2 if parallel else 1)
+    assert all(row["status"] == "unavailable" for row in checks)
+    source = next(row for row in result["evidence_source_availability"] if row["source"] == "changes")
+    assert source["status"] == "offline"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", ["object", "json", "mcp", "mcp_json"])
+@pytest.mark.parametrize("tool_name,payload,status,reason", [
+    ("search_changes", {"data_source": "unavailable", "changes": [], "total": 0,
+                        "message": "backend offline"}, "unavailable", "backend offline"),
+    ("get_document_info", {"error": "document withdrawn"}, "failed", "document withdrawn"),
+])
+async def test_tool_result_failure_matches_ledger_and_source(
+        engine, monkeypatch, encoding, tool_name, payload, status, reason):
+    from importlib import import_module
+    from sqlalchemy.orm import sessionmaker
+    from src.agent.aiops.evidence_sources import source_availability
+
+    executor = import_module("src.agent.aiops.executor")
+    monkeypatch.setattr(executor.run_store, "SessionLocal", sessionmaker(bind=engine))
+    metric = MagicMock()
+    monkeypatch.setattr(executor, "AIOPS_TOOL_CALLS_TOTAL", metric)
+    result = payload
+    if encoding == "json":
+        result = json.dumps(payload)
+    elif encoding in {"mcp", "mcp_json"}:
+        result = [{"type": "text", "text": json.dumps(payload)}]
+        if encoding == "mcp_json":
+            result = json.dumps(result)
+    tool = MagicMock(name=tool_name)
+    tool.name = tool_name
+    tool.ainvoke = AsyncMock(return_value=result)
+    message = await _run_single_tool({"name": tool_name, "args": {}, "id": "bad-result"},
+        {tool_name: tool}, state={"thread_id": "result-contract", "user_id": 1})
+
+    assert message.artifact["status"] == status
+    assert reason in message.artifact["reason"]
+    row, = executor.run_store.list_tool_calls("result-contract", 1)
+    assert row["status"] == status and reason in row["reason"]
+    assert json.loads(row["result"]) == json.loads(message.content)
+    source = next(s for s in source_availability([tool], [message.artifact]) if s["tools"])
+    assert source["status"] != "callable"
+    assert metric.labels.call_args.kwargs["result"] == status
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name,payload", [
+    ("search_changes", {"data_source": "elasticsearch", "changes": [], "total": 0}),
+    ("search_log", {"data_source": "elasticsearch", "logs": [{"error": "request failed"}]}),
+    ("check_website", {"reachable": False, "error": "connection refused", "http_status": None}),
+    ("diagnostic_query", {"data_source": "diagnostic_target", "payload": {"error": "request failed"}}),
+])
+async def test_empty_query_and_observed_failures_are_successful_tool_calls(
+        engine, monkeypatch, tool_name, payload):
+    from importlib import import_module
+    from sqlalchemy.orm import sessionmaker
+
+    executor = import_module("src.agent.aiops.executor")
+    monkeypatch.setattr(executor.run_store, "SessionLocal", sessionmaker(bind=engine))
+    tool = MagicMock()
+    tool.ainvoke = AsyncMock(return_value=[{"type": "text", "text": json.dumps(payload)}])
+    message = await _run_single_tool({"name": tool_name, "args": {}, "id": "good-observation"},
+        {tool_name: tool}, state={"thread_id": "valid-result", "user_id": 1})
+    assert message.artifact["status"] == "success"
+    assert executor.run_store.list_tool_calls("valid-result", 1)[0]["status"] == "success"
 
 
 def _make_fake_tool(name: str, delay: float):
@@ -308,3 +495,71 @@ async def test_run_step_does_not_swallow_audit_persistence_failure(monkeypatch):
         })
 
     tool.ainvoke.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["tools", "steps"])
+async def test_fatal_parallel_failure_waits_for_sibling_cancellation(monkeypatch, engine, entry):
+    from importlib import import_module
+    from sqlalchemy.orm import sessionmaker
+
+    module = import_module("src.agent.aiops.executor")
+    monkeypatch.setattr(module.run_store, "SessionLocal", sessionmaker(bind=engine))
+    monkeypatch.setattr(module.settings, "ENABLE_PARALLEL_OBSERVATION", True)
+    started, released, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    finished_late = []
+
+    async def slow(_args):
+        started.set()
+        try:
+            await released.wait()
+            finished_late.append("executed after failure")
+            return "late result"
+        finally:
+            await asyncio.sleep(0)
+            closed.set()
+
+    async def fatal(_args):
+        await started.wait()
+        return "result whose audit cannot be saved"
+
+    tool_map = {name: MagicMock(name=name, ainvoke=AsyncMock(side_effect=invoke))
+                for name, invoke in [("fatal", fatal), ("slow", slow)]}
+    original_start, original_finish = module.run_store.start_tool_call, module.run_store.finish_tool_call
+    failed_uids = set()
+
+    def start(*args):
+        uid = original_start(*args)
+        if args[5] == "fatal":
+            failed_uids.add(uid)
+        return uid
+
+    monkeypatch.setattr(module.run_store, "start_tool_call", start)
+    monkeypatch.setattr(module.run_store, "finish_tool_call",
+        lambda uid, **kwargs: False if uid in failed_uids else original_finish(uid, **kwargs))
+    state = {"thread_id": f"parallel-failure-{entry}", "user_id": 1, "past_steps": [],
+             "plan": ["[并行] fatal", "[并行] slow"]}
+
+    async def step(task, current):
+        name = task.split()[-1]
+        message = await module._run_single_tool({"id": name, "name": name, "args": {}},
+                                                tool_map, state=current, step=task)
+        return message.content, ""
+
+    monkeypatch.setattr(module, "_get_tools_for_state", AsyncMock(return_value=([], None)))
+    monkeypatch.setattr(module, "_run_step", step)
+    try:
+        with pytest.raises(module.run_store.ToolCallAuditError):
+            if entry == "tools":
+                await module._run_tool_calls([{"id": n, "name": n, "args": {}} for n in tool_map],
+                                             tool_map, state=state)
+            else:
+                await module.executor(state)
+        assert closed.is_set(), "batch returned while its sibling was still running"
+        assert finished_late == []
+        rows = module.run_store.list_tool_calls(state["thread_id"], 1)
+        assert next(row for row in rows if row["tool"] == "slow")["status"] == "cancelled"
+    finally:
+        released.set()
+        await asyncio.wait_for(closed.wait(), 1)
+        await asyncio.sleep(0.01)

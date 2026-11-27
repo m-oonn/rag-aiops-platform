@@ -10,9 +10,10 @@ import asyncio
 import json
 import re
 import time
+from contextlib import aclosing
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field, field_validator
 from sse_starlette.sse import EventSourceResponse
 
@@ -34,6 +35,15 @@ router = APIRouter()
 _diagnosis_tasks: set[asyncio.Task] = set()
 
 
+async def shutdown_diagnoses() -> None:
+    """Finish cancellation and persist interrupted runs before closing checkpoints."""
+    tasks = list(_diagnosis_tasks)
+    for task in tasks:
+        task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
 async def _detached_events(events):
     """Disconnect only the subscriber; the owned run keeps persisting its work."""
     queue = asyncio.Queue()
@@ -47,6 +57,11 @@ async def _detached_events(events):
                     queue.put_nowait(event)
         except Exception:
             logger.exception("[aiops] 后台诊断流异常")
+            if connected:
+                queue.put_nowait({"event": "message", "data": json.dumps({
+                    "type": "error", "stage": "stream_exception", "recoverable": True,
+                    "message": "诊断连接发生异常，请重新读取已保存状态后继续",
+                }, ensure_ascii=False)})
         finally:
             queue.put_nowait(end)
 
@@ -61,6 +76,26 @@ async def _detached_events(events):
             yield event
     finally:
         connected = False
+
+
+async def _metered_events(events):
+    """Own measurement in the task doing work, including review and continue."""
+    from src.utils.token_meter import start_meter, stop_meter
+    meter = start_meter()
+    started = time.monotonic()
+    try:
+        async for event in events:
+            yield {"event": "message", "data": json.dumps(event, ensure_ascii=False)}
+    except Exception:
+        logger.exception("[aiops] 诊断流读取失败")
+        yield {"event": "message", "data": json.dumps({
+            "type": "error", "stage": "stream_exception", "recoverable": True,
+            "message": "诊断连接发生异常，请重新读取已保存状态后继续",
+        }, ensure_ascii=False)}
+    finally:
+        stop_meter()
+    usage = {**meter.as_dict(), "elapsed_s": round(time.monotonic() - started, 2)}
+    yield {"event": "message", "data": json.dumps({"type": "usage", **usage}, ensure_ascii=False)}
 
 
 class AIOpsRequest(BaseModel):
@@ -95,71 +130,42 @@ async def diagnose_stream(
     session_id = request.session_id or "default"
     if request.terminal_enabled and not settings.TERMCP_ENABLED:
         raise HTTPException(status_code=503, detail="受控终端诊断尚未启用")
-    start_time = time.time()
-    AIOPS_ACTIVE_DIAGNOSES.inc()
-    final_result = "failed"  # 默认值,出错时记录
-
-    # ── token 计量（2026-10-09 新增）──────────────────────────────
-    # 设计: 服务端持久启用（几乎零成本——只是在 LLM 调用上挂一个回调),
-    #      诊断结束后把本次消耗(含折算费用)推给前端/测试脚本;
-    #      前端据此展示"本次诊断消耗",测试脚本据此记录真实损耗。
-    from src.utils.token_meter import start_meter, stop_meter
-    meter = start_meter()
-
     async def event_generator():
-        nonlocal final_result
+        start_time = time.monotonic()
+        AIOPS_ACTIVE_DIAGNOSES.inc()
+        final_result = "failed"
+        outcomes = {"complete": "success", "error": "failed", "pending_review": "pending_review",
+                    "pending_terminal_approval": "pending_terminal"}
         try:
-            async for event in aiops_service.execute(
+            async with aclosing(aiops_service.execute(
                 user_input=request.query, session_id=session_id,
                 user_id=current_user.id,
                 terminal_enabled=request.terminal_enabled,
                 persist_run=True,
-            ):
-                yield {
-                    "event": "message",
-                    "data": json.dumps(event, ensure_ascii=False),
-                }
-                if event.get("type") == "complete":
-                    final_result = "success"
-                    break
-                if event.get("type") == "error":
-                    final_result = "failed"
-                    break
+            )) as events:
+                async for event in events:
+                    outcome = outcomes.get(event.get("type"))
+                    if outcome is not None:
+                        final_result = outcome
+                    yield event
+                    if outcome in {"success", "failed"}:
+                        break
+        except asyncio.CancelledError:
+            final_result = "interrupted"
+            raise
         except Exception as e:
             logger.error(f"[aiops] SSE 流异常: {e}", exc_info=True)
-            yield {
-                "event": "message",
-                "data": json.dumps(
-                    {"type": "error", "stage": "exception", "message": f"诊断异常: {e}"},
-                    ensure_ascii=False,
-                ),
-            }
+            yield {"type": "error", "stage": "stream_exception", "recoverable": True,
+                   "message": "诊断连接发生异常，请重新读取已保存状态后继续"}
         finally:
             # Prometheus 业务指标:诊断结果 + 耗时 + 活跃数
-            duration = time.time() - start_time
+            duration = time.monotonic() - start_time
             AIOPS_DIAGNOSIS_TOTAL.labels(result=final_result).inc()
             AIOPS_DIAGNOSIS_DURATION.observe(duration)
             AIOPS_ACTIVE_DIAGNOSES.dec()
             logger.info(f"[aiops] 诊断结束 result={final_result} duration={duration:.2f}s")
 
-            # 推送本次 token 消耗（独立事件类型,前端可选择性展示）
-            try:
-                m = stop_meter() or meter
-                usage = m.as_dict()
-                usage["elapsed_s"] = round(duration, 2)
-                logger.info(
-                    "[aiops] 本次消耗: %s 次LLM调用, 入 %s / 出 %s tokens, 约 ¥%.4f, 耗时 %.1fs",
-                    usage.get("llm_calls"), usage.get("input_tokens"),
-                    usage.get("output_tokens"), usage.get("cost_cny_estimated", 0), duration,
-                )
-                yield {
-                    "event": "message",
-                    "data": json.dumps({"type": "usage", **usage}, ensure_ascii=False),
-                }
-            except Exception as ue:
-                logger.warning(f"[aiops] token 计量汇总失败(不影响诊断): {ue}")
-
-    return EventSourceResponse(_detached_events(event_generator()))
+    return EventSourceResponse(_detached_events(_metered_events(event_generator())))
 
 
 def _owned_run(thread_id: str, user: User):
@@ -167,12 +173,13 @@ def _owned_run(thread_id: str, user: User):
         raise HTTPException(status_code=400, detail="thread_id 非法")
     try:
         run = run_store.get_run(thread_id)
+        owned = run and (run.user_id == user.id or (
+            run.user_id is None and getattr(user, "role", "user") == "admin"
+            and run_store.is_watch_run(thread_id)
+        ))
     except run_store.RunReadError as exc:
         raise HTTPException(status_code=503, detail="诊断记录暂不可读取") from exc
-    if not run or (run.user_id != user.id and not (
-        run.user_id is None and getattr(user, "role", "user") == "admin"
-        and run_store.is_watch_run(thread_id)
-    )):
+    if not owned:
         raise HTTPException(status_code=404, detail="诊断不存在")
     return run
 
@@ -180,6 +187,15 @@ def _owned_run(thread_id: str, user: User):
 class ReviewRequest(BaseModel):
     action: Literal["approve", "reject"]
     instruction: str | None = Field(default=None, max_length=4000)
+    expected_updated_at: str = Field(min_length=10, max_length=64)
+
+    @field_validator("expected_updated_at")
+    @classmethod
+    def valid_review_revision(cls, value):
+        revision = run_store._parse_utc(value)
+        if revision is None:
+            raise ValueError("审核版本无效，请重新读取诊断")
+        return run_store._utc_iso(revision)
 
 
 class ExperienceReviewRequest(BaseModel):
@@ -192,7 +208,7 @@ class ExperienceReviewRequest(BaseModel):
 def get_experience(thread_id: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     from src.agent.aiops.experience import find_candidate, candidate_view
     _owned_run(thread_id, current_user)
-    return {"experience": candidate_view(find_candidate(db, thread_id))}
+    return {"experience": candidate_view(db, find_candidate(db, thread_id))}
 
 
 @router.post("/runs/{thread_id}/experience")
@@ -202,7 +218,7 @@ def create_experience(thread_id: str, current_user: User = Depends(get_current_u
     try:
         row = capture_candidate(db, run)
         db.commit()
-        return {"experience": candidate_view(row)}
+        return {"experience": candidate_view(db, row)}
     except ExperienceConflict as exc:
         db.rollback()
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -218,7 +234,7 @@ def review_experience(thread_id: str, request: ExperienceReviewRequest,
         raise HTTPException(status_code=409, detail="经验候选不存在，请先生成候选")
     try:
         row = review_candidate(db, row, reviewer_id=current_user.id, **request.model_dump())
-        return {"experience": candidate_view(row)}
+        return {"experience": candidate_view(db, row)}
     except PermissionError as exc:
         db.rollback()
         raise HTTPException(status_code=403, detail=str(exc)) from exc
@@ -237,24 +253,60 @@ async def review_run(thread_id: str, request: ReviewRequest,
     run = _owned_run(thread_id, current_user)
     if run.status != run_store.STATUS_PENDING_REVIEW:
         raise HTTPException(status_code=409, detail="诊断当前不处于报告待审状态")
-    decision = {**request.model_dump(), "reviewer_id": current_user.id}
+    if request.expected_updated_at != run_store._utc_iso(run.updated_at):
+        raise HTTPException(status_code=409, detail="报告版本已变化，请重新读取并复核新草稿")
+    decision = {**request.model_dump(), "reviewer_id": current_user.id, "expected_status": run.status}
+    return EventSourceResponse(_detached_events(_metered_events(aiops_service.resume(thread_id, decision))))
 
-    async def event_generator():
-        async for event in aiops_service.resume(thread_id, decision):
-            yield {"event": "message", "data": json.dumps(event, ensure_ascii=False)}
 
-    return EventSourceResponse(_detached_events(event_generator()))
+@router.get("/runs")
+def list_user_runs(
+    limit: int = Query(default=100, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=100000),
+    stable_order: bool = Query(default=False),
+    before_id: int | None = Query(default=None, ge=1),
+    current_user: User = Depends(get_current_user),
+):
+    if (stable_order and offset) or (before_id is not None and not stable_order):
+        raise HTTPException(status_code=422, detail="游标分页须启用稳定顺序，且不同时传入偏移量")
+    try:
+        runs = run_store.list_runs(
+            current_user.id, limit=limit + int(stable_order), offset=offset,
+            stable_order=stable_order, before_id=before_id,
+        )
+    except run_store.RunReadError as exc:
+        raise HTTPException(status_code=503, detail="诊断历史暂不可读取") from exc
+    result = {"runs": [{
+        "thread_id": run.thread_id,
+        "query": run.query,
+        "status": run.status,
+        "created_at": run_store._utc_iso(run.created_at),
+        "updated_at": run_store._utc_iso(run.updated_at),
+    } for run in runs[:limit]]}
+    if stable_order:
+        result["next_before_id"] = runs[limit - 1].id if len(runs) > limit else None
+    return result
 
 
 @router.get("/runs/{thread_id}")
 async def get_run_status(thread_id: str, current_user: User = Depends(get_current_user)):
     run = _owned_run(thread_id, current_user)
+    details = None
+    for attempt in range(2):
+        revision = run.updated_at
+        try:
+            details = {"details_status": "available", **await aiops_service.run_details(thread_id)}
+        except Exception as exc:
+            logger.warning("[aiops] 诊断详情暂不可读取(thread=%s, error_type=%s)", thread_id, type(exc).__name__)
+            details = {"diagnosis": None, "investigation": None, "knowledge_references": [], "details_status": "unavailable"}
+        latest = _owned_run(thread_id, current_user)
+        if latest.updated_at == revision:
+            run = latest
+            break
+        if attempt == 1:
+            details = {"diagnosis": None, "investigation": None, "knowledge_references": [], "details_status": "unavailable"}
+        run = latest
     approval = run.terminal_approval if run.status == run_store.STATUS_PENDING_TERMINAL and isinstance(run.terminal_approval, dict) else None
-    try:
-        details = {**await aiops_service.run_details(thread_id), "details_status": "available"}
-    except Exception as exc:
-        logger.warning("[aiops] 诊断详情暂不可读取(thread=%s, error_type=%s)", thread_id, type(exc).__name__)
-        details = {"diagnosis": None, "investigation": None, "knowledge_references": [], "details_status": "unavailable"}
     return {
         "thread_id": run.thread_id,
         "status": run.status,
@@ -276,19 +328,17 @@ async def continue_run(thread_id: str, current_user: User = Depends(get_current_
             await verify_terminal_approval(run.terminal_approval or {})
         except TerminalApprovalStatusError as exc:
             if exc.terminal:
-                run_store.mark_failed(thread_id, str(exc))
+                if not run_store.fail_pending(thread_id, run.status, run.updated_at, str(exc)):
+                    raise HTTPException(status_code=409, detail="诊断状态已变化，请重新读取后继续") from exc
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
-        decision = {"action": "approve"}
+        decision = {"action": "approve", "expected_status": run.status,
+                    "expected_updated_at": run_store._utc_iso(run.updated_at)}
     elif run.status == run_store.STATUS_PENDING_REVIEW:
         raise HTTPException(status_code=409, detail="此诊断等待的不是 Termcp 命令审批")
     else:
         raise HTTPException(status_code=409, detail="诊断当前不处于可续跑状态")
 
-    async def event_generator():
-        async for event in aiops_service.resume(thread_id, decision):
-            yield {"event": "message", "data": json.dumps(event, ensure_ascii=False)}
-
-    return EventSourceResponse(_detached_events(event_generator()))
+    return EventSourceResponse(_detached_events(_metered_events(aiops_service.resume(thread_id, decision))))
 
 
 @router.get("/runs/{thread_id}/steps")

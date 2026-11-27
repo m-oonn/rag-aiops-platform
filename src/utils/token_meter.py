@@ -25,6 +25,7 @@
 """
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import Any, Dict, List, Optional
 
 from langchain_core.callbacks import BaseCallbackHandler
@@ -39,29 +40,28 @@ _PRICE_CNY_PER_M: Dict[str, Dict[str, float]] = {
 _USD_TO_CNY = 7.1  # 折算用（仅注释说明，不参与计算）
 
 
-# ── 全局计量器（可选启用）─────────────────────────────────────────
+# ── 请求上下文计量器（可选启用）─────────────────────────────────
 # 设计：诊断链路里 LLM 实例在多个节点各自创建（planner/executor/replanner），
 # 逐个传参侵入性太大。改用一个"活动计量器"：启用后 create_agent_llm 自动挂载，
 # 诊断结束时读取汇总。
-_active_meter: Optional["TokenMeter"] = None
+_active_meter: ContextVar[Optional["TokenMeter"]] = ContextVar("aiops_active_meter", default=None)
 
 
 def get_active_meter() -> Optional["TokenMeter"]:
-    return _active_meter
+    return _active_meter.get()
 
 
 def start_meter() -> "TokenMeter":
-    """启用全局计量（返回全新计量器；重复调用会重置）。"""
-    global _active_meter
-    _active_meter = TokenMeter()
-    return _active_meter
+    """在当前异步请求上下文启用独立计量器。"""
+    meter = TokenMeter()
+    _active_meter.set(meter)
+    return meter
 
 
 def stop_meter() -> Optional["TokenMeter"]:
-    """停用并返回本次计量器（供汇总）。"""
-    global _active_meter
-    m = _active_meter
-    _active_meter = None
+    """停用当前异步请求的计量器并返回它。"""
+    m = _active_meter.get()
+    _active_meter.set(None)
     return m
 
 

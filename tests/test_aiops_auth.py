@@ -84,3 +84,38 @@ class TestAIOpsAuthentication:
 
         assert response.status_code == 503
         assert response.json()["detail"] == "工具调用审计记录暂不可读取"
+
+    def test_run_history_can_be_recovered_from_server_and_is_owner_scoped(
+        self, client, engine, monkeypatch, test_user, other_user, auth_headers
+    ):
+        from sqlalchemy.orm import sessionmaker
+
+        from src.agent.aiops import run_store
+
+        monkeypatch.setattr(run_store, "SessionLocal", sessionmaker(bind=engine))
+        run_store.create_run("recoverable-history", test_user.id, "网关返回503")
+        run_store.create_run("other-history", other_user.id, "另一个用户的记录")
+
+        response = client.get("/api/v1/aiops/runs", headers=auth_headers)
+
+        assert response.status_code == 200
+        rows = response.json()["runs"]
+        assert len(rows) == 1
+        assert rows[0]["thread_id"] == "recoverable-history"
+        assert rows[0]["query"] == "网关返回503"
+        assert rows[0]["status"] == "running"
+        assert "report" not in rows[0]
+        assert rows[0]["created_at"]
+        assert rows[0]["updated_at"]
+
+    def test_run_history_read_failure_is_not_reported_as_empty(self, client, monkeypatch, auth_headers):
+        from src.agent.aiops import run_store
+
+        def unavailable_session():
+            raise RuntimeError("database unavailable")
+
+        monkeypatch.setattr(run_store, "SessionLocal", unavailable_session)
+        response = client.get("/api/v1/aiops/runs", headers=auth_headers)
+
+        assert response.status_code == 503
+        assert response.json()["detail"] == "诊断历史暂不可读取"

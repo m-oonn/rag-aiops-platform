@@ -189,13 +189,18 @@ def create_app() -> FastAPI:
         try:
             yield
         finally:
-            if watch_task:
-                watch_task.cancel()
+            try:
+                if watch_task:
+                    watch_task.cancel()
+                    try:
+                        await watch_task
+                    except asyncio.CancelledError:
+                        pass
+            finally:
                 try:
-                    await watch_task
-                except asyncio.CancelledError:
-                    pass
-            await aiops.aiops_service.close()
+                    await aiops.shutdown_diagnoses()
+                finally:
+                    await aiops.aiops_service.close()
 
     app = FastAPI(
         title=settings.APP_NAME,

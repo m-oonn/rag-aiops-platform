@@ -57,6 +57,22 @@ class TestTopicAlignmentGuard:
             "query_cpu_metrics", {"topic_id": "t1"}, GuardContext(real_ids=_REAL_IDS)
         ) is None
 
+    @pytest.mark.parametrize("selected", ["topic-003", "topic-009", "concrete-new-topic"])
+    @pytest.mark.parametrize("multiple", [False, True])
+    def test_explicit_topic_does_not_drift_to_first_historical_service(self, selected, multiple):
+        ids = _REAL_IDS + ("\n  topic_id = topic-009" if multiple else "")
+        assert self.guard.apply("search_log", {"topic_id": selected}, GuardContext(real_ids=ids)) is None
+
+    def test_ambiguous_history_does_not_guess_a_placeholder_or_fallback(self):
+        from src.agent.aiops.tool_guards import _pick_real_identifier
+        ids = _REAL_IDS + "\n  topic_id = topic-009"
+        assert self.guard.apply("search_log", {"topic_id": "log-topic-example"}, GuardContext(real_ids=ids)) is None
+        assert _pick_real_identifier(ids, "topic_id") is None
+
+    def test_repeated_single_topic_is_unambiguous(self):
+        out = self.guard.apply("search_log", {}, GuardContext(real_ids=_REAL_IDS + "\n  topic_id = topic-003"))
+        assert out["topic_id"] == "topic-003"
+
 
 class TestGenericWordFilterGuard:
     guard = GenericWordFilterGuard()
@@ -155,6 +171,44 @@ class TestChangeTimeAnchorGuard:
         assert self.guard.apply(
             "query_cpu_metrics", {"start_time": 0, "end_time": 0}, GuardContext()
         ) is None
+
+
+@pytest.mark.parametrize("kind", ["metric", "change"])
+@pytest.mark.parametrize("invalid", ["future", "near-future", "reversed", "missing-start", "too-long", "bad-start"])
+def test_time_guards_repair_invalid_bounds_even_when_end_looks_fresh(kind, invalid):
+    now = datetime.now()
+    start, end = now - timedelta(hours=1), now
+    if invalid == "future":
+        start, end = now + timedelta(days=1), now + timedelta(days=1, hours=1)
+    elif invalid == "near-future":
+        start, end = now - timedelta(minutes=55), now + timedelta(minutes=5)
+    elif invalid == "reversed":
+        start = now + timedelta(hours=1)
+    elif invalid == "too-long":
+        start = now - timedelta(days=7)
+    if kind == "metric":
+        args = {"start_time": start.strftime(_FMT), "end_time": end.strftime(_FMT)}
+        if invalid in {"missing-start", "bad-start"}:
+            args["start_time"] = "" if invalid == "missing-start" else "invalid"
+        result = run_guards("query_cpu_metrics", args)
+        s, e = (datetime.strptime(result.rewritten[key], _FMT) for key in ("start_time", "end_time"))
+    else:
+        args = {"start_time": int(start.timestamp() * 1000), "end_time": int(end.timestamp() * 1000)}
+        if invalid in {"missing-start", "bad-start"}:
+            args["start_time"] = 0 if invalid == "missing-start" else "invalid"
+        result = run_guards("search_changes", args)
+        s, e = (datetime.fromtimestamp(result.rewritten[key] / 1000) for key in ("start_time", "end_time"))
+    assert result.action == "rewrite"
+    assert timedelta(minutes=1) <= e - s <= timedelta(hours=24)
+    assert abs((datetime.now() - e).total_seconds()) < 5
+    assert result.original == args
+
+
+@pytest.mark.parametrize("bad_number", [float("inf"), float("-inf"), float("nan"), 10 ** 400])
+def test_change_guard_handles_unrepresentable_timestamp(bad_number):
+    result = run_guards("search_changes", {"start_time": bad_number, "end_time": bad_number})
+    assert result.action == "rewrite"
+    assert result.rewritten["end_time"] - result.rewritten["start_time"] == 3600000
 
 
 # ═══════════════ 守卫链（run_guards）═══════════════

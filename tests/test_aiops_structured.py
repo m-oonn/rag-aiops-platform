@@ -89,6 +89,34 @@ async def test_json_fallback_preserves_partial_prompt_variables(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_json_fallback_keeps_the_callers_retry_limit(monkeypatch):
+    llm = RunnableLambda(lambda _: None)
+    llm.with_structured_output = Mock(return_value=RunnableLambda(lambda _: None))
+    invoke = AsyncMock(side_effect=[None, SimpleNamespace(content='{"value":"ok"}')])
+    monkeypatch.setattr(module, 'ainvoke_with_retry', invoke)
+    result = await module.ainvoke_structured(llm, Answer,
+        ChatPromptTemplate.from_template('{input}'), {'input': 'check'}, max_attempts=1)
+    assert result == Answer(value='ok')
+    assert [call.kwargs.get('max_attempts') for call in invoke.await_args_list] == [1, 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('content', [
+    [{'type': 'text', 'text': '{"value":"ok"}'}],
+    [{'type': 'reasoning', 'text': 'private thought'}, {'type': 'text', 'text': '{"value":'}, '"ok"}'],
+])
+async def test_json_fallback_reads_message_text_blocks_without_reasoning(monkeypatch, content):
+    from langchain_core.messages import AIMessage
+    llm = RunnableLambda(lambda _: None)
+    llm.with_structured_output = Mock(return_value=RunnableLambda(lambda _: None))
+    invoke = AsyncMock(side_effect=[None, AIMessage(content=content)])
+    monkeypatch.setattr(module, 'ainvoke_with_retry', invoke)
+    result = await module.ainvoke_structured(llm, Answer,
+        ChatPromptTemplate.from_template('{input}'), {'input': 'check'})
+    assert result == Answer(value='ok')
+
+
+@pytest.mark.asyncio
 async def test_json_fallback_classifies_truncated_response_before_parsing(monkeypatch):
     llm = RunnableLambda(lambda _: None)
     llm.with_structured_output = Mock(return_value=RunnableLambda(lambda _: None))

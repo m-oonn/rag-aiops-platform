@@ -134,7 +134,8 @@ async def test_aiops_service_stream_emits_plan_step_report_complete():
     assert step_event["current_step"] == "check cpu"
 
     report_event = events[2]
-    assert report_event["report"] == "CPU usage is healthy."
+    assert report_event["report"].startswith("CPU usage is healthy.")
+    assert "## 证据来源" in report_event["report"]
 
     complete_event = events[3]
     assert complete_event["type"] == "complete"
@@ -220,13 +221,13 @@ async def test_aiops_service_session_isolation():
     plan_a = events_a[0]["plan"]
     report_a = next(e for e in events_a if e["type"] == "report")["report"]
     assert plan_a == ["check cpu"], f"Session A plan contaminated: {plan_a}"
-    assert report_a == "CPU Report", f"Session A report contaminated: {report_a}"
+    assert report_a.startswith("CPU Report"), f"Session A report contaminated: {report_a}"
 
     # Session B 的 plan 和 report 应反映内存诊断
     plan_b = events_b[0]["plan"]
     report_b = next(e for e in events_b if e["type"] == "report")["report"]
     assert plan_b == ["check memory"], f"Session B plan contaminated: {plan_b}"
-    assert report_b == "Memory Report", f"Session B report contaminated: {report_b}"
+    assert report_b.startswith("Memory Report"), f"Session B report contaminated: {report_b}"
 
 
 @pytest.mark.asyncio

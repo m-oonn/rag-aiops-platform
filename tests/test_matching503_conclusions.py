@@ -138,6 +138,52 @@ def test_unknown_and_unlocated_findings_do_not_create_prescriptive_steps():
     assert '按模板重启' not in report
 
 
+def test_config_advice_does_not_suppress_the_same_service_on_another_target():
+    from src.agent.aiops.reporting import build_bundle
+
+    findings = [
+        {'code': 'configuration_error_log_matches_snapshot', 'scope': {'service': 'app'},
+         'target_id': 'host-a', 'evidence_id': 'a', 'quote': 'bad configuration', 'summary': '配置失败',
+         'configuration_error': {'path': 'app.json', 'field': 'retries', 'value': 'bad',
+             'error_type': 'ValueError', 'detail': 'invalid integer', 'status': 503}},
+        {'code': 'dependency_http_failed', 'scope': {'service': 'app'}, 'target_id': 'host-b',
+         'evidence_id': 'b', 'quote': 'HTTP 503', 'summary': 'HTTP失败'},
+    ]
+    advice = manual_recommendations(findings, resolution={'status': 'resolved', 'allowed_services': ['app']})
+    assert len(advice) == 2
+    assert {item.get('target_id') for item in advice} == {'host-a', 'host-b'}
+    report = format_manual_recommendations(advice)
+    assert 'host-a' in report and 'host-b' in report
+    bundle = build_bundle({'kind': 'localized_fault', 'target_id': 'host-a',
+                           'observed_findings': findings, 'recommendations': advice})
+    for action in bundle['actions'].values():
+        assert bundle['objects'][action['object_id']]['target_id'] == action['recommendation']['target_id']
+
+
+@pytest.mark.parametrize('legacy_target', ['missing', None, ''])
+def test_legacy_advice_uses_diagnosis_target_for_object_and_aliases(legacy_target):
+    from src.agent.aiops.reporting import build_bundle
+
+    findings = [{'code': code, 'scope': scope, 'target_id': 'host-a',
+                 'evidence_id': str(index), 'quote': 'fact', 'summary': '异常'}
+        for index, (code, scope) in enumerate([
+            ('service_not_running', {'service': 'app'}),
+            ('port_not_listening', {'local_port': 8080})])]
+    advice = manual_recommendations(findings[:1])
+    advice[0]['related_scopes'] = [{'local_port': 8080}]
+    if legacy_target == 'missing':
+        advice[0].pop('target_id')
+    else:
+        advice[0]['target_id'] = legacy_target
+    bundle = build_bundle({'kind': 'localized_fault', 'target_id': 'host-a',
+                           'observed_findings': findings, 'recommendations': advice})
+
+    assert len(bundle['objects']) == 1
+    action, = bundle['actions'].values()
+    assert bundle['objects'][action['object_id']]['target_id'] == 'host-a'
+    assert action['recommendation']['target_id'] == 'host-a'
+
+
 @pytest.mark.parametrize('mapping,host,expected', [
     ({'dep': 'svc'}, '127.0.0.1', 1), ({}, '127.0.0.1', 3), ({'dep': 'svc'}, 'remote.example', 3)])
 def test_same_business_advice_merges_only_explicit_local_mapping(mapping, host, expected):

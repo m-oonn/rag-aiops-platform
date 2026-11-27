@@ -5,7 +5,7 @@
 """
 from prometheus_client import Counter, Histogram, Gauge
 
-# 1) AIOps 诊断总次数(按结果切片: success/failed/timeout)
+# 1) AIOps 初始诊断流结束次数，按成功、失败、待审批或中断区分
 AIOPS_DIAGNOSIS_TOTAL = Counter(
     "aiops_diagnosis_total",
     "AIOps 故障诊断总次数",

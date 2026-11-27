@@ -1583,6 +1583,48 @@ async def test_observation_progress_compares_payloads_and_keeps_sampling_times(m
 
 
 @pytest.mark.asyncio
+async def test_progress_compares_only_same_probe_query_in_collection_order(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from src.probe.protocol import evidence
+    from src.settings import settings
+
+    current = state()
+    now = datetime.now(timezone.utc) - timedelta(seconds=5)
+    operations = [
+        ('ports', {'local_port': 8080, 'ports': [], 'matched_count': 0}, now),
+        ('ports', {'local_port': 8081, 'ports': [], 'matched_count': 0}, now),
+        ('text_logs', {'service': 'orders', 'contains': 'failed', 'lines': []}, now),
+        ('text_logs', {'service': 'orders', 'contains': 'recovered', 'lines': []}, now),
+    ]
+    current['raw_evidence'] = [('check', json.dumps(evidence(
+        target_id=settings.PROBE_TARGET_ID, operation=operation, payload=payload,
+        collected_at=when.isoformat(),
+    ))) for operation, payload, when in operations]
+    records = module.evidence_index(current)
+    assert len(records) == 4
+    assert module.observation_progress(records) == []
+
+    old = now.astimezone(timezone(timedelta(hours=8))) - timedelta(seconds=5)
+    current['raw_evidence'].append(('late arrival', json.dumps(evidence(
+        target_id=settings.PROBE_TARGET_ID, operation='ports', payload=operations[0][1],
+        collected_at=old.isoformat(),
+    ))))
+    progress = module.observation_progress(module.evidence_index(current))
+    assert len(progress) == 1
+    comparison = progress[0]
+    assert comparison['query'] == {'local_port': 8080}
+    assert comparison['previous_evidence_id'] == 'e5.1'
+    assert comparison['latest_evidence_id'] == 'e1.1'
+    assert comparison['previous_collected_at'] == old.isoformat()
+    assert comparison['latest_collected_at'] == now.isoformat()
+    assert comparison['payload_unchanged'] is True
+    invoke = AsyncMock(return_value=decision(next_check='Check current port status'))
+    monkeypatch.setattr(module, 'ainvoke_structured', invoke)
+    await module.InvestigationStrategy().decide(current)
+    assert json.loads(invoke.call_args.args[3]['progress']) == progress
+
+
+@pytest.mark.asyncio
 async def test_identical_probe_observation_is_not_treated_as_new_progress(monkeypatch):
     from src.probe.protocol import evidence
     from src.settings import settings

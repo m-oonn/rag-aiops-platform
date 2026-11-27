@@ -432,6 +432,8 @@ def test_verified_observation_condition_is_not_reported_as_unresolved():
 @pytest.mark.asyncio
 async def test_concrete_executor_runs_exact_query_without_model_reselection(monkeypatch):
     ex = importlib.import_module('src.agent.aiops.executor')
+    monkeypatch.setattr(ex.run_store, 'start_tool_call', Mock(return_value='test-call'))
+    monkeypatch.setattr(ex.run_store, 'finish_tool_call_or_raise', Mock())
     async def probe(dependency: str):
         """Return a constructed observation."""
         return evidence(target_id=settings.PROBE_TARGET_ID, operation='dependency_probe',
@@ -444,7 +446,8 @@ async def test_concrete_executor_runs_exact_query_without_model_reselection(monk
     monkeypatch.setattr(ex, '_get_tools_for_state', AsyncMock(return_value=([tool], None)))
     model = Mock(side_effect=AssertionError('concrete check must not call model'))
     monkeypatch.setattr(ex, 'create_agent_llm', model)
-    current = {**state(), 'autonomous_investigation': True, 'investigation_memory': decision().model_dump()}
+    current = {**state(), 'autonomous_investigation': True, 'thread_id': 'test-run',
+               'investigation_memory': decision().model_dump()}
     result, raw = await ex._run_step('inspect entry', current)
     tool.ainvoke.assert_awaited_once_with({'dependency': 'entry'})
     model.assert_not_called()
@@ -458,6 +461,8 @@ async def test_concrete_executor_runs_exact_query_without_model_reselection(monk
 @pytest.mark.asyncio
 async def test_unavailable_event_query_runs_alternative_and_consumes_result(monkeypatch):
     ex = importlib.import_module('src.agent.aiops.executor')
+    monkeypatch.setattr(ex.run_store, 'start_tool_call', Mock(return_value='test-call'))
+    monkeypatch.setattr(ex.run_store, 'finish_tool_call_or_raise', Mock())
     current = state(('inventory', {'configured_services': {'entry': {'event_logs_available': False}}}))
     current['investigation_tools'].append({'name': 'probe_event_log'})
     alternative = inv.Alternative(explanation='dependency_probe/entry: tcp == \"failed\"',
@@ -479,7 +484,7 @@ async def test_unavailable_event_query_runs_alternative_and_consumes_result(monk
         ainvoke=AsyncMock(side_effect=invoke))
     monkeypatch.setattr(ex, '_get_tools_for_state', AsyncMock(return_value=([tool], None)))
     monkeypatch.setattr(ex, 'create_agent_llm', Mock(side_effect=AssertionError('no model needed')))
-    current.update(scheduled, autonomous_investigation=True)
+    current.update(scheduled, autonomous_investigation=True, thread_id='test-run')
     step = scheduled['plan'][0]
     text, raw = await ex._run_step(step, current)
     tool.ainvoke.assert_awaited_once_with({'dependency': 'entry'})

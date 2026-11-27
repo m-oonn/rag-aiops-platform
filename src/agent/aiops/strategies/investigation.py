@@ -17,9 +17,13 @@ from src.agent.aiops.evidence_sources import format_knowledge_references, knowle
 from src.agent.aiops.recommendations import manual_recommendations, format_manual_recommendations
 from src.agent.aiops.observations import (
     observation_clues, FAULT_LABELS, current_probe_records, in_business_scope, dependency_healthy,
+    dependency_http_status,
 )
 from src.agent.aiops.strategies.base import BaseReplanStrategy
-from src.probe.evidence import EvidenceValidationError, PROBE_TOOL_OPERATIONS, validate_evidence, diagnostic_fingerprint
+from src.probe.evidence import (
+    EvidenceValidationError, PROBE_TOOL_OPERATIONS, validate_evidence, diagnostic_fingerprint,
+    probe_collection_time,
+)
 from src.probe.protocol import redact
 from src.settings import settings
 
@@ -358,7 +362,7 @@ def _evidence_index(state, *, now=None, expired_only=False):
                     if not expired_only or str(exc) != 'evidence is expired':
                         continue
                     try:
-                        collected = datetime.fromisoformat(str(payload['collected_at']).replace('Z', '+00:00'))
+                        collected = probe_collection_time(payload['collected_at'])
                         validate_evidence(payload, target_id=settings.PROBE_TARGET_ID, now=collected)
                     except (EvidenceValidationError, ValueError, TypeError):
                         continue
@@ -1165,6 +1169,26 @@ def _uncovered_scope_followup(state, records):
             return {'check': check.model_dump(), 'condition': condition,
                     'explanation': condition_statement(condition),
                     'reason': '原领先候选被反驳；登记服务进程尚未取得本次现场快照'}
+    if 'probe_port_snapshot' in available:
+        ports = dict.fromkeys(port for service in resolution.get('services', {}).values()
+                             for port in service.get('expected_ports', []))
+        for port in ports:
+            if any(value.get('operation') == 'ports' and value['payload'].get('local_port') == port
+                   for value in observations):
+                continue
+            check = CandidateCheck(
+                next_check=f'核对登记端口 {port} 是否监听',
+                next_tools=['probe_port_snapshot'],
+                discriminating_question=f'登记端口 {port} 是否存在监听',
+                expected_observation='完整快照中没有监听支持端口未监听；存在监听只证实本项现场状态',
+                next_arguments={'probe_port_snapshot': {'local_port': port, 'listening_only': True}},
+            )
+            if eligible(check):
+                condition = ObservationCondition(operation='ports', object_name=str(port),
+                                                 field='listening', expected=False)
+                return {'check': check.model_dump(), 'condition': condition,
+                        'explanation': condition_statement(condition),
+                        'reason': '登记端口尚未取得本次定向监听快照'}
     return None
 
 
@@ -1255,7 +1279,8 @@ def _endpoint_cause_followup(state, records):
                                       '若成功则不能确认配置端点错配'),
                 next_arguments={'probe_dependency_probe': {'dependency': upstream_dependency}},
             )
-            return {'check': check.model_dump(), 'dependency': upstream_dependency}
+            return {'check': check.model_dump(), 'dependency': upstream_dependency,
+                    'reason': '配置错配直接证据链缺少当前配置端点的失败探测，已自动排队一次具体依赖检查。'}
     return None
 
 
@@ -1266,6 +1291,28 @@ def _valid_citations(citations, records):
         and citation.quote in records[citation.evidence_id]["payload"]
         for citation in citations
     )
+
+
+def _health_service_conditions(state, records):
+    resolution = state.get('target_resolution') or {}
+    configured = _configured_source_context(state, records).get('services', {})
+    conditions = []
+    for service in dict.fromkeys(resolution.get('allowed_services', [])):
+        config = configured.get(service, {})
+        if config.get('kind') == 'process':
+            condition = ObservationCondition(operation='processes', object_name=service,
+                field='process_present', expected=True)
+            conditions.append((service, condition, bool(config.get('process_names'))))
+        else:
+            condition = ObservationCondition(operation='services', object_name=service,
+                field='state', expected='running')
+            conditions.append((service, condition, True))
+    ports = dict.fromkeys(port for service in resolution.get('services', {}).values()
+                         for port in service.get('expected_ports', []))
+    for port in ports:
+        conditions.append((port, ObservationCondition(operation='ports', object_name=str(port),
+            field='listening', expected=True), True))
+    return conditions
 
 
 def _health_dependency_coverage(state, records, decision):
@@ -1306,8 +1353,9 @@ def _health_dependency_coverage(state, records, decision):
         observed = {}
         if body.get('tcp') in {'ok', 'failed'}:
             observed['tcp'] = body['tcp']
-        if type(http.get('status')) is int:
-            observed['http_status'] = http['status']
+        http_status = dependency_http_status(http)
+        if http_status is not None:
+            observed['http_status'] = http_status
         if http.get('error'):
             observed['http_error_present'] = True
         if body.get('query') is not None:
@@ -1315,13 +1363,12 @@ def _health_dependency_coverage(state, records, decision):
         complete = (not raw.get('truncated') and not body.get('error')
                     and (observed.get('tcp') == 'failed' or dependency_healthy(body)
                          or observed.get('query') in {'failed', 'no_worker_reply'}
-                         or 'http_status' in observed or 'http_error_present' in observed))
+                         or http_status is not None))
         supporting_cited = evidence_id in supporting_ids
         alternative_cited = evidence_id in alternative_ids
-        abnormal = bool(observed.get('tcp') == 'failed' or observed.get('http_error_present')
-                        or observed.get('query') in {'failed', 'no_worker_reply'}
-                        or (type(observed.get('http_status')) is int
-                            and observed['http_status'] >= 400))
+        abnormal = (observed.get('tcp') == 'failed'
+                    or observed.get('query') in {'failed', 'no_worker_reply'}
+                    or (http_status is not None and not 200 <= http_status < 300))
         status = ('collected_incomplete' if not complete else
                   'valid_collected_as_excluded_alternative' if abnormal and alternative_cited else
                   'collected_contradicts_proposed_conclusion' if abnormal else
@@ -1331,22 +1378,16 @@ def _health_dependency_coverage(state, records, decision):
             'evidence_ids': [evidence_id], 'observed': observed,
             'supporting_cited': supporting_cited, 'alternative_cited': alternative_cited})
     coverage = []
-    requirements = [('services', service) for service in resolution.get('allowed_services', [])]
-    requirements += [('ports', port) for service in resolution.get('services', {}).values()
-                     for port in service.get('expected_ports', [])]
-    for operation, obj in requirements:
-        matches = [(key, json.loads(record['payload'])) for key, record in scoped.items()
-            if json.loads(record['payload']).get('operation') == operation
-            and json.loads(record['payload']).get('payload', {}).get(
-                'service' if operation == 'services' else 'local_port') == obj]
+    for obj, condition, configured in _health_service_conditions(state, scoped):
+        operation = condition.operation
+        matches = [(key, raw) for key, record in scoped.items()
+            if (raw := json.loads(record['payload'])).get('operation') == operation
+            and raw.get('payload', {}).get('local_port' if operation == 'ports' else 'service') == obj]
         key, raw = matches[-1] if matches else ('', {})
-        body = raw.get('payload') or {}
-        valid = bool(key and not raw.get('truncated') and not body.get('error'))
-        healthy = (body.get('state') == 'running' if operation == 'services' else
-                   any(row.get('status') == 'LISTEN' and (row.get('local') or {}).get('port') == obj
-                       for row in body.get('ports', [])))
+        observed = _condition_value(raw, condition) if key and configured else None
+        healthy = observed == condition.expected
         coverage.append({'operation': operation, 'object': obj, 'evidence_id': key,
-            'status': 'not_collected' if not key else 'collected_incomplete' if not valid else
+            'status': 'not_collected' if not key else 'collected_incomplete' if observed is None else
                 'collected_contradicts_proposed_conclusion' if not healthy else
                 'valid_collected_and_supporting_cited' if key in supporting_ids else
                 'valid_collected_but_supporting_uncited'})
@@ -1374,8 +1415,7 @@ def _condition_citations(condition, key, record):
                     quotes.append(Citation(evidence_id=key, quote=quote))
         return quotes
     fields = {
-        'dependency_probe': ('dependency', 'tcp') if condition.field == 'tcp'
-            else ('dependency', 'http'),
+        'dependency_probe': ('dependency', 'http' if condition.field == 'http.status' else condition.field),
         'services': ('service', 'state'),
         'ports': ('local_port', 'matched_count', 'listening_only', 'ports'),
         'processes': ('service', 'matched_count', 'skipped_count', 'processes'),
@@ -1407,7 +1447,7 @@ def _citation_snippets(record):
             if quote and quote in raw:
                 quotes.append(quote)
     if isinstance(body, dict):
-        keys = ('dependency', 'service', 'local_port', 'tcp', 'tcp_error', 'http', 'state',
+        keys = ('dependency', 'service', 'local_port', 'tcp', 'tcp_error', 'http', 'state', 'query', 'error_category',
                 'processes', 'ports', 'matched_count', 'skipped_count', 'error', 'path', 'lines',
                 'values', 'static_mounts', 'source_sha256', 'missing_keys', 'source',
                 'runtime_effective_values_confirmed', 'bound_configuration_confirmed', 'runtime_identity',
@@ -1538,7 +1578,6 @@ def _auto_complete_healthy_decision(decision, state, scoped_records):
         return value, body
 
     dependencies = list(dict.fromkeys(resolution.get('allowed_dependencies', [])))
-    services = list(dict.fromkeys(resolution.get('allowed_services', [])))
     dependency_records = {}
     for dependency in dependencies:
         for key, record in scoped_records.items():
@@ -1553,37 +1592,16 @@ def _auto_complete_healthy_decision(decision, state, scoped_records):
                 dependency_records[dependency] = (key, record)
                 break
 
-    configured = {}
-    for record in scoped_records.values():
-        parsed = payload_for('', record)
-        if parsed and parsed[0].get('operation') == 'inventory':
-            configured = parsed[1].get('configured_services', {})
-            break
-
-    service_records = {}
-    for service in services:
-        cfg = configured.get(service, {})
-        kind = cfg.get('kind')
-        for key, record in scoped_records.items():
-            parsed = payload_for(key, record)
-            if not parsed:
-                continue
-            value, body = parsed
-            if kind == 'process':
-                healthy = (value.get('operation') == 'processes'
-                           and body.get('service') == service
-                           and body.get('skipped_count') == 0
-                           and isinstance(body.get('processes'), list)
-                           and bool(body.get('processes')))
-            else:
-                healthy = (value.get('operation') == 'services'
-                           and body.get('service') == service
-                           and body.get('state') == 'running')
-            if healthy:
-                service_records[service] = (key, record, kind)
-                break
-
-    if set(dependency_records) != set(dependencies) or set(service_records) != set(services):
+    required_records = []
+    for obj, condition, configured in _health_service_conditions(state, scoped_records):
+        match = next(((key, record) for key, record in scoped_records.items()
+            if configured and _condition_value(json.loads(record['payload']), condition) == condition.expected), None)
+        if match is None:
+            if condition.operation != 'ports':
+                return
+        else:
+            required_records.append((*match, condition))
+    if set(dependency_records) != set(dependencies):
         return
 
     citations = []
@@ -1591,8 +1609,9 @@ def _auto_complete_healthy_decision(decision, state, scoped_records):
         citation = _record_citation(key, record, ('dependency', 'tcp', 'http', 'query'))
         if citation:
             citations.append(citation)
-    for key, record, kind in service_records.values():
-        citation = _record_citation(key, record, ('service', 'processes', 'state'))
+    for key, record, condition in required_records:
+        fields = ('local_port', 'ports') if condition.operation == 'ports' else ('service', 'processes', 'state')
+        citation = _record_citation(key, record, fields)
         if citation:
             citations.append(citation)
     if not citations:
@@ -1618,13 +1637,11 @@ def _auto_complete_healthy_decision(decision, state, scoped_records):
                 condition=ObservationCondition(operation='dependency_probe',
                     object_name=dependency, field='tcp', expected='failed'),
                 verification='predicate_verified'))
-        for service, (key, record, kind) in service_records.items():
-            if kind == 'process':
-                condition = ObservationCondition(operation='processes', object_name=service,
-                    field='process_present', expected=False)
-            else:
-                condition = ObservationCondition(operation='services', object_name=service,
-                    field='state', expected='stopped')
+        for key, record, condition in required_records:
+            if condition.operation == 'ports':
+                continue
+            condition = condition.model_copy(update={
+                'expected': False if condition.operation == 'processes' else 'stopped'})
             citation = _record_citation(key, record, ('service', 'processes', 'state'))
             alternatives.append(Alternative(
                 explanation=condition_statement(condition), status='excluded',
@@ -1716,8 +1733,7 @@ def _condition_value(payload, condition):
         if condition.field == 'tcp':
             return body.get('tcp') if body.get('tcp') in {'ok', 'failed'} else None
         if condition.field == 'http.status':
-            http = body.get('http') or {}
-            return http.get('status') if not http.get('error') and type(http.get('status')) is int else None
+            return dependency_http_status(body.get('http'))
         if condition.field in {'query', 'error_category'}:
             candidate = body.get(condition.field)
             observed = condition.model_copy(update={'expected': candidate})
@@ -1737,11 +1753,13 @@ def _condition_value(payload, condition):
         return any(row.get('status') == 'LISTEN' and (row.get('local') or {}).get('port') == body['local_port']
                    for row in body['ports'])
     elif operation == 'processes':
-        if condition.field != 'process_present' or body.get('skipped_count') != 0 or not isinstance(body.get('processes'), list):
+        if condition.field != 'process_present' or not isinstance(body.get('processes'), list):
             return None
         if condition.object_name and body.get('service') != condition.object_name:
             return None
-        return bool(body.get('processes'))
+        if body['processes']:
+            return True
+        return False if body.get('skipped_count') == 0 else None
     return None
 
 
@@ -2404,15 +2422,14 @@ def _downstream_endpoint_mismatch_findings(records, state):
                 continue
             registered_id, registered_raw, registered_body = registered
             upstream_id, upstream_raw, upstream_body = upstream
-            registered_http = registered_body.get('http') or {}
+            registered_status = dependency_http_status(registered_body.get('http'))
             registered_port = registered_body.get('port')
             upstream_port = upstream_body.get('port')
             if (type(configured_port) is not int or type(registered_port) is not int
                     or type(upstream_port) is not int or configured_port != upstream_port
                     or configured_port == registered_port or upstream_body.get('tcp') != 'failed'
                     or registered_body.get('tcp') != 'ok'
-                    or not isinstance(registered_http.get('status'), int)
-                    or not 200 <= registered_http['status'] < 300):
+                    or registered_status is None or not 200 <= registered_status < 300):
                 continue
             findings.append({
                 'code': 'configured_downstream_endpoint_mismatch',
@@ -2428,7 +2445,7 @@ def _downstream_endpoint_mismatch_findings(records, state):
                 'quote': json.dumps(config_body, ensure_ascii=False),
                 'summary': (f'{service} 独立配置快照中的 {field}={configured_port}，与已登记 '
                             f'{registered_name} 端口 {registered_port} 不一致；该配置值对应的 '
-                            f'{service}_upstream 探测 TCP 失败，而登记服务 HTTP {registered_http["status"]}'),
+                            f'{service}_upstream 探测 TCP 失败，而登记服务 HTTP {registered_status}'),
                 'related_evidence': [
                     {'evidence_id': upstream_id, 'quote': json.dumps(upstream_body, ensure_ascii=False)},
                     {'evidence_id': registered_id, 'quote': json.dumps(registered_body, ensure_ascii=False)},
@@ -2441,45 +2458,86 @@ def _downstream_endpoint_mismatch_findings(records, state):
     return findings
 
 
+def _endpoint_request_log_evidence(current, finding, scope):
+    mismatch = finding['endpoint_mismatch']
+    config = json.loads(current[finding['evidence_id']]['payload'])['payload']
+    source_hash = config.get('source_sha256')
+    app_events, edge_events = [], []
+    if not source_hash:
+        return app_events, edge_events
+    for evidence_id, record in current.items():
+        raw = json.loads(record['payload'])
+        body = raw.get('payload') or {}
+        if (raw.get('operation') != 'text_logs' or body.get('error') or raw.get('truncated')
+                or not in_business_scope(raw, scope, current)):
+            continue
+        for line in body.get('lines', []):
+            try:
+                event = json.loads(line)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(event, dict):
+                continue
+            status = event.get('status')
+            request_id = event.get('request_id')
+            if (event.get('event') != 'request_completed' or event.get('path') != '/api/availability'
+                    or type(status) is not int or status < 500 or not request_id):
+                continue
+            upstream = event.get('upstream')
+            configuration = event.get('configuration')
+            if (body.get('service') == mismatch['service'] and event.get('detail') == 'upstream connection failed'
+                    and isinstance(upstream, dict) and upstream.get('port') == mismatch['configured_port']
+                    and isinstance(configuration, dict) and configuration.get('source_sha256') == source_hash):
+                app_events.append((evidence_id, request_id))
+            elif body.get('service') == 'edge':
+                edge_events.append((evidence_id, request_id))
+    return app_events, edge_events
+
+
+def _endpoint_entry_log_followup(state, records):
+    """Complete the request chain with one concrete, registered entry-log read."""
+    scope = state.get('target_resolution') or {}
+    tool = 'probe_text_log'
+    if ('edge' not in scope.get('allowed_services', [])
+            or tool not in {item.get('name') for item in state.get('investigation_tools', [])}):
+        return None
+    current = current_probe_records(records)
+    inventories = [raw for row in current.values() if (raw := json.loads(row['payload'])).get('operation') == 'inventory'
+                   and in_business_scope(raw, scope, current) and not raw.get('truncated') and not raw['payload'].get('error')]
+    inventory = max(inventories, key=lambda raw: probe_collection_time(raw['collected_at']), default={}).get('payload', {})
+    edge = (inventory.get('configured_services') or {}).get('edge') or {}
+    path = next((path for path in edge.get('text_logs', []) if isinstance(path, str)
+                 and path.strip() and not any(char in path for char in '*?[')), None)
+    if not path or edge.get('text_logs_available') is not True:
+        return None
+    needs_entry_log = False
+    for finding in _downstream_endpoint_mismatch_findings(current, state):
+        app_events, edge_events = _endpoint_request_log_evidence(current, finding, scope)
+        if any(app_id == edge_id for _, app_id in app_events for _, edge_id in edge_events):
+            return None
+        needs_entry_log |= bool(app_events)
+    if not needs_entry_log:
+        return None
+    check = CandidateCheck(
+        next_check='读取 edge 入口日志，核对与应用失败请求编号一致的入口响应',
+        next_tools=[tool],
+        discriminating_question='同一个请求是否既在应用内连接下游失败，又在入口返回 5xx？',
+        expected_observation='入口日志记录相同请求编号的 /api/availability 及 5xx；查不到则不确认该根因',
+        next_arguments={tool: {'service': 'edge', 'path': path, 'lines': 100}},
+    )
+    return {'check': check.model_dump(), 'service': 'edge',
+            'reason': '配置错配直接证据链缺少同请求的入口日志，已排队一次入口日志检查。'}
+
+
 def _confirmed_endpoint_cause_evidence(records, state):
     """Return the complete evidence set for the one directly verifiable endpoint cause."""
     current = current_probe_records(records)
+    scope = state.get('target_resolution') or {}
     for finding in _downstream_endpoint_mismatch_findings(records, state):
-        mismatch = finding['endpoint_mismatch']
-        config = json.loads(current[finding['evidence_id']]['payload'])['payload']
-        source_hash = config.get('source_sha256')
-        if not source_hash:
-            continue
-        app_events, edge_events = [], []
-        for evidence_id, record in current.items():
-            raw = json.loads(record['payload'])
-            body = raw.get('payload') or {}
-            if raw.get('operation') != 'text_logs' or body.get('error') or raw.get('truncated'):
-                continue
-            for line in body.get('lines', []):
-                try:
-                    event = json.loads(line)
-                except (TypeError, ValueError):
-                    continue
-                if not isinstance(event, dict):
-                    continue
-                status = event.get('status')
-                upstream = event.get('upstream')
-                configuration = event.get('configuration')
-                if (body.get('service') == mismatch['service'] and event.get('event') == 'request_completed'
-                        and event.get('path') == '/api/availability' and type(status) is int and status >= 500
-                        and event.get('detail') == 'upstream connection failed'
-                        and isinstance(upstream, dict) and upstream.get('port') == mismatch['configured_port']
-                        and isinstance(configuration, dict) and configuration.get('source_sha256') == source_hash
-                        and event.get('request_id')):
-                    app_events.append((evidence_id, event))
-                elif (body.get('service') == 'edge' and event.get('event') == 'request_completed'
-                        and event.get('path') == '/api/availability' and type(status) is int and status >= 500
-                        and event.get('request_id')):
-                    edge_events.append((evidence_id, event))
-        for app_id, app_event in app_events:
-            for edge_id, edge_event in edge_events:
-                if app_event['request_id'] == edge_event['request_id']:
+        app_events, edge_events = _endpoint_request_log_evidence(current, finding, scope)
+        for app_id, app_request_id in app_events:
+            for edge_id, edge_request_id in edge_events:
+                if app_request_id == edge_request_id:
                     return {finding['evidence_id'],
                         *[item['evidence_id'] for item in finding['related_evidence']], app_id, edge_id}
     return set()
@@ -2799,7 +2857,8 @@ def _evidence_summaries(records, state):
         elif error:
             result = f"unavailable ({error})"
         elif operation == 'dependency_probe':
-            http = payload.get('http') or {}
+            http = payload.get('http')
+            status = dependency_http_status(http)
             result = f"TCP {payload.get('tcp', 'unknown')}"
             if payload.get('query'):
                 result += f", {payload.get('probe_kind', 'application')} query {payload['query']}"
@@ -2807,10 +2866,11 @@ def _evidence_summaries(records, state):
                 result += f", health component {payload.get('health_component')} {payload['health_query']}; endpoint binding unverified"
             if payload.get('error_category'):
                 result += f", error category {payload['error_category']}"
-            if 'status' in http:
-                result += f", HTTP {http['status']}"
-            elif http.get('error'):
-                result += f", HTTP unavailable ({str(http['error'])[:120]})"
+            if status is not None:
+                result += f", HTTP {status}"
+            elif 'http' in payload:
+                http_error = http.get('error') if isinstance(http, dict) else None
+                result += f", HTTP unavailable ({str(http_error or 'no valid status')[:120]})"
         elif operation == 'services':
             result = f"state {payload.get('state', 'unknown')}"
         elif operation == 'ports':
@@ -2851,7 +2911,7 @@ def superseded_citations(citations, records):
     for key, record in records.items():
         value = json.loads(record['payload'])
         if value.get('data_source') == 'probe_target':
-            timestamp = datetime.fromisoformat(value['collected_at'].replace('Z', '+00:00'))
+            timestamp = probe_collection_time(value['collected_at'])
             scope = _observation_scope(value)
             if scope not in latest or timestamp >= latest[scope][2]:
                 latest[scope] = (key, diagnostic_fingerprint(value), timestamp)
@@ -2919,17 +2979,16 @@ def observation_progress(records):
         value = json.loads(record['payload'])
         if value.get('data_source') != 'probe_target':
             continue
-        payload = value.get('payload') or {}
-        scope = (value['target_id'], value['operation'], payload.get('service'),
-                 payload.get('sort_by'), payload.get('dependency'))
-        grouped.setdefault(scope, []).append((key, value))
+        grouped.setdefault(_observation_scope(value), []).append((key, value))
     comparisons = []
     for scope, items in grouped.items():
         if len(items) < 2:
             continue
+        items.sort(key=lambda item: probe_collection_time(item[1]['collected_at']))
         (previous_id, previous), (latest_id, latest) = items[-2:]
-        comparison = {'target_id': scope[0], 'operation': scope[1], 'service': scope[2],
-            'sort_by': scope[3], 'dependency': scope[4],
+        query = {name: json.loads(value) for name, value in scope[2]}
+        comparison = {'target_id': scope[0], 'operation': scope[1], 'service': query.get('service'),
+            'sort_by': query.get('sort_by'), 'dependency': query.get('dependency'), 'query': query,
             'previous_evidence_id': previous_id, 'latest_evidence_id': latest_id,
             'previous_collected_at': previous['collected_at'],
             'latest_collected_at': latest['collected_at'],
@@ -3099,7 +3158,7 @@ def _configured_source_context(state, records):
         and not raw.get('truncated') and not raw.get('payload', {}).get('error')]
     if not inventories:
         return {}
-    key, raw = max(inventories, key=lambda item: datetime.fromisoformat(item[1]['collected_at'].replace('Z', '+00:00')))
+    key, raw = max(inventories, key=lambda item: probe_collection_time(item[1]['collected_at']))
     scope = state.get('target_resolution') or {}
     services = {name: cfg for name, cfg in raw['payload'].get('configured_services', {}).items()
         if scope.get('status') != 'resolved' or name in scope.get('allowed_services', [])}
@@ -3330,8 +3389,11 @@ def compact_fact_lines(records, state):
             continue
         operation = raw.get('operation')
         if operation == 'dependency_probe':
-            http = body.get('http') or {}
-            lines.append(f"{body.get('dependency')}：TCP={body.get('tcp', '未知')}，HTTP={http.get('status', http.get('error', '未返回'))} [{key}]")
+            http = body.get('http')
+            status = dependency_http_status(http)
+            error = http.get('error') if isinstance(http, dict) else None
+            result = status if status is not None else (error or '未返回')
+            lines.append(f"{body.get('dependency')}：TCP={body.get('tcp', '未知')}，HTTP={result} [{key}]")
         elif operation == 'ports':
             listeners = [f"{row.get('local', {}).get('port')} / PID {row.get('pid', '未知')}"
                          for row in body.get('ports', []) if row.get('status') == 'LISTEN']
@@ -3589,7 +3651,7 @@ def repeated_probe_arguments(tool, arguments, state, *, records=None):
             continue
         if probe_query_key(tool, value.get('payload') or {}, observation=True) == key:
             observations.append(value)
-    observations.sort(key=lambda value: datetime.fromisoformat(value['collected_at'].replace('Z', '+00:00')))
+    observations.sort(key=lambda value: probe_collection_time(value['collected_at']))
     if len(observations) < 2:
         return False
     latest = []
@@ -4339,13 +4401,17 @@ def decide_from_evidence(state, proposed, records, *, previous_records=None,
     if decision.outcome == 'healthy':
         observations = [json.loads(records[c.evidence_id]['payload']) for c in decision.supporting_evidence
                         if c.evidence_id in records]
-        sufficient = (sufficient and not _localized_findings(records, state)
-                      and decision.conclusion_level == 'healthy_within_scope') and any(
-            o.get('operation') in {'services', 'dependency_probe'}
-            and not o.get('truncated') and not o.get('payload', {}).get('error')
-            and (o.get('payload', {}).get('state') == 'running'
-                 or (o.get('operation') == 'dependency_probe' and dependency_healthy(o.get('payload', {}))))
+        health_requirements = _health_service_conditions(state, scoped_records)
+        has_registered_presence = any(configured and condition.operation == 'processes'
+            and any(_condition_value(o, condition) is True for o in observations)
+            for _, condition, configured in health_requirements)
+        has_normal_observation = any(not o.get('truncated') and not o['payload'].get('error')
+            and (o.get('operation') == 'services' and o['payload'].get('state') == 'running'
+                 or o.get('operation') == 'dependency_probe' and dependency_healthy(o['payload']))
             for o in observations)
+        sufficient = (sufficient and not _localized_findings(records, state)
+                      and decision.conclusion_level == 'healthy_within_scope'
+                      and (has_normal_observation or has_registered_presence))
     else:
         sufficient = (sufficient and decision.conclusion_level == 'confirmed_cause'
             and bool(required_cause_evidence)
@@ -4367,31 +4433,12 @@ def decide_from_evidence(state, proposed, records, *, previous_records=None,
             sufficient = False
         if resolution.get('status') == 'resolved':
             required_dependencies = set(resolution.get('allowed_dependencies', []))
-            required_services = set(resolution.get('allowed_services', []))
-            configured = {}
-            for record in scoped_records.values():
-                value = json.loads(record['payload'])
-                if value.get('operation') == 'inventory' and not value.get('truncated') and not value['payload'].get('error'):
-                    configured = value['payload'].get('configured_services', {})
             normal_dependencies = {o['payload'].get('dependency') for o in observations
-                if o.get('operation') == 'dependency_probe' and dependency_healthy(o.get('payload', {}))
-                and not o.get('truncated')}
-            normal_services = {o['payload'].get('service') for o in observations
-                if o.get('operation') == 'services' and o.get('payload', {}).get('state') == 'running'
+                if o.get('operation') == 'dependency_probe' and dependency_healthy(o['payload'])
                 and not o.get('truncated') and not o['payload'].get('error')}
-            normal_services.update(o['payload'].get('service') for o in observations
-                if o.get('operation') == 'processes' and not o.get('truncated')
-                and not o['payload'].get('error') and o['payload'].get('processes')
-                and configured.get(o['payload'].get('service'), {}).get('kind') == 'process'
-                and configured.get(o['payload'].get('service'), {}).get('process_names'))
             sufficient = (not resolution.get('mismatches') and required_dependencies <= normal_dependencies
-                          and required_services <= normal_services and sufficient)
-            for service in resolution.get('services', {}).values():
-                for port in service.get('expected_ports', []):
-                    sufficient = sufficient and any(o.get('operation') == 'ports'
-                        and not o.get('truncated') and not o.get('payload', {}).get('error')
-                        and any((row.get('local') or {}).get('port') == port and row.get('status') == 'LISTEN'
-                                for row in o['payload'].get('ports', [])) for o in observations)
+                and all(configured and any(_condition_value(o, condition) == condition.expected for o in observations)
+                        for _, condition, configured in health_requirements))
     if sufficient and not decision.next_check.strip():
         lines = ["当前检查范围内未发现故障" if decision.outcome == "healthy"
                  else f"根因：{decision.root_cause}", "现场证据："]
@@ -4432,26 +4479,27 @@ def decide_from_evidence(state, proposed, records, *, previous_records=None,
         check_error = _repeated_probe_check_error(decision, records, state if state.get('target_resolution') else None)
     if next_check and completed_check_error(decision_data, state, scoped_records) and not check_error:
         check_error = '下一项计划检查已执行，未形成新的可执行检查；系统未独立验证当前可用检查是否已穷尽。'
-    # Endpoint-cause confirmation needs a probe of the configured upstream
-    # dependency in addition to the registered endpoint probe.  If the model
-    # stopped after collecting the request-level failure chain, schedule that
-    # one concrete allow-listed check before falling back to localized_fault.
-    if not next_check:
-        endpoint_followup = _endpoint_cause_followup(state, records)
+    # A missing endpoint observation can become a concrete check before localization.
+    if not next_check and not identity_error:
+        endpoint_followup = (_endpoint_entry_log_followup(state, scoped_records)
+                             or _endpoint_cause_followup(state, records))
         if endpoint_followup:
-            for name, value in endpoint_followup['check'].items():
-                setattr(decision, name, value)
-            decision.next_question_id = ''
-            next_check = decision.next_check.strip()
-            check_error = followup_check_error(decision.model_dump(), state)
-            if not check_error:
-                from src.agent.aiops.probe_checks import progress_error
-                check_error = progress_error(decision.model_dump(), state, scoped_records)
-            tracking['endpoint_cause_followup'] = {
-                'dependency': endpoint_followup['dependency'],
-                'reason': '配置错配直接证据链缺少当前配置端点的失败探测，已自动排队一次具体依赖检查。',
-            }
-            update['investigation_memory'] = _decision_memory(decision, model_suggestion, records, state, tracking)
+            check = endpoint_followup['check']
+            from src.agent.aiops.probe_checks import progress_error
+            rejection = (followup_check_error(check, state) or progress_error(check, state, scoped_records)
+                         or completed_check_error(check, state, scoped_records))
+            if rejection:
+                check_error = ('未取得与应用失败请求编号匹配的入口日志。' + rejection
+                               if endpoint_followup.get('service') == 'edge' else rejection)
+            else:
+                for name, value in check.items():
+                    setattr(decision, name, value)
+                decision.next_question_id = ''
+                next_check = decision.next_check.strip()
+                check_error = ''
+                tracking['endpoint_cause_followup'] = {key: value for key, value in endpoint_followup.items()
+                    if key != 'check'}
+                update['investigation_memory'] = _decision_memory(decision, model_suggestion, records, state, tracking)
     if check_error:
         # Preserve the deterministic stop reason in the checkpoint as well
         # as in the human-facing report.  This makes a resumed run and an
