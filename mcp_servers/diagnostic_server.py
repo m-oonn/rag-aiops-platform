@@ -276,7 +276,9 @@ def diagnostic_read_evidence(name: str, max_bytes: int = 16384) -> dict[str, Any
 
 
 def _diagnostic_probe_dependency(name: str, timeout: float = 3.0, probe: str = "tcp") -> dict[str, Any]:
-    """探测配置中允许的依赖地址，只做 DNS/TCP 连通性检查。"""
+    """从配置目标执行指定的 DNS/TCP/健康检查，保留目标来源。"""
+    if probe not in {"dns", "tcp", "health"}:
+        return _unavailable("依赖探测方式无效；请选择dns/tcp/health后重试")
     if os.getenv("DIAGNOSTIC_SSH_CONFIG"):
         return _diagnostic_query("dependency", dependency=name, probe=probe)
     # A local-network probe must never masquerade as evidence from the SSH target.
@@ -288,32 +290,16 @@ def _diagnostic_probe_dependency(name: str, timeout: float = 3.0, probe: str = "
         return _unavailable("依赖未列入允许配置")
     host = entry.get("host")
     port = entry.get("port")
-    if not isinstance(host, str) or not isinstance(port, int) or not 1 <= port <= 65535:
+    if not isinstance(host, str) or not host.strip() or type(port) is not int or not 1 <= port <= 65535:
         return _unavailable("依赖配置无效")
-    started = _now()
     try:
-        with socket.create_connection((host, port), timeout=float(_limit(timeout, 3.0, 5.0))):
-            reachable = True
-    except OSError as exc:
-        return {
-            "data_source": "diagnostic_target",
-            "policy_version": _POLICY_VERSION,
-            "dependency": name,
-            "host": host,
-            "port": port,
-            "reachable": False,
-            "error_type": type(exc).__name__,
-            "checked_at": started,
-        }
-    return {
-        "data_source": "diagnostic_target",
-        "policy_version": _POLICY_VERSION,
-        "dependency": name,
-        "host": host,
-        "port": port,
-        "reachable": reachable,
-        "checked_at": started,
-    }
+        from mcp_servers.diagnostic_collector import collect
+        result = collect({"operation": "dependency", "dependency": name, "probe": probe},
+            {"target_id": os.environ["DIAGNOSTIC_LOCAL_TARGET_ID"], "dependencies": {name: entry}},
+            dependency_timeout=float(_limit(timeout, 3.0, 5.0)))
+        return {**result, "policy_version": _POLICY_VERSION, "checked_at": result["collected_at"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        return _unavailable("依赖检查未完成；请核对配置后重试")
 
 
 def _diagnostic_query(operation: str, service: str = "", lines: int = 100,
@@ -325,7 +311,7 @@ def _diagnostic_query(operation: str, service: str = "", lines: int = 100,
     if not config_path:
         return _unavailable("未配置单目标现场采集连接")
     try:
-        config = json.loads(Path(config_path).read_text())
+        config = json.loads(Path(config_path).read_text(encoding="utf-8"))
         # The mounted config and SSH key belong to the operator, not shell sandbox.
         argv = ["ssh", "-F", "/dev/null", "-T", "-o", "BatchMode=yes",
                 "-o", "StrictHostKeyChecking=yes", "-o", "ClearAllForwardings=yes",
@@ -337,14 +323,20 @@ def _diagnostic_query(operation: str, service: str = "", lines: int = 100,
         request = {"operation": operation, "service": service,
                    "lines": min(200, max(1, int(lines))), "dependency": dependency, "probe": probe}
         response = subprocess.run(argv, input=json.dumps(request), capture_output=True,
-                                  text=True, timeout=10)
+                                  text=True, encoding='utf-8', timeout=10)
         if len(response.stdout) > 65536:
             return _unavailable("采集端输出超过契约限制")
         payload = json.loads(response.stdout)
-        if (response.returncode or payload.get("data_source") != "diagnostic_target"
+        if (not isinstance(payload, dict) or response.returncode or payload.get("data_source") != "diagnostic_target"
                 or payload.get("target_id") != config["target_id"]
-                or payload.get("operation") != operation or not payload.get("collected_at")):
+                or payload.get("operation") != operation
+                or payload.get("service", "") != service
+                or (operation == "dependency" and (payload.get("dependency") != dependency
+                                                    or payload.get("probe") != probe))):
             return _unavailable("采集端身份/来源/时间或查询结果核验失败")
+        collected = datetime.fromisoformat(str(payload.get("collected_at", "")).replace("Z", "+00:00"))
+        if collected.tzinfo is None:
+            return _unavailable("采集端时间缺少时区；请修正采集配置后重试")
         root = _evidence_root()
         if root:
             name = f"query-{uuid.uuid4().hex}.json"

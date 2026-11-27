@@ -92,7 +92,7 @@ async def test_gateway_requires_collector_to_confirm_filter(monkeypatch, confirm
     from mcp_servers import probe_gateway
     from unittest.mock import AsyncMock
     payload = {'contains': 'Caused by:'} if confirmed else {}
-    tool = AsyncMock(return_value={'payload': payload})
+    tool = AsyncMock(return_value={'data_source': 'probe_target', 'payload': payload})
     monkeypatch.setattr(probe_gateway, '_tool', tool)
     if confirmed:
         await probe_gateway.probe_text_log.fn('web', 'docker://allowed-web-1/stdout', contains='Caused by:')

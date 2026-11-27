@@ -566,3 +566,93 @@ def test_dependency_bearer_stays_local_and_out_of_evidence(tmp_path, monkeypatch
     path.write_text((original + f"bearer_token_file = '{secret}'\n").replace('host = "127.0.0.1"', 'host = "example.com"'), encoding='utf-8')
     with pytest.raises(ProbeConfigError, match='loopback'):
         load_config(path)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("baseline_fails, valid_ack", [(True, True), (False, False)])
+async def test_probe_only_serves_after_ack_and_survives_baseline_failure(tmp_path, monkeypatch, baseline_fails, valid_ack):
+    from types import SimpleNamespace
+    from scripts import windows_probe as module
+    from src.probe.protocol import evidence
+    import json
+    import websockets
+
+    token = tmp_path / "probe.token"
+    token.write_text("local-test-token", encoding="utf-8")
+    config = SimpleNamespace(target_id="probe-test", token_file=token, gateway_url="ws://local-test/probe/ws",
+                             baseline_interval_seconds=60)
+    sent, collected, reconnect_delays = [], [], []
+    incoming = iter([
+        {"type": "hello.ack", "protocol": "probe.v1", "target_id": "probe-test" if valid_ack else "other"},
+        {"id": "inventory-1", "method": "probe.inventory", "params": {}},
+    ])
+
+    class Socket:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def send(self, data):
+            sent.append(json.loads(data))
+
+        async def recv(self):
+            return json.dumps(next(incoming))
+
+    async def collect(path, operation, params, should_stop):
+        collected.append(operation)
+        if operation == "baseline":
+            if baseline_fails:
+                raise TimeoutError("baseline exceeded deadline")
+            return {"target_id": config.target_id}
+        return evidence(target_id=config.target_id, operation=operation, payload={})
+
+    async def retry(delay, should_stop):
+        reconnect_delays.append(delay)
+        return True
+
+    monkeypatch.setattr(module, "load_config", lambda path: config)
+    monkeypatch.setattr(module, "collect_isolated", collect)
+    monkeypatch.setattr(module, "_sleep_with_stop", retry)
+    monkeypatch.setattr(websockets, "connect", lambda *args, **kwargs: Socket())
+    await module.run_probe(lambda: any(entry.get("id") == "inventory-1" for entry in sent))
+
+    if valid_ack:
+        assert collected == ["baseline", "inventory"]
+        assert sent[-1]["result"]["operation"] == "inventory"
+        assert not reconnect_delays
+    else:
+        assert not collected
+        assert [entry["type"] for entry in sent] == ["hello"]
+        assert reconnect_delays == [1]
+
+
+def test_missing_http_probe_auth_stays_unknown_until_local_config_recovers(tmp_path, monkeypatch):
+    from io import BytesIO
+    from datetime import datetime, timezone
+    from src.probe.windows import collector as module
+    from src.agent.aiops.watch_signals import poll_probe_check
+    from src.agent.aiops.continuous_monitor import classify_up_samples
+
+    _config(tmp_path)
+    config_file, token = tmp_path / 'probe.toml', tmp_path / 'auth-token'
+    config_file.write_text(config_file.read_text(encoding='utf-8') + f"bearer_token_file = '{token}'\n", encoding='utf-8')
+    probe = WindowsCollector(load_config(config_file))
+    http = Mock()
+    monkeypatch.setattr(module, 'build_opener', lambda *_: Mock(open=http))
+    monkeypatch.setattr(module.socket, 'gethostbyname_ex', lambda _: ('', [], ['127.0.0.1']))
+    monkeypatch.setattr(module.socket, 'create_connection', lambda *a, **kw: BytesIO())
+    check = {'kind': 'http', 'dependency': 'database', 'max_elapsed_ms': 500}
+    observation = poll_probe_check(probe, 'database', check)
+    assert classify_up_samples(observation, datetime.now(timezone.utc), 120)[0] == 'unknown'
+    assert 'authentication configuration' in observation['error']
+    http.assert_not_called()
+
+    token.write_text('test-credential', encoding='utf-8')
+    reply = BytesIO(b'healthy')
+    reply.code = 200
+    http.return_value = reply
+    observation = poll_probe_check(probe, 'database', check)
+    assert classify_up_samples(observation, datetime.now(timezone.utc), 120)[0] == 'healthy'
+    assert http.call_count == 1

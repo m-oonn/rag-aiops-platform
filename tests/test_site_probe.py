@@ -11,6 +11,10 @@
 
 import socket
 import threading
+from io import BytesIO
+from email.message import Message
+from unittest.mock import Mock
+from urllib.error import HTTPError
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import pytest
@@ -79,6 +83,19 @@ def closed_port():
 
 
 class TestTcpConnect:
+    def test_ipv6_listener_is_reachable(self):
+        listener = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        try:
+            try:
+                listener.bind(('::1', 0))
+            except OSError:
+                pytest.skip('IPv6 loopback unavailable on this host')
+            listener.listen(1)
+            result = tcp_connect('::1', listener.getsockname()[1], timeout_s=1)
+            assert result['open'] is True and result['status'] == 'open'
+        finally:
+            listener.close()
+
     def test_closed_port_is_refused(self, closed_port):
         """未监听端口 → refused, 提示"服务未启动"。
 
@@ -122,6 +139,33 @@ class TestClassifyNetworkError:
 
 
 class TestProbeWebsite:
+    @pytest.mark.parametrize('code', [404, 503])
+    def test_http_error_response_is_closed_before_return(self, monkeypatch, code):
+        from mcp_servers import site_probe
+        body = BytesIO(b'failed page')
+        response = HTTPError('http://app.test/', code, 'failed', Message(), body)
+        monkeypatch.setattr(site_probe, '_build_opener', lambda: Mock(open=Mock(side_effect=response)))
+        result = probe_website('http://app.test/')
+        assert result['reachable'] and result['http_status'] == code
+        assert body.closed
+
+    @pytest.mark.parametrize('url,timeout', [
+        ('http://[::1', 1), ('http:///missing-host', 1), ('ftp://app.test/file', 1),
+        ('http://app.test:0', 1), ('http://app.test:70000', 1), ('', 1),
+        ('http://app.test/', 0), ('http://app.test/', float('nan')),
+        ('http://app.test/', float('inf')),
+    ])
+    @pytest.mark.parametrize('probe', ['page', 'api'])
+    def test_invalid_probe_input_is_correctable_without_network(self, monkeypatch, url, timeout, probe):
+        from mcp_servers import site_probe
+        opener = Mock()
+        monkeypatch.setattr(site_probe, '_build_opener', opener)
+        result = (probe_website(url, timeout) if probe == 'page'
+                  else probe_http_api(url, timeout_s=timeout))
+        assert result['data_source'] == 'unavailable'
+        assert result['failure_layer'] == 'validation' and result['error_hint']
+        opener.assert_not_called()
+
     def test_homepage_ok(self, live_server):
         r = probe_website(live_server + "/", timeout_s=5.0)
         assert r["reachable"] is True
@@ -140,6 +184,43 @@ class TestProbeWebsite:
 
 
 class TestProbeHttpApi:
+    @pytest.mark.parametrize('method', ['GET', 'POST'])
+    def test_api_redirect_preserves_endpoint_result_and_does_not_replay(self, method):
+        from mcp_servers import monitor_server
+        from scripts.probes import probe_site
+        calls = []
+
+        class RedirectHandler(_Handler):
+            def respond(self):
+                calls.append((self.command, self.path))
+                if self.path == '/login':
+                    return self._send(200, b'login form')
+                self.send_response(302)
+                self.send_header('Location', '/login')
+                self.send_header('Content-Length', '0')
+                self.end_headers()
+
+            do_GET = respond
+            do_POST = respond
+
+        server = HTTPServer(('127.0.0.1', 0), RedirectHandler)
+        worker = threading.Thread(target=server.serve_forever, daemon=True)
+        worker.start()
+        base = f'http://127.0.0.1:{server.server_port}'
+        try:
+            result = monitor_server.check_api_endpoint.fn(base + '/submit', method)
+            assert result['http_status'] == 302
+            assert result['redirect_location'] == '/login' and '重定向' in result['summary']
+            health = monitor_server.check_service_health.fn(base, '/health')
+            assert health['healthy'] is False
+            cli, problem = probe_site._probe_api(base + '/submit', method, None, None, 2, True)
+            assert problem and cli['http_status'] == 302
+            assert calls == [(method, '/submit'), ('GET', '/health'), (method, '/submit')]
+        finally:
+            server.shutdown()
+            server.server_close()
+            worker.join(timeout=2)
+
     def test_api_ok(self, live_server):
         r = probe_http_api(live_server + "/api/ok", "GET", None, 5.0)
         assert r["reachable"] is True
@@ -155,9 +236,254 @@ class TestProbeHttpApi:
 
 
 class TestDeepCheck:
+    def test_second_page_redirect_controls_relative_resource_resolution(self, monkeypatch):
+        from mcp_servers import site_probe
+        response = Mock(headers=Message())
+        response.read.return_value = b'<img src="logo.png">'
+        response.geturl.return_value = 'https://app.test/new/index.html'
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        monkeypatch.setattr(site_probe, '_build_opener', lambda **kwargs: Mock(open=Mock(return_value=response)))
+        monkeypatch.setattr(site_probe, 'probe_website', lambda *a: {'reachable': True, 'http_status': 200})
+        checks, _ = deep_check('https://app.test/old/', {'final_url': 'https://app.test/old/'})
+        assert [item['url'] for item in checks] == ['https://app.test/new/logo.png']
+
+    def test_resource_limit_is_declared(self, monkeypatch):
+        from mcp_servers import site_probe
+        response = Mock(headers=Message())
+        response.read.return_value = ''.join(f'<img src="/{i}.png">' for i in range(15)).encode()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        monkeypatch.setattr(site_probe, '_build_opener', lambda **kwargs: Mock(open=Mock(return_value=response)))
+        monkeypatch.setattr(site_probe, 'probe_website', lambda *a: {'reachable': True, 'http_status': 200})
+        checks, issues = deep_check('https://app.test/', {})
+        assert len(checks) == 12
+        assert any('15' in issue['detail'] and '12' in issue['detail'] for issue in issues)
+
+    @pytest.mark.parametrize('html, expected', [
+        ('<script src=/main.js></script>', ['https://app.test/main.js']),
+        ('<a href="/api?a=1&amp;b=2">link</a>', ['https://app.test/api?a=1&b=2']),
+        ('<!-- <img src="/missing.png"> --><img src="/real.png">', ['https://app.test/real.png']),
+        ('<base href="/assets/"><script src="main.js"></script>', ['https://app.test/assets/main.js']),
+    ])
+    def test_resource_extraction_obeys_html_semantics(self, monkeypatch, html, expected):
+        from mcp_servers import site_probe
+        response = Mock(headers=Message())
+        response.read.return_value = html.encode()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        monkeypatch.setattr(site_probe, '_build_opener', lambda **kwargs: Mock(open=Mock(return_value=response)))
+        monkeypatch.setattr(site_probe, 'probe_website', lambda *a: {'reachable': True, 'http_status': 200})
+        checks, _ = deep_check('https://app.test/', {})
+        assert [item['url'] for item in checks] == expected
+
+    def test_resource_scope_uses_origin_and_fragment_free_identity(self, monkeypatch):
+        from mcp_servers import site_probe
+        html = b'''<img src="http://app.test:443/external.png">
+        <img src="https://APP.TEST:443/same.png#one"><img src="/same.png#two">
+        <a href="#section">section</a><img src="https://app.test:444/other.png">'''
+        response = Mock(headers=Message())
+        response.read.return_value = html
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        monkeypatch.setattr(site_probe, '_build_opener', lambda **kwargs: Mock(open=Mock(return_value=response)))
+        probe = Mock(return_value={'reachable': True, 'http_status': 200, 'response_ms': 1})
+        monkeypatch.setattr(site_probe, 'probe_website', probe)
+        checks, issues = deep_check('https://app.test/', {'final_url': 'https://app.test/'})
+        assert len(checks) == 1 and not issues
+        assert '#' not in checks[0]['url'] and checks[0]['url'].endswith('/same.png')
+
+    def test_body_error_is_preserved_in_subresource_and_issues(self, monkeypatch):
+        from mcp_servers import site_probe
+        response = Mock(headers=Message())
+        response.read.return_value = b'<img src="/main.js">'
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        monkeypatch.setattr(site_probe, '_build_opener', lambda **kwargs: Mock(open=Mock(return_value=response)))
+        monkeypatch.setattr(site_probe, 'probe_website', lambda *a: {
+            'reachable': True, 'http_status': 200, 'body_error': '正文读取失败', 'response_ms': 1})
+        checks, issues = deep_check('https://app.test/', {})
+        assert checks[0].get('body_error') == '正文读取失败'
+        assert any(issue['url'].endswith('/main.js') for issue in issues)
+
     def test_deep_check_finds_missing_resource(self, live_server):
         home = probe_website(live_server + "/", timeout_s=5.0)
         sub_checks, issues = deep_check(live_server, home, timeout_s=5.0)
         assert sub_checks, "应探测到首页引用的同源资源"
         urls = {i["url"] for i in issues}
         assert any(u.endswith("/missing.png") for u in urls), f"应报告丢失资源: {issues}"
+
+
+@pytest.mark.parametrize('kind, limit', [('website', 65536), ('api', 8192)])
+@pytest.mark.parametrize('extra', [0, 1])
+def test_body_sampling_limit_is_explicit(monkeypatch, kind, limit, extra):
+    from mcp_servers import site_probe
+    response = Mock(headers=Message())
+    response.read.side_effect = BytesIO(b'a' * (limit + extra)).read
+    response.getcode.return_value = 200
+    response.status = 200
+    response.geturl.return_value = 'https://app.test/'
+    response.__enter__ = Mock(return_value=response)
+    response.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(site_probe, '_build_opener', lambda **kwargs: Mock(open=Mock(return_value=response)))
+    result = (site_probe.probe_website if kind == 'website' else site_probe.probe_http_api)('https://app.test/')
+    assert result.get('body_truncated') is bool(extra)
+    assert result.get('body_bytes_read') == limit
+    if kind == 'api':
+        assert result.get('body_snippet_truncated') is True
+    elif extra:
+        assert '仅' in site_probe.summarize_probe('https://app.test/', result)
+
+
+@pytest.mark.parametrize('body, content_type, expected', [
+    ('<html><title>Home</title></html>', 'text/html', 'unknown'),
+    ('{"status":"DOWN"}', 'application/json', 'unhealthy'),
+    ('{"healthy":false}', 'application/json', 'unhealthy'),
+    ('{"status":"UP"}', 'application/json', 'healthy'),
+    ('ok', 'text/plain', 'healthy'),
+    ('{"users":[]}', 'application/json', 'unknown'),
+])
+def test_health_endpoint_requires_health_evidence(monkeypatch, body, content_type, expected):
+    from mcp_servers import monitor_server
+    from scripts.probes import probe_site
+    raw = {'reachable': True, 'http_status': 200, 'response_ms': 1,
+           'content_type': content_type, 'body_snippet': body}
+    monkeypatch.setattr(monitor_server, 'probe_http_api', lambda *a: dict(raw))
+    monkeypatch.setattr(probe_site, 'probe_http_api', lambda *a: dict(raw))
+    for result in [monitor_server.check_service_health.fn('http://app.test/'),
+                   probe_site._probe_health('http://app.test/', 1, True)[0]]:
+        assert result['healthy'] is (expected == 'healthy')
+        assert result.get('health_state') == expected
+        assert all(item.get('health_state') == expected for item in result['checked'])
+
+
+def test_readiness_failure_is_not_hidden_by_liveness_success(monkeypatch):
+    from mcp_servers import monitor_server
+    from scripts.probes import probe_site
+    def probe(url, *args):
+        return {'reachable': True, 'http_status': 503 if url.endswith('/ready') else 200,
+                'response_ms': 1, 'body_snippet': '{"status":"UP"}'}
+    for module in (monitor_server, probe_site):
+        monkeypatch.setattr(module, 'probe_http_api', probe)
+    for result in [monitor_server.check_service_health.fn('http://app.test/'),
+                   probe_site._probe_health('http://app.test/', 1, True)[0]]:
+        assert result['healthy'] is False
+        assert result.get('health_state') == 'unhealthy'
+
+
+@pytest.mark.parametrize('ports', ['0', '65536', '80,nope', '', '80,8080/tcp', '²'])
+def test_invalid_port_list_is_recoverable_and_does_not_probe(monkeypatch, ports):
+    from unittest.mock import Mock
+    from mcp_servers import monitor_server
+    probe = Mock(return_value={'port': 80, 'open': True, 'status': 'open'})
+    monkeypatch.setattr(monitor_server, 'tcp_connect', probe)
+    result = monitor_server.check_ports.fn('localhost', ports)
+    assert result.get('data_source') == 'unavailable'
+    assert result.get('error') and result.get('summary')
+    probe.assert_not_called()
+
+
+def test_port_list_repeated_entry_is_probed_once(monkeypatch):
+    from unittest.mock import Mock
+    from mcp_servers import monitor_server
+    probe = Mock(side_effect=lambda host, port, timeout: {'port': port, 'open': True, 'status': 'open'})
+    monkeypatch.setattr(monitor_server, 'tcp_connect', probe)
+    result = monitor_server.check_ports.fn('localhost', '80, 80, 443')
+    assert result['ports'] == [80, 443]
+    assert probe.call_count == 2
+
+
+def test_cli_rejects_incomplete_port_selection_before_probing(monkeypatch):
+    from unittest.mock import Mock
+    from scripts.probes import probe_site
+    probe = Mock()
+    monkeypatch.setattr(probe_site, 'tcp_connect', probe)
+    result, problem = probe_site._probe_ports('localhost', '80,nope', 1, True)
+    assert problem and result['data_source'] == 'unavailable'
+    probe.assert_not_called()
+
+
+@pytest.mark.parametrize('probe_func', [probe_website, probe_http_api])
+@pytest.mark.parametrize('status', [200, 503])
+@pytest.mark.parametrize('broken', ['charset', 'read'])
+def test_body_failure_preserves_received_http_response(monkeypatch, probe_func, status, broken):
+    from mcp_servers import site_probe
+    headers = Message()
+    headers['Content-Type'] = 'text/html; charset=' + ('bad-charset' if broken == 'charset' else 'utf-8')
+    response = Mock(headers=headers, status=status)
+    response.getcode.return_value = status
+    response.geturl.return_value = 'http://app.test/'
+    response.read.side_effect = TimeoutError('body timed out') if broken == 'read' else None
+    response.read.return_value = b'<title>available</title>'
+    opener = Mock()
+    if status >= 400:
+        error = HTTPError('http://app.test/', status, 'failure', headers, None)
+        error.read = response.read
+        opener.open.side_effect = error
+    else:
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(return_value=False)
+        opener.open.return_value = response
+    monkeypatch.setattr(site_probe, '_build_opener', lambda **kwargs: opener)
+    result = probe_func('http://app.test/')
+    assert result['reachable'] is True and result['http_status'] == status
+    if broken == 'read' and (probe_func == probe_http_api or status == 200):
+        assert result.get('body_error')
+        if probe_func == probe_website:
+            assert '正常' not in summarize_probe('http://app.test/', result)
+
+
+@pytest.mark.parametrize('headers', ['{bad', '[]', 'null', '{"Authorization": null}'])
+def test_invalid_headers_do_not_send_changed_request(monkeypatch, headers):
+    from mcp_servers import monitor_server
+    from scripts.probes import probe_site
+    for module, call in [
+        (monitor_server, lambda: monitor_server.check_api_endpoint.fn('http://app.test/', headers=headers)),
+        (probe_site, lambda: probe_site._probe_api('http://app.test/', 'GET', None, headers, 1, True)[0]),
+    ]:
+        probe = Mock(return_value={'reachable': True, 'http_status': 200})
+        monkeypatch.setattr(module, 'probe_http_api', probe)
+        result = call()
+        assert result.get('data_source') == 'unavailable' and result.get('error')
+        probe.assert_not_called()
+
+
+@pytest.mark.parametrize('statuses', [('error',), ('refused', 'error')])
+def test_port_summary_does_not_hide_failed_measurements(monkeypatch, statuses):
+    from mcp_servers import monitor_server
+    from scripts.probes import probe_site
+    results = [{'port': 80 + i, 'open': False, 'status': status, 'hint': 'DNS failure'}
+               for i, status in enumerate(statuses)]
+    ports = ','.join(str(result['port']) for result in results)
+    for module in (monitor_server, probe_site):
+        monkeypatch.setattr(module, 'tcp_connect', Mock(side_effect=results))
+    result = monitor_server.check_ports.fn('bad-host', ports)
+    assert result.get('errors') and '均无监听' not in result['summary']
+    cli_result, problem = probe_site._probe_ports('bad-host', ports, 1, True)
+    assert problem and cli_result.get('errors')
+
+
+def test_cli_client_http_error_is_not_total_success(monkeypatch):
+    from scripts.probes import probe_site
+    monkeypatch.setattr(probe_site, 'probe_http_api', lambda *a: {'reachable': True, 'http_status': 403})
+    _, problem = probe_site._probe_api('http://app.test/', 'GET', None, None, 1, True)
+    assert problem
+
+
+def test_website_latency_includes_response_body(monkeypatch):
+    from mcp_servers import site_probe
+    clock = [10.0]
+    response = Mock(headers=Message(), status=200)
+    def read_body(limit):
+        clock[0] = 14.0
+        return b'<title>slow body</title>'
+    response.read.side_effect = read_body
+    response.geturl.return_value = 'http://app.test/'
+    response.__enter__ = Mock(return_value=response)
+    response.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(site_probe, '_build_opener', lambda **kwargs: Mock(open=Mock(return_value=response)))
+    monkeypatch.setattr(site_probe.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(site_probe.time, 'perf_counter', lambda: clock[0])
+    result = probe_website('http://app.test/')
+    assert result['response_ms'] == 4000
+    assert '偏慢' in summarize_probe('http://app.test/', result)

@@ -43,6 +43,10 @@ def _fresh(collected_at: str | None, max_age: int = STALE_SECONDS) -> bool:
         return False
 
 
+class ProbeResponseError(ValueError):
+    """The reply cannot be used as an observation for the requested operation."""
+
+
 class ProbeGateway:
     def __init__(self, *, target_id: str = TARGET_ID, token: str = TOKEN):
         self.target_id = target_id
@@ -52,6 +56,7 @@ class ProbeGateway:
         self.connected_at: str | None = None
         self.last_seen: str | None = None
         self.baseline: dict[str, Any] | None = None
+        self.baseline_current = False
         self.evidence: list[dict[str, Any]] = []
         self._pending: dict[str, asyncio.Future] = {}
         self._lock = asyncio.Lock()
@@ -85,11 +90,14 @@ class ProbeGateway:
         async with self._lock:
             if self.websocket is not None:
                 raise RuntimeError("target already connected")
+            self.hello = None
+            self.baseline_current = False
             self.websocket = websocket
 
     async def detach(self) -> None:
         async with self._lock:
             self.websocket = None
+            self.baseline_current = False
             for future in self._pending.values():
                 if not future.done():
                     future.set_exception(ConnectionError("probe disconnected"))
@@ -106,10 +114,17 @@ class ProbeGateway:
     async def handle_message(self, message: dict[str, Any]) -> None:
         self.last_seen = _utc()
         if message.get("type") == "baseline.report" or (message.get("type") == "event" and message.get("method") == "baseline.report"):
-            self.baseline = message.get("params") or {}
-            if self.baseline.get("target_id") not in {None, self.target_id}:
+            baseline = message.get("params")
+            if not isinstance(baseline, dict):
+                raise ValueError("invalid baseline payload")
+            if baseline.get("target_id") not in {None, self.target_id}:
                 raise PermissionError("baseline target_id does not match the connected target")
-            self.baseline["received_at"] = self.last_seen
+            try:
+                _baseline_summary(baseline)
+            except (AttributeError, TypeError) as exc:
+                raise ValueError("invalid baseline sections") from exc
+            self.baseline = {**baseline, "received_at": self.last_seen}
+            self.baseline_current = self.websocket is not None and bool(self.hello)
             try:
                 from src.agent.aiops.run_store import save_probe_snapshot, upsert_probe_target
                 from src.probe.protocol import raw_hash
@@ -128,10 +143,7 @@ class ProbeGateway:
                 if "error" in message:
                     future.set_exception(RuntimeError(str(message["error"])))
                 else:
-                    result = message.get("result") or {}
-                    self.evidence.append(result)
-                    self.evidence = self.evidence[-500:]
-                    future.set_result(result)
+                    future.set_result(message.get("result"))
 
     async def request(self, operation: str, params: dict[str, Any] | None = None, timeout: float = 15.0) -> dict[str, Any]:
         if operation not in OPERATIONS:
@@ -147,14 +159,21 @@ class ProbeGateway:
         self._pending[request_id] = future
         try:
             await ws.send_json({"id": request_id, "method": f"probe.{operation}", "params": params or {}})
-            return await asyncio.wait_for(future, timeout=timeout)
+            result = await asyncio.wait_for(future, timeout=timeout)
+            if (not isinstance(result, dict) or result.get("target_id") != self.target_id
+                    or result.get("operation") != operation or result.get("platform") != "windows"
+                    or result.get("data_source") != "probe_target" or not isinstance(result.get("payload"), dict)):
+                raise ProbeResponseError("Probe returned no matching observation; check the collector and retry")
+            self.evidence.append(result)
+            self.evidence = self.evidence[-500:]
+            return result
         finally:
             self._pending.pop(request_id, None)
 
     def status(self) -> dict[str, Any]:
         online = self.websocket is not None and bool(self.hello)
         return {"target_id": self.target_id, "status": "online" if online else "offline",
-                "stale": not _fresh((self.baseline or {}).get("collected_at")),
+                "stale": not (online and self.baseline_current and _fresh((self.baseline or {}).get("collected_at"))),
                 "last_seen": self.last_seen, "hello": self.hello,
                 "baseline": self.baseline}
 
@@ -166,7 +185,7 @@ mcp = FastMCP("Probe Gateway")
 async def _tool(operation: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
     try:
         return await gateway.request(operation, params)
-    except ConnectionError as exc:
+    except (ConnectionError, ProbeResponseError) as exc:
         return {"target_id": gateway.target_id, "operation": operation, "data_source": "unavailable", "error": str(exc), "stale": True}
 
 
@@ -246,7 +265,7 @@ async def probe_text_log(service: str, path: str, lines: int = 100, contains: st
     if contains:
         params['contains'] = contains
     result = await _tool("text_logs", params)
-    if contains and (result.get('payload') or {}).get('contains') != contains:
+    if result.get('data_source') == 'probe_target' and contains and (result.get('payload') or {}).get('contains') != contains:
         raise ValueError('Probe did not confirm the literal log filter; update the collector before using contains')
     return result
 
@@ -301,7 +320,7 @@ async def probe_list_evidence(limit: int = 50) -> dict[str, Any]:
     status = gateway.status()
     live_baseline = status.pop('baseline', None)
     baseline = live_baseline or (snapshots[0].get('payload') if snapshots else {}) or {}
-    baseline_summary = _baseline_summary(baseline, current=bool(live_baseline) and status['status'] == 'online')
+    baseline_summary = _baseline_summary(baseline, current=bool(live_baseline) and not status['stale'])
     history = [{**_baseline_summary(item.get('payload') or {}),
                 'target_id': item.get('target_id'), 'raw_hash': item.get('raw_hash')}
                for item in snapshots]

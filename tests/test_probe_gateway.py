@@ -258,3 +258,88 @@ def test_mcp_call_round_trips_to_connected_probe(monkeypatch, tool_name, argumen
         assert received["request"]["method"] == 'probe.' + operation
         assert received['request']['params'] == params
 
+
+
+@pytest.mark.asyncio
+async def test_reconnected_probe_does_not_present_previous_baseline_as_current(monkeypatch):
+    from mcp_servers import probe_gateway as module
+    from src.agent.aiops import run_store
+    from src.probe.protocol import utc_now
+
+    gateway = ProbeGateway(target_id="probe-reconnect", token="token")
+    monkeypatch.setattr(module, "gateway", gateway)
+    monkeypatch.setattr(run_store, "upsert_probe_target", lambda *a, **k: None)
+    monkeypatch.setattr(run_store, "save_probe_snapshot", lambda *a: None)
+    monkeypatch.setattr(run_store, "list_probe_snapshots", lambda *a, **k: [])
+    await gateway.attach(object())
+    gateway.register_hello(hello(target_id=gateway.target_id, hostname="old"))
+    await gateway.handle_message({"type": "baseline.report", "params": {
+        "target_id": gateway.target_id, "collected_at": utc_now(),
+        "resources": {"payload": {"cpu_percent": 25}},
+    }})
+    assert (await module.probe_list_evidence.fn())["baseline_summary"]["current"]
+    await gateway.detach()
+    await gateway.attach(object())
+    gateway.register_hello(hello(target_id=gateway.target_id, hostname="new"))
+    summary = (await module.probe_list_evidence.fn())["baseline_summary"]
+    assert summary["cpu_percent"] == 25
+    assert summary["historical"] and not summary["current"]
+    await gateway.handle_message({"type": "baseline.report", "params": {
+        "target_id": gateway.target_id, "collected_at": utc_now(),
+        "resources": {"payload": {"cpu_percent": 35}},
+    }})
+    assert (await module.probe_list_evidence.fn())["baseline_summary"]["current"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("invalid", [{"target_id": "another"}, {"resources": ["damaged"]}])
+async def test_invalid_baseline_does_not_replace_last_valid_observation(monkeypatch, invalid):
+    from mcp_servers import probe_gateway as module
+    from src.agent.aiops import run_store
+    from src.probe.protocol import utc_now
+
+    gateway = ProbeGateway(target_id="probe-valid", token="token")
+    monkeypatch.setattr(module, "gateway", gateway)
+    monkeypatch.setattr(run_store, "save_probe_snapshot", lambda *a: None)
+    monkeypatch.setattr(run_store, "list_probe_snapshots", lambda *a, **k: [])
+    original = {"target_id": gateway.target_id, "collected_at": utc_now(),
+                "resources": {"payload": {"cpu_percent": 12}}}
+    await gateway.handle_message({"type": "baseline.report", "params": original})
+    with pytest.raises((PermissionError, ValueError)):
+        await gateway.handle_message({"type": "baseline.report", "params": {**original, **invalid}})
+    assert gateway.baseline["target_id"] == gateway.target_id
+    assert (await module.probe_list_evidence.fn())["baseline_summary"]["cpu_percent"] == 12
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("defect", ["wrong_operation", "wrong_target", "empty"])
+async def test_gateway_rejects_unbound_observation_before_return_and_history(monkeypatch, defect):
+    from mcp_servers import probe_gateway as module
+    from src.agent.aiops import run_store
+    from src.probe.protocol import evidence
+
+    gateway = ProbeGateway(target_id="probe-request", token="token")
+    monkeypatch.setattr(module, "gateway", gateway)
+    monkeypatch.setattr(run_store, "upsert_probe_target", lambda *a, **k: None)
+    result = evidence(target_id="other" if defect == "wrong_target" else gateway.target_id,
+                      operation="ports" if defect == "wrong_operation" else "inventory", payload={})
+
+    class Socket:
+        async def send_json(self, request):
+            await gateway.handle_message({"id": request["id"], "result": None if defect == "empty" else result})
+
+    await gateway.attach(Socket())
+    gateway.register_hello(hello(target_id=gateway.target_id, hostname="collector"))
+    returned = await module.probe_inventory.fn()
+    assert returned["data_source"] == "unavailable"
+    assert not gateway.evidence
+
+
+@pytest.mark.asyncio
+async def test_filtered_log_keeps_offline_retry_reason(monkeypatch):
+    from mcp_servers import probe_gateway as module
+    gateway = ProbeGateway(target_id="probe-offline", token="token")
+    monkeypatch.setattr(module, "gateway", gateway)
+    result = await module.probe_text_log.fn(service="app", path="app.log", contains="error")
+    assert result["data_source"] == "unavailable"
+    assert result["error"] == "probe is offline"

@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import os
 import socket
 import sys
@@ -22,11 +23,13 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from src.probe.protocol import RequestIdTracker, hello
+from src.probe.protocol import PROTOCOL_VERSION, RequestIdTracker, hello
 from src.probe.windows.collector import WindowsCollector
 from src.probe.windows.config import DEFAULT_CONFIG_DIR, ProbeConfigError, load_config
 from src.probe.windows.service import ProbeService
 from src.probe.windows.worker import collect_isolated
+
+logger = logging.getLogger(__name__)
 
 
 def config_path() -> Path:
@@ -224,16 +227,25 @@ async def run_probe(should_stop: Callable[[], bool] | None = None) -> None:
         try:
             async with websockets.connect(cfg.gateway_url, additional_headers={"Authorization": f"Bearer {token}"}, ssl=ssl_context, open_timeout=5, close_timeout=2) as ws:
                 await ws.send(json.dumps(hello(target_id=cfg.target_id, hostname=socket.gethostname())))
-                await asyncio.wait_for(ws.recv(), timeout=5)
+                ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+                if (not isinstance(ack, dict) or ack.get("type") != "hello.ack"
+                        or ack.get("protocol") != PROTOCOL_VERSION or ack.get("target_id") != cfg.target_id):
+                    raise ValueError("invalid Probe gateway acknowledgement")
                 delay = 1
                 request_ids = RequestIdTracker()
                 next_baseline = 0.0
                 while not should_stop():
                     now = asyncio.get_running_loop().time()
                     if now >= next_baseline:
-                        baseline = await collect_isolated(config_path(), "baseline", {}, should_stop)
-                        await ws.send(json.dumps({"type": "event", "method": "baseline.report", "params": baseline}))
-                        next_baseline = now + cfg.baseline_interval_seconds
+                        try:
+                            baseline = await collect_isolated(config_path(), "baseline", {}, should_stop)
+                        except Exception as exc:
+                            if should_stop():
+                                return
+                            logger.warning("Probe baseline collection failed (%s)", type(exc).__name__)
+                        else:
+                            await ws.send(json.dumps({"type": "event", "method": "baseline.report", "params": baseline}))
+                        next_baseline = asyncio.get_running_loop().time() + cfg.baseline_interval_seconds
                     timeout = max(0.1, min(5.0, next_baseline - now))
                     try:
                         message = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))

@@ -67,6 +67,12 @@ def validate_observation_window(item: dict[str, Any], boundary: str) -> None:
             raise EvidenceValidationError('Probe log row is later than collection')
 
 
+def probe_collection_time(value: str) -> datetime:
+    """Read legacy UTC timestamps and explicit offsets on the same timeline."""
+    timestamp = datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    return timestamp if timestamp.tzinfo is not None else timestamp.replace(tzinfo=timezone.utc)
+
+
 def validate_evidence(item: dict[str, Any], *, target_id: str, now: datetime | None = None,
                       max_age_seconds: int = 180, expected_operation: str | None = None) -> dict[str, Any]:
     if not isinstance(item, dict) or item.get("target_id") != target_id:
@@ -80,9 +86,7 @@ def validate_evidence(item: dict[str, Any], *, target_id: str, now: datetime | N
         raise EvidenceValidationError("evidence operation is not allow-listed")
     collected = item.get("collected_at")
     try:
-        timestamp = datetime.fromisoformat(str(collected).replace("Z", "+00:00"))
-        if timestamp.tzinfo is None:
-            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        timestamp = probe_collection_time(collected)
     except (TypeError, ValueError) as exc:
         raise EvidenceValidationError("evidence collected_at is invalid") from exc
     current = now or datetime.now(timezone.utc)
@@ -90,7 +94,10 @@ def validate_evidence(item: dict[str, Any], *, target_id: str, now: datetime | N
         raise EvidenceValidationError("evidence is expired")
     if (timestamp - current).total_seconds() > 30:
         raise EvidenceValidationError("evidence timestamp is in the future")
-    expected = raw_hash(item.get("payload"))
+    payload = item.get('payload')
+    if not isinstance(payload, dict):
+        raise EvidenceValidationError('evidence payload must be an object')
+    expected = raw_hash(payload)
     if item.get("raw_hash") != expected:
         raise EvidenceValidationError("evidence raw_hash mismatch")
     return item

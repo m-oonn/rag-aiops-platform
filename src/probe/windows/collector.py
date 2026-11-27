@@ -375,11 +375,14 @@ class WindowsCollector:
             try:
                 headers, token = {"Accept": "*/*"}, None
                 if cfg.bearer_token_file:
-                    path = Path(cfg.bearer_token_file)
-                    if (not path.is_file() or path.is_symlink() or path.stat().st_size > 8192
-                            or any(p.is_symlink() or p.is_junction() for p in path.parents)):
-                        raise ProbeConfigError('local bearer token unavailable')
-                    token = path.read_text(encoding='utf-8').strip()
+                    try:
+                        path = Path(cfg.bearer_token_file)
+                        if (not path.is_file() or path.is_symlink() or path.stat().st_size > 8192
+                                or any(p.is_symlink() or p.is_junction() for p in path.parents)):
+                            raise ProbeConfigError('local bearer token unavailable')
+                        token = path.read_text(encoding='utf-8').strip()
+                    except (OSError, UnicodeError) as exc:
+                        raise ProbeConfigError('local bearer token unreadable') from exc
                     if not token or any(c.isspace() for c in token):
                         raise ProbeConfigError('local bearer token invalid')
                     headers['Authorization'] = 'Bearer ' + token

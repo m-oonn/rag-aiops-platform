@@ -122,6 +122,13 @@ def redact(value: Any) -> Any:
     if isinstance(value, list):
         return [redact(v) for v in value]
     if isinstance(value, str):
+        # MCP 参数可把请求头/正文作为 JSON 字符串传入，仍按字段脱敏。
+        try:
+            structured = json.loads(value)
+        except (ValueError, TypeError):
+            structured = None
+        if isinstance(structured, (dict, list)):
+            return json.dumps(redact(structured), ensure_ascii=False)
         value = re.sub(r'''(?i)(for user\s+)["'][^"']+["']''', r'\1[REDACTED]', value)
         value = re.sub(r"(?s)-----BEGIN ([A-Z ]*PRIVATE KEY)-----.*?-----END \1-----",
                        '[REDACTED]', value)

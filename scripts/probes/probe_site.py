@@ -42,6 +42,9 @@ if _project_root not in sys.path:
 from mcp_servers.site_probe import (  # noqa: E402
     DEFAULT_HEALTH_PATHS,
     deep_check,
+    health_endpoint_state,
+    parse_ports,
+    parse_probe_headers,
     probe_http_api,
     probe_website,
     summarize_probe,
@@ -59,7 +62,7 @@ def _probe_page(url: str, timeout: float, deep: bool, as_json: bool) -> tuple[di
     """页面级探测。返回 (结果, 是否有问题)。"""
     result = probe_website(url, timeout)
     summary = summarize_probe(url, result)
-    problems = bool(result.get("reachable") is False
+    problems = bool(result.get("reachable") is False or result.get("body_error") or result.get("body_truncated")
                     or (isinstance(result.get("http_status"), int)
                         and result["http_status"] >= 400))
 
@@ -81,7 +84,7 @@ def _probe_page(url: str, timeout: float, deep: bool, as_json: bool) -> tuple[di
         if result.get("error_hint"):
             print(f"  提示  : {result['error_hint']}")
 
-    if deep and result.get("reachable") and result.get("http_status") == 200:
+    if deep and result.get("reachable") and result.get("http_status") == 200 and not result.get("body_error"):
         sub_checks, issues = deep_check(url, result, timeout)
         result["sub_checks"] = sub_checks
         result["issues"] = issues
@@ -96,25 +99,36 @@ def _probe_page(url: str, timeout: float, deep: bool, as_json: bool) -> tuple[di
 
 def _probe_ports(host: str, ports: str, timeout: float, as_json: bool) -> tuple[dict, bool]:
     """端口级探测。返回 (结果, 是否有问题)。"""
-    port_list = [int(p.strip()) for p in str(ports).split(",") if p.strip().isdigit()]
+    try:
+        port_list = parse_ports(ports)
+    except ValueError as exc:
+        payload = {"host": host, "results": [], "open_ports": [],
+                   "data_source": "unavailable", "error": str(exc), "summary": str(exc)}
+        if not as_json:
+            print(payload["summary"])
+        return payload, True
     results = [tcp_connect(host, p, timeout) for p in port_list]
     open_ports = [r["port"] for r in results if r["open"]]
     refused = [r["port"] for r in results if r["status"] == "refused"]
     timeouts = [r["port"] for r in results if r["status"] == "timeout"]
-    payload = {"host": host, "results": results, "open_ports": open_ports}
+    errors = [r for r in results if r["status"] not in {"open", "refused", "timeout"}]
+    payload = {"host": host, "results": results, "open_ports": open_ports, "errors": errors}
 
     if open_ports:
         summary = f"{host} 上 {open_ports} 端口有服务在监听。"
-    elif refused and not timeouts:
+    elif refused and not timeouts and not errors:
         summary = f"{host} 上被探测的端口均无监听(连接被拒绝), 对应服务很可能未启动。"
-    elif timeouts and not refused:
+    elif timeouts and not refused and not errors:
         summary = f"{host} 不可达(连接超时), 无法判断服务是否启动——请先确认网络与防火墙。"
     else:
         summary = f"{host} 端口探测: 拒绝 {refused}, 超时 {timeouts}。"
+    if errors:
+        summary += f" {len(errors)}个端口检查未完成，请核对主机名和网络后重试：" + "; ".join(
+            f"{r['port']}: {r.get('hint', r['status'])}" for r in errors)
     payload["summary"] = summary
 
     # 有端口没监听 = 服务未启动,视为问题;纯超时 = 网络不可达,也算问题(需人工确认)
-    problems = bool(refused or timeouts)
+    problems = bool(refused or timeouts or errors)
 
     if not as_json:
         _print_header(f"[端口级] {host}")
@@ -131,19 +145,21 @@ def _probe_health(base_url: str, timeout: float, as_json: bool) -> tuple[dict, b
     checked = []
     for p in DEFAULT_HEALTH_PATHS:
         r = probe_http_api(base + p, "GET", None, timeout)
-        checked.append({"endpoint": base + p, **r})
-    healthy = [c for c in checked
-               if isinstance(c.get("http_status"), int) and 200 <= c["http_status"] < 300]
-    payload = {"base_url": base_url, "checked": checked, "healthy": bool(healthy)}
+        checked.append({"endpoint": base + p, **r, "health_state": health_endpoint_state(r)})
+    healthy = [c for c in checked if c["health_state"] == "healthy"]
+    unhealthy = any(c["health_state"] == "unhealthy" for c in checked)
+    state = "unhealthy" if unhealthy else "healthy" if healthy else "unknown"
+    payload = {"base_url": base_url, "checked": checked, "healthy": state == "healthy", "health_state": state}
 
-    if healthy:
+    if state == "healthy":
         summary = f"服务健康检查通过: {healthy[0]['endpoint']} 返回 HTTP {healthy[0]['http_status']}。"
     else:
         detail = "; ".join(
             f"{c['endpoint']} -> "
             + (f"HTTP {c['http_status']}" if c.get("http_status") else str(c.get("error_type")))
             for c in checked)
-        summary = f"未找到可用健康端点({detail})。没有健康端点不等于服务异常,需结合业务接口判断。"
+        summary = (f"健康检查未通过({detail})，请核对失败端点和业务接口后重试。" if unhealthy else
+                   f"尚不能确认服务健康({detail})。请核对实际健康路径；HTTP可达或HTML页面不代表服务健康。")
     payload["summary"] = summary
 
     # 健康端点缺失不直接判死(很多服务不暴露 /health),只作提示,不计入问题
@@ -154,34 +170,42 @@ def _probe_health(base_url: str, timeout: float, as_json: bool) -> tuple[dict, b
             code = c.get("http_status")
             state = f"HTTP {code}" if code is not None else str(c.get("error_type"))
             print(f"    - {c['endpoint']:<40} {state:<16} {c.get('response_ms')} ms")
-    return payload, False
+    return payload, unhealthy
 
 
 def _probe_api(url: str, method: str, payload: str, headers: str,
                timeout: float, as_json: bool) -> tuple[dict, bool]:
     """接口级业务探测。返回 (结果, 是否有问题)。"""
-    extra = None
-    if headers:
-        try:
-            extra = json.loads(headers)
-        except Exception:
-            print(f"  ⚠️ --header 不是合法 JSON,已忽略: {headers}", file=sys.stderr)
+    try:
+        extra = parse_probe_headers(headers)
+    except ValueError as exc:
+        out = {"url": url, "method": method.upper(), "data_source": "unavailable",
+               "error": str(exc), "summary": str(exc)}
+        if not as_json:
+            print(out["summary"])
+        return out, True
     r = probe_http_api(url, method, payload, timeout, extra)
     code = r.get("http_status")
     if not r.get("reachable"):
         summary = f"业务接口不可达: {r.get('error_type')}({r.get('error_hint') or '无'})。"
+    elif r.get("body_error"):
+        summary = f"业务接口已响应HTTP {code}，{r['body_error']}；尚不能确认完整处理结果。"
+    elif r.get("body_truncated"):
+        summary = f"业务接口已响应HTTP {code}，仅采集前{r['body_bytes_read']}字节正文；其余处理结果未核查。"
     elif isinstance(code, int) and 200 <= code < 300:
         summary = f"业务接口正常: HTTP {code}, 耗时 {r.get('response_ms')} ms。"
     elif isinstance(code, int) and code >= 500:
         summary = f"业务接口服务端异常: HTTP {code}, 后台服务在运行但处理失败(需查后台日志)。"
     elif isinstance(code, int) and code >= 400:
         summary = f"业务接口客户端错误: HTTP {code}(请求/权限问题)。"
+    elif isinstance(code, int) and 300 <= code < 400:
+        summary = f"业务接口返回重定向: HTTP {code}，目标 {r.get('redirect_location') or '未提供'}；请核对接口地址及认证后重试。"
     else:
         summary = f"业务接口返回 HTTP {code}。"
     out = {"url": url, "method": method.upper(), "summary": summary, **r}
 
-    problems = bool(r.get("reachable") is False
-                    or (isinstance(code, int) and code >= 500))
+    problems = bool(r.get("reachable") is False or r.get("body_error") or r.get("body_truncated")
+                    or (isinstance(code, int) and not 200 <= code < 300))
 
     if not as_json:
         _print_header(f"[接口级] {method.upper()} {url}")
@@ -222,7 +246,7 @@ def main() -> int:
     any_problem = False
 
     if args.target:
-        if args.ports:
+        if args.ports is not None:
             # 端口探测超时夹到 [4s, 6s]: 至少 4s 兼容本地"拒绝回包延迟约 2s"的环境
             port_timeout = min(max(args.timeout, 4.0), 6.0)
             data, prob = _probe_ports(args.target, args.ports, port_timeout, args.json)

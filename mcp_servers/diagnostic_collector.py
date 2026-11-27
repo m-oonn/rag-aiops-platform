@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 
-def collect(request, config):
+def collect(request, config, *, dependency_timeout=3.0):
     operation = request.get("operation")
     service = request.get("service", "")
     services = config.get("services", {})
@@ -52,18 +52,36 @@ def collect(request, config):
         result["processes"] = processes
     elif operation == "ports":
         # Kernel socket tables are read directly; no Docker/systemd management API.
-        result["tcp"] = Path("/proc/net/tcp").read_text()[:16384]
-        result["tcp6"] = Path("/proc/net/tcp6").read_text()[:16384]
+        for key in ('tcp', 'tcp6'):
+            content = Path('/proc/net/' + key).read_text()
+            result[key] = content[:16384]
+            if len(content) > 16384:
+                result['truncated'] = True
     elif operation == "logs" and entry:
         # Only operator-configured files. No model-provided path is accepted.
         lines = min(200, max(1, int(request.get("lines", 100))))
         result["logs"] = []
-        for name in entry.get("logs", [])[:8]:
+        names = entry.get('logs', [])
+        result['configured_log_count'] = len(names)
+        result['log_errors'] = []
+        result['truncated'] = len(names) > 8
+        for name in names[:8]:
             path = Path(name)
-            with path.open("rb") as handle:
-                handle.seek(max(0, os.fstat(handle.fileno()).st_size - 16384))
-                content = handle.read(16384).decode("utf-8", errors="replace")
-            result["logs"].append({"path": str(path), "content": "\n".join(content.splitlines()[-lines:])})
+            try:
+                with path.open('rb') as handle:
+                    size = os.fstat(handle.fileno()).st_size
+                    handle.seek(max(0, size - 16384))
+                    content = handle.read(16384).decode('utf-8', errors='replace')
+                rows = content.splitlines()
+                truncated = size > 16384 or len(rows) > lines
+                result['logs'].append({'path': str(path), 'content': '\n'.join(rows[-lines:]),
+                                       'truncated': truncated})
+                result['truncated'] |= truncated
+            except OSError as error:
+                result['log_errors'].append({'path': str(path), 'error_type': type(error).__name__})
+        result['partial'] = bool(result['log_errors']) or result['truncated']
+        if not result['logs']:
+            result.update(data_source='unavailable', error='No configured log file could be read; correct the log configuration and retry')
     elif operation == "service" and entry and entry.get("unit"):
         response = subprocess.run(["systemctl", "show", "--no-pager",
             "--property=Id,LoadState,ActiveState,SubState,MainPID,ExecMainStatus", "--", entry["unit"]],
@@ -89,7 +107,7 @@ def collect(request, config):
                 if not isinstance(health, dict) or health.get("scheme") not in {"http", "https"}:
                     raise ValueError("health endpoint not configured")
                 connection_class = http.client.HTTPSConnection if health["scheme"] == "https" else http.client.HTTPConnection
-                connection = connection_class(host, port, timeout=3)
+                connection = connection_class(host, port, timeout=dependency_timeout)
                 try:
                     connection.request("GET", health["path"])
                     response = connection.getresponse()
@@ -103,7 +121,7 @@ def collect(request, config):
                 return result
             if result["probe"] != "tcp":
                 raise ValueError("probe not allowed")
-            with socket.create_connection((host, port), timeout=3):
+            with socket.create_connection((host, port), timeout=dependency_timeout):
                 result["reachable"] = True
         except OSError as error:
             result.update({"reachable": False, "error_type": type(error).__name__})
@@ -117,9 +135,9 @@ if __name__ == "__main__":
         # SSH forced-command deployment uses this operator-owned path. Agent cannot
         # choose an executable/config, or change this through SSH_ORIGINAL_COMMAND.
         config = json.loads(Path(os.environ.get("DIAGNOSTIC_COLLECTOR_CONFIG",
-                              "/etc/aiops-diagnostic.json")).read_text())
+                              "/etc/aiops-diagnostic.json")).read_text(encoding='utf-8'))
         request = json.loads(sys.stdin.buffer.read(4097))
-        print(json.dumps(collect(request, config), ensure_ascii=False))
+        sys.stdout.buffer.write((json.dumps(collect(request, config), ensure_ascii=False) + '\n').encode('utf-8'))
     except Exception as error:
         print(json.dumps({"data_source": "unavailable", "error_type": type(error).__name__}))
         sys.exit(1)

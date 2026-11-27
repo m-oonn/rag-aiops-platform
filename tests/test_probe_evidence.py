@@ -243,3 +243,10 @@ async def test_autonomous_investigation_does_not_parallelize_plan_steps(monkeypa
     step.assert_awaited_once()
     assert result['plan'] == plan[1:]
 
+
+
+@pytest.mark.parametrize('payload', [None, [], 'not-an-observation'])
+def test_probe_requires_object_payload_even_if_its_hash_matches(payload):
+    item = evidence(target_id='t', operation='services', payload=payload)
+    with pytest.raises(EvidenceValidationError, match='payload'):
+        validate_evidence(item, target_id='t')
