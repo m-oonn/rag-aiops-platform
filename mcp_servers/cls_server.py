@@ -31,6 +31,8 @@ if _project_root not in sys.path:
 
 from mcp_servers.cls_client import ClsClient, use_es_backend
 from src.settings import settings
+from src.probe.protocol import redact
+from src.utils.log_cache import write_log_cache
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
@@ -82,6 +84,8 @@ def _real_logs(topic_id: str, start_time: Any, end_time: Any,
                                  "CLS_ES_URL 未配置")
     client = _get_cls_client()
     if not client.available:
+        client.available = client._probe()
+    if not client.available:
         logger.warning("ES 不可达(%s)", settings.CLS_ES_URL)
         return _unavailable_logs(topic_id, start_time, end_time, query, limit,
                                  f"Elasticsearch({settings.CLS_ES_URL}) 不可达")
@@ -96,13 +100,13 @@ def log_tool_call(func):
     def wrapper(*args, **kwargs):
         logger.info("=" * 60)
         logger.info("调用工具: %s", func.__name__)
-        logger.info("参数: %s", json.dumps(kwargs, ensure_ascii=False) if kwargs else "无")
+        logger.info("参数: %s", json.dumps(redact(kwargs), ensure_ascii=False) if kwargs else "无")
         try:
             result = func(*args, **kwargs)
             logger.info("返回: SUCCESS")
             return result
         except Exception as e:
-            logger.error("返回: ERROR - %s", e)
+            logger.error("返回: ERROR - %s", redact(str(e)))
             raise
     return wrapper
 
@@ -113,12 +117,10 @@ def log_tool_call(func):
 LOG_CACHE_DIR = os.path.join("runtime", "log_cache")
 
 
-def _cache_logs(topic_id: str, logs: list) -> None:
+def _cache_logs(result: dict) -> None:
     """把一次成功的真实 search_log 结果落盘,供服务不可达时本地兜底读取。"""
     try:
-        os.makedirs(LOG_CACHE_DIR, exist_ok=True)
-        with open(os.path.join(LOG_CACHE_DIR, f"{topic_id}.json"), "w", encoding="utf-8") as f:
-            json.dump({"topic_id": topic_id, "logs": logs}, f, ensure_ascii=False)
+        write_log_cache(LOG_CACHE_DIR, result)
     except Exception:
         pass
 
@@ -159,6 +161,8 @@ def search_topic_by_service_name(service_name: str, fuzzy: bool = True) -> Dict[
                 "message": "真实日志平台未启用, 无法查询日志主题"}
     client = _get_cls_client()
     if not client.available:
+        client.available = client._probe()
+    if not client.available:
         logger.warning("ES 不可达(%s)", settings.CLS_ES_URL)
         return {"total": 0, "topics": [],
                 "query": {"service_name": service_name, "fuzzy": fuzzy},
@@ -189,8 +193,8 @@ def search_log(topic_id: str, start_time: int, end_time: int,
     """
     result = _real_logs(topic_id, start_time, end_time, query, limit)
     # 只缓存真实日志查询结果,供 cls 服务不可达时本地兜底(不含 Mock 数据)
-    if result.get("data_source") == "elasticsearch" and result.get("logs"):
-        _cache_logs(topic_id, result["logs"])
+    if result.get("data_source") == "elasticsearch":
+        _cache_logs(result)
     return result
 
 

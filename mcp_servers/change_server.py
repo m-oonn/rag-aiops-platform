@@ -33,6 +33,7 @@ if _project_root not in sys.path:
 
 from mcp_servers.change_client import ChangeClient, use_es_backend
 from src.settings import settings
+from src.probe.protocol import redact
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
@@ -66,13 +67,13 @@ def log_tool_call(func):
     def wrapper(*args, **kwargs):
         logger.info("=" * 60)
         logger.info("调用工具: %s", func.__name__)
-        logger.info("参数: %s", json.dumps(kwargs, ensure_ascii=False) if kwargs else "无")
+        logger.info("参数: %s", json.dumps(redact(kwargs), ensure_ascii=False) if kwargs else "无")
         try:
             result = func(*args, **kwargs)
             logger.info("返回: SUCCESS")
             return result
         except Exception as e:
-            logger.error("返回: ERROR - %s", e)
+            logger.error("返回: ERROR - %s", redact(str(e)))
             raise
     return wrapper
 
@@ -118,6 +119,8 @@ def search_changes(service_name: str, start_time: int = 0, end_time: int = 0,
 
     client = _get_change_client()
     if not client.available:
+        client.available = client._probe()
+    if not client.available:
         logger.warning("ES 不可达(%s)", settings.RESOLVED_CHANGE_ES_URL)
         return _unavailable(f"Elasticsearch({settings.RESOLVED_CHANGE_ES_URL}) 不可达", **base)
 
@@ -129,8 +132,8 @@ def search_changes(service_name: str, start_time: int = 0, end_time: int = 0,
             result["message"] = (f"查到 {len(changes)} 条变更记录(变更事件); "
                                  f"类型概览: {result['summary']}")
         else:
-            result["message"] = ("窗口内无变更记录(变更事件): 该服务在指定时间窗内"
-                                 "未发生发布/配置/扩缩容等变更")
+            result["message"] = ("本次查询未命中变更记录；不能据此排除窗口内存在变更，"
+                                 "请核对服务映射、索引覆盖范围和采集完整性")
     return result
 
 
@@ -152,6 +155,8 @@ def get_change_detail(change_id: str) -> Dict[str, Any]:
                 "message": "真实变更数据不可用"}
 
     client = _get_change_client()
+    if not client.available:
+        client.available = client._probe()
     if not client.available:
         return {"change_id": change_id, "found": False, "change": None,
                 "data_source": "unavailable",

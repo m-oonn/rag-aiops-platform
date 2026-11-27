@@ -5,6 +5,32 @@ from types import SimpleNamespace
 from src.models.vector import SearchResult
 
 
+def test_hybrid_mcp_reference_keeps_identity_for_original_read(monkeypatch, engine):
+    import json
+    from sqlalchemy.orm import sessionmaker
+    import src.database.sql_session as sql
+    import mcp_servers.rag_server as server
+    from src.agent.aiops.evidence_sources import knowledge_context
+
+    monkeypatch.setattr(sql, 'SessionLocal', sessionmaker(bind=engine))
+
+    class Retriever:
+        def retrieve(self, query, top_k, kb_ids):
+            return [SearchResult(id='chunk-101', text='检查依赖连接和应用日志', score=0.9,
+                metadata={'kb_id': 14, 'doc_id': 35, 'filename': 'runbook.pdf',
+                          'page': 101, 'source_url': 'https://example.org/runbook'})]
+
+    monkeypatch.setattr(server, '_get_retriever', lambda: Retriever())
+    monkeypatch.setattr(server, '_get_reranker', lambda: None)
+    monkeypatch.setattr(server, 'settings', SimpleNamespace(RAG_MIN_SCORE=0.1))
+    result = server.search_knowledge_base.fn('依赖连接', 14)
+    reference = knowledge_context([('search', json.dumps(result))])[0]
+    assert reference['doc_id'] == 35
+    assert reference['kb_id'] == 14 and reference['chunk_id'] == 'chunk-101'
+    assert reference['source_url'] == 'https://example.org/runbook'
+    assert reference['page'] == '101'
+
+
 def test_search_knowledge_base_drops_low_score_results(monkeypatch):
     import mcp_servers.rag_server as server
 

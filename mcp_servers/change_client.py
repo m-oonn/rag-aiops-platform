@@ -28,6 +28,7 @@ from typing import Any, Dict, List, Optional
 import requests
 
 from mcp_servers.service_map import resolve_service
+from mcp_servers.es_response import event_timestamp, require_complete_search, search_coverage, source_field
 from src.settings import settings
 
 logger = logging.getLogger("Change_Client")
@@ -45,7 +46,7 @@ def _to_iso_utc(ms: Optional[int]) -> str:
     """毫秒时间戳 → ES range 查询用的 ISO8601(UTC)。"""
     if not ms:
         return ""
-    return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 class ChangeClient:
@@ -113,7 +114,10 @@ class ChangeClient:
             # match_phrase 在 text 与 keyword 字段上都可用(term 只对 keyword 生效),
             # 避免真实集群 mapping 未知时因字段类型不符而检索落空。
             must.append({"bool": {
-                "should": [{"match_phrase": {self.service_field: c}} for c in candidates],
+                "should": [query for c in candidates for query in (
+                    {"term": {self.service_field: c}},
+                    {"term": {self.service_field + '.keyword': c}},
+                )],
                 "minimum_should_match": 1,
             }})
         if change_type:
@@ -130,6 +134,12 @@ class ChangeClient:
             )
             resp.raise_for_status()
             body = resp.json()
+            require_complete_search(body)
+            for hit in body['hits']['hits']:
+                services = source_field(hit['_source'], self.service_field)
+                services = services if isinstance(services, list) else [services]
+                if not any(service in candidates for service in services):
+                    raise ValueError('Returned change service does not match the requested identity; verify field mapping and retry')
         except Exception as e:
             logger.warning("ES 变更事件查询失败(service=%s): %s", service_name, e)
             return {**base, "total": 0, "changes": [], "took_ms": 0,
@@ -142,7 +152,7 @@ class ChangeClient:
         total = raw_total.get("value", 0) if isinstance(raw_total, dict) else (raw_total or 0)
         changes = [self._to_change(h.get("_source", {}), h.get("_id"))
                    for h in hits.get("hits", [])]
-        return {**base, "total": total, "changes": changes,
+        return {**base, "total": total, "changes": changes, **search_coverage(hits),
                 "took_ms": body.get("took", 0),
                 "data_source": "elasticsearch",
                 "message": f"成功查询 {len(changes)} 条变更记录"}
@@ -154,15 +164,22 @@ class ChangeClient:
             resp = requests.post(
                 f"{self.base_url}/{self.index_pattern}/_search",
                 json={"query": {"bool": {"should": [
-                          {"match_phrase": {self.id_field: change_id}},
+                          {"term": {self.id_field: change_id}},
+                          {"term": {self.id_field + '.keyword': change_id}},
                           {"term": {"_id": change_id}},
                       ], "minimum_should_match": 1}},
-                      "size": 1},
+                      "size": 2},
                 timeout=self.timeout,
                 **self._request_kwargs(),
             )
             resp.raise_for_status()
             body = resp.json()
+            require_complete_search(body)
+            hits = body['hits']['hits']
+            if len(hits) > 1:
+                raise ValueError('Change identifier is ambiguous; use a unique document identifier')
+            if hits and change_id not in (source_field(hits[0]['_source'], self.id_field), hits[0].get('_id')):
+                raise ValueError('Returned change identifier does not match the request; verify field mapping and retry')
         except Exception as e:
             logger.warning("ES 变更详情查询失败(change_id=%s): %s", change_id, e)
             return {**base, "found": False, "change": None,
@@ -184,31 +201,16 @@ class ChangeClient:
     def _to_change(self, src: Dict[str, Any], doc_id: Optional[str] = None) -> Dict[str, Any]:
         """把一条 ES 文档按配置字段映射成变更事件语义结构。"""
         return {
-            "change_id": str(src.get(self.id_field) or doc_id or ""),
-            "timestamp": self._format_ts(src.get(self.ts_field)),
-            "service": str(src.get(self.service_field) or ""),
-            "change_type": str(src.get(self.type_field) or ""),
-            "operator": str(src.get(self.operator_field) or ""),
-            "version": str(src.get(self.version_field) or ""),
-            "description": str(src.get(self.desc_field) or ""),
-            "status": str(src.get(self.status_field) or ""),
+            "change_id": str(source_field(src, self.id_field) or doc_id or ""),
+            **event_timestamp(source_field(src, self.ts_field)),
+            "service": str(source_field(src, self.service_field) or ""),
+            "change_type": str(source_field(src, self.type_field) or ""),
+            "operator": str(source_field(src, self.operator_field) or ""),
+            "version": str(source_field(src, self.version_field) or ""),
+            "description": str(source_field(src, self.desc_field) or ""),
+            "status": str(source_field(src, self.status_field) or ""),
         }
 
     @staticmethod
     def _format_ts(raw: Any) -> str:
-        """时间字段归一化成 "YYYY-MM-DD HH:MM:SS"(与日志侧同格式,本地时区)。
-
-        ES 存的多是 UTC,这里统一转成本地时区再打印 —— 否则排障时看到的时间
-        比"现在"早 8 小时,会被误判成数据过期。
-        """
-        if isinstance(raw, (int, float)):
-            secs = raw / 1000.0 if raw > 1e11 else float(raw)
-            return datetime.fromtimestamp(secs).strftime("%Y-%m-%d %H:%M:%S")
-        text = str(raw or "")
-        try:
-            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-            if dt.tzinfo is not None:
-                dt = dt.astimezone()
-            return dt.strftime("%Y-%m-%d %H:%M:%S")
-        except ValueError:
-            return text
+        return event_timestamp(raw)['timestamp']

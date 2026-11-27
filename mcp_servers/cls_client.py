@@ -21,12 +21,14 @@ cls_server 的 search_topic_by_service_name / search_log 把查询交给本模�
 """
 
 import logging
+from fnmatch import fnmatchcase
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import requests
 
 from mcp_servers.service_map import resolve_service
+from mcp_servers.es_response import event_timestamp, require_complete_search, search_coverage, source_field
 from src.settings import settings
 
 logger = logging.getLogger("CLS_Client")
@@ -45,7 +47,7 @@ def _to_iso_utc(ms: Optional[int]) -> str:
     """毫秒时间戳 → ES range 查询用的 ISO8601(UTC)。"""
     if not ms:
         return ""
-    return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+    return datetime.fromtimestamp(ms / 1000.0, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 class ClsClient:
@@ -94,7 +96,7 @@ class ClsClient:
         """
         exprs: List[str] = []
         for name in resolve_service(service_name, "logs"):
-            expr = name if "*" in name else settings.CLS_INDEX_PATTERN.format(service=name)
+            expr = name if any(c in name for c in '*?') else settings.CLS_INDEX_PATTERN.format(service=name)
             if expr not in exprs:
                 exprs.append(expr)
         return exprs
@@ -124,14 +126,14 @@ class ClsClient:
                     "error": f"ES 查询失败: {e}",
                     "message": "ES 索引列举失败,未找到日志主题"}
 
-        # 归一化 + 展开候选后取各索引模式的前缀(去掉 "*" 及之后)
-        prefixes = [expr.split("*")[0] for expr in self._index_expressions(service_name)]
+        expressions = self._index_expressions(service_name)
         target = service_name.lower()
         matched = []
         for name in indices:
             low = name.lower()
-            hit = (any(p in name for p in prefixes) or target in low) if fuzzy \
-                else any(name.startswith(p) for p in prefixes)
+            hit = any(fnmatchcase(name, expr) for expr in expressions)
+            if fuzzy and not hit:
+                hit = target in low
             if hit:
                 matched.append({"topic_id": name, "topic_name": name,
                                 "service_name": service_name,
@@ -180,6 +182,7 @@ class ClsClient:
             )
             resp.raise_for_status()
             body = resp.json()
+            require_complete_search(body)
         except Exception as e:
             logger.warning("ES 日志查询失败(topic=%s): %s", topic_id, e)
             return {**base, "total": 0, "logs": [], "took_ms": 0,
@@ -192,35 +195,19 @@ class ClsClient:
         # ES7+ 返回 {"value": n, "relation": ...},ES6 直接返回整数
         total = raw_total.get("value", 0) if isinstance(raw_total, dict) else (raw_total or 0)
         logs = [self._to_log(h.get("_source", {})) for h in hits.get("hits", [])]
-        return {**base, "total": total, "logs": logs,
+        return {**base, "total": total, "logs": logs, **search_coverage(hits),
                 "took_ms": body.get("took", 0),
                 "data_source": "elasticsearch",
                 "message": f"成功查询 {len(logs)} 条日志"}
 
     def _to_log(self, src: Dict[str, Any]) -> Dict[str, Any]:
         """把一条 ES 文档按配置字段映射成 {timestamp, level, message}。"""
-        level = src.get(self.level_field) or src.get("log.level") or src.get("severity") or "INFO"
-        message = src.get(self.msg_field) or src.get("msg") or src.get("log") or ""
-        return {"timestamp": self._format_ts(src.get(self.ts_field)),
+        level = source_field(src, self.level_field) or source_field(src, "log.level") or src.get("severity") or "INFO"
+        message = source_field(src, self.msg_field) or src.get("msg") or source_field(src, "log.message") or src.get("log") or ""
+        return {**event_timestamp(source_field(src, self.ts_field)),
                 "level": str(level).upper(),
                 "message": str(message)}
 
     @staticmethod
     def _format_ts(raw: Any) -> str:
-        """时间字段归一化成 "YYYY-MM-DD HH:MM:SS"(与 mock 输出同格式)。
-
-        ES 存的多是 UTC,这里统一转成本地时区再打印 —— 否则排障时看到的时间
-        比"现在"早 8 小时,会被误判成数据过期。
-        """
-        if isinstance(raw, (int, float)):
-            # 数值:ES 默认 epoch_millis;超过 1e11 视为毫秒,否则按秒兜底
-            secs = raw / 1000.0 if raw > 1e11 else float(raw)
-            return datetime.fromtimestamp(secs).strftime("%Y-%m-%d %H:%M:%S")
-        text = str(raw or "")
-        try:
-            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
-            if dt.tzinfo is not None:
-                dt = dt.astimezone()
-            return dt.strftime("%Y-%m-%d %H:%M:%S")
-        except ValueError:
-            return text
+        return event_timestamp(raw)['timestamp']

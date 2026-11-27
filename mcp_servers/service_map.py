@@ -29,6 +29,7 @@
 import json
 import logging
 from functools import lru_cache
+from fnmatch import fnmatchcase
 from typing import Any, Dict, List, Optional, Tuple
 
 from src.settings import settings
@@ -47,7 +48,7 @@ def _as_list(value: Any) -> List[str]:
         items = value
     else:
         return []
-    return [str(v).strip() for v in items if str(v).strip()]
+    return [v.strip() for v in items if isinstance(v, str) and v.strip()]
 
 
 @lru_cache(maxsize=8)
@@ -84,17 +85,14 @@ def load_aliases() -> Dict[str, Dict[str, List[str]]]:
 
 def _match_entry(service_name: str,
                  table: Dict[str, Dict[str, List[str]]]) -> Optional[Tuple[str, Dict[str, List[str]]]]:
-    """用 口头名/监控名/日志名 任一种输入定位别名记录;多个命中取最具体者。
-
-    打分规则:完全相等优先(1000 + 长度),其次取"被匹配到的那个名字"最长者
-    —— 名字越长越具体,避免 "order" 这种短前缀把 "order-svc" 的记录抢走。
-    """
+    """只接受精确别名或显式通配模式；歧义不按配置顺序选择目标。"""
     needle = service_name.strip().lower()
     if not needle:
         return None
 
     best: Optional[Tuple[str, Dict[str, List[str]]]] = None
-    best_score = -1
+    best_score = (-1, -1)
+    ambiguous = False
     for spoken, entry in table.items():
         all_names = [spoken, *(name for names in entry.values() for name in names)]
         for name in all_names:
@@ -102,14 +100,17 @@ def _match_entry(service_name: str,
             if not low:
                 continue
             if low == needle:
-                score = 1000 + len(low)
-            elif needle in low or low in needle:
-                score = len(low)
+                score = (2, len(low))
+            elif ("*" in low or "?" in low) and fnmatchcase(needle, low):
+                score = (1, len(low.replace("*", "").replace("?", "")))
             else:
                 continue
             if score > best_score:
                 best, best_score = (spoken, entry), score
-    return best
+                ambiguous = False
+            elif score == best_score and best and spoken != best[0]:
+                ambiguous = True
+    return None if ambiguous else best
 
 
 def resolve_service(service_name: str, backend: str) -> List[str]:

@@ -22,6 +22,7 @@ if _project_root not in sys.path:
 
 from fastmcp import FastMCP
 from src.settings import settings
+from src.probe.protocol import redact
 
 logging.basicConfig(level=logging.INFO,
                     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
@@ -36,13 +37,13 @@ def log_tool_call(func):
     def wrapper(*args, **kwargs):
         logger.info("=" * 60)
         logger.info("调用工具: %s", func.__name__)
-        logger.info("参数: %s", json.dumps(kwargs, ensure_ascii=False) if kwargs else "无")
+        logger.info("参数: %s", json.dumps(redact(kwargs), ensure_ascii=False) if kwargs else "无")
         try:
             result = func(*args, **kwargs)
             logger.info("返回: SUCCESS")
             return result
         except Exception as e:
-            logger.error("返回: ERROR - %s", e)
+            logger.error("返回: ERROR - %s", redact(str(e)))
             raise
     return wrapper
 
@@ -133,6 +134,8 @@ def search_knowledge_base(
             "page": metadata.get("page", None),
             "score": round(r.score, 4) if r.score else None,
             "chunk_id": r.id,
+            "doc_id": metadata.get("doc_id"),
+            "source_url": metadata.get("source_url"),
         })
 
     return {
