@@ -23,6 +23,8 @@ B. 决策规则（``DynamicClassificationStrategy`` + 可编程裁判）
   使断言只依赖机制逻辑、不依赖关键词表内容，避免"改词表即挂测试"的脆弱性。
 """
 
+import json
+
 import pytest
 
 from src.agent.aiops.core.evidence_judge import EvidenceJudge
@@ -114,6 +116,124 @@ def _manager(specs: list[tuple[str, float, int]]) -> HypothesisManager:
     return manager
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('supported', [False, True])
+async def test_revival_uses_judged_observations_instead_of_summary_keywords(supported):
+    relation = 'support' if supported else 'neutral'
+    judge = ScriptedJudge({2: [('lost', relation, 0.8)], 3: [('lost', relation, 0.8)]})
+    strategy = DynamicClassificationStrategy(judge=judge)
+    _seed(strategy, [('a', 0.3, 2), ('b', 0.2, 2)])
+    strategy.manager.add_hypotheses([Hypothesis(id='lost', name='内存故障',
+        status='falsified', falsified_step=1, probability=0.01,
+        expected_findings=['oom', 'memory'])])
+    strategy._consumed_steps = 1
+    # 助手摘要与裁判结果相反，不能单靠摘要的词语复活。
+    observation = '实际堆容量持续耗尽' if supported else '未发现oom或memory故障'
+    past = [('旧检查', '普通结果'), ('检查1', observation)]
+    await strategy.decide(_state(plan=['继续检查'], past_steps=past))
+    restored = DynamicClassificationStrategy(judge=judge)
+    restored.restore_checkpoint(strategy.checkpoint())
+    past.append(('检查2', observation))
+    await restored.decide(_state(plan=['继续检查'], past_steps=past))
+    lost = restored.manager.get_hypothesis('lost')
+    assert (lost.status == 'active') is supported
+    assert lost.reinterpret_count == int(supported)
+    assert len([ev for ev in lost.evidence_log if ev.step > 1]) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ['spawn', 'reactivate'])
+async def test_same_step_belief_matches_final_hypotheses_after_membership_change(change):
+    strategy = DynamicClassificationStrategy(judge=ScriptedJudge({
+        2: [('revived', 'support', 0.8)], 3: [('revived', 'support', 0.8)]
+    } if change == 'reactivate' else {}))
+    _seed(strategy, [('a', 0.3, 2), ('b', 0.2, 2)])
+    if change == 'reactivate':
+        strategy.manager.add_hypotheses([Hypothesis(
+            id='revived', name='内存问题', status='falsified', falsified_step=1,
+            expected_findings=['oom', 'memory'], probability=0.01)])
+    state = _state(input_text='定时任务重叠' if change == 'spawn' else '检查服务',
+                   plan=['继续取证', '核对日志'],
+                   past_steps=[('旧检查', '普通结果'), ('新检查', 'OOM memory exhausted'),
+                               ('复核', '仍存在同样故障')])
+    result = await strategy.decide(state)
+    expected = {h['id']: h['probability'] for h in result['hypothesis_space']}
+    assert ('h_cron_overlap' if change == 'spawn' else 'revived') in expected
+    assert result['belief_history'][-1]['probabilities'] == expected
+    assert [b['step'] for b in result['belief_history']].count(3) == 1
+    restored = DynamicClassificationStrategy(judge=ScriptedJudge())
+    restored.restore_checkpoint(strategy.checkpoint())
+    reread = await restored.decide(state)
+    assert reread['belief_history'] == result['belief_history']
+    assert reread['hypothesis_space'] == result['hypothesis_space']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('terminal,completed', [(False, True), (True, True), (True, False)])
+async def test_sidebar_status_tracks_executed_steps_without_another_replan(terminal, completed):
+    from src.agent.aiops.strategies.sidebar import SidebarBranch
+
+    strategy = DynamicClassificationStrategy(judge=ScriptedJudge())
+    _seed(strategy, [('a', 0.3, 2), ('b', 0.2, 2)])
+    strategy._sidebar_branches = [SidebarBranch(id='side-1', target_hypothesis_id='b',
+        target_hypothesis_name='假设b', plan=['支线核查'] if completed else ['尚未执行'])]
+    state = _state(plan=[] if terminal else ['继续核对'], past_steps=[('支线核查', '普通结果')])
+    result = await strategy.decide(state)
+    expected = 'completed' if completed else 'abandoned'
+    assert result['sidebar_branches'][0]['status'] == expected
+    assert strategy.checkpoint()['sidebar_branches'][0]['status'] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('relation', ['support', 'contradict'])
+async def test_zero_strength_evidence_cannot_trigger_protection_or_replanning(relation):
+    strategy = DynamicClassificationStrategy(judge=ScriptedJudge({1: [('a', relation, 0.0)]}))
+    _seed(strategy, [('a', 0.3, 2), ('b', 0.2, 2)])
+    result = await strategy.decide(_state(plan=['继续取证', '核对日志'], past_steps=[('核查', '无信息')]))
+    assert 'plan' not in result
+    assert not strategy._evidence_seen
+    assert strategy.manager.get_hypothesis('a').probability == 0.3
+
+
+@pytest.mark.asyncio
+async def test_parallel_batch_consumes_every_result_once_across_restore():
+    from src.agent.aiops.replanner import create_replanner
+
+    class RecordingJudge(ScriptedJudge):
+        def __init__(self):
+            super().__init__({1: [("h_infra", "support", 0.2)], 2: [("h_app", "support", 0.2)]})
+            self.calls = []
+
+        async def judge_async(self, hypotheses, observation, step=0, source="executor"):
+            self.calls.append((step, source))
+            return await super().judge_async(hypotheses, observation, step, source)
+
+    judge = RecordingJudge()
+    strategy = DynamicClassificationStrategy(judge=judge)
+    node = create_replanner(strategy)
+    state = _state(plan=["继续核对", "继续查日志"], past_steps=[("CPU", "cpu 高"), ("应用", "应用异常")])
+    update = await node(state)
+    assert judge.calls == [(1, "CPU"), (2, "应用")]
+    before = strategy.checkpoint()
+    again = await node({**state, "strategy_checkpoint": update["strategy_checkpoint"]})
+    assert judge.calls == [(1, "CPU"), (2, "应用")]
+    assert again["hypothesis_space"] == update["hypothesis_space"]
+    assert strategy.checkpoint()["belief_history"] == before["belief_history"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_history_does_not_count_again():
+    judge = ScriptedJudge({1: [("h_infra", "support", 0.4)]})
+    strategy = DynamicClassificationStrategy(judge=judge)
+    state = _state(plan=["继续检查", "核对日志"], past_steps=[("CPU", "cpu 高")])
+    await strategy.decide(state)
+    before = strategy.checkpoint()
+    restored = DynamicClassificationStrategy(judge=judge)
+    restored.restore_checkpoint(before)
+    await restored.decide(state)
+    assert restored.checkpoint() == before
+
+
 def _probabilities(manager: HypothesisManager) -> dict[str, float]:
     return {h.id: h.probability for h in manager.get_all_hypotheses()}
 
@@ -149,6 +269,31 @@ def test_batch_order_independence():
         assert pf[hid] == pytest.approx(pb[hid], abs=1e-12), (
             f"假设 {hid} 的概率受证据排列顺序影响: 正序={pf[hid]}, 逆序={pb[hid]}"
         )
+
+
+@pytest.mark.parametrize('relation,strength', [('neutral', 1.0), ('support', 0.0), ('contradict', 0.0)])
+def test_uninformative_observations_do_not_change_existing_beliefs(relation, strength):
+    manager = _manager([('a', 0.65, 2), ('b', 0.35, 2)])
+    before = _probabilities(manager)
+    for step in range(1, 6):
+        manager.update_beliefs([Evidence(source='unrelated check', target_hypothesis_id='a',
+            relation=relation, strength=strength, step=step)])
+        assert _probabilities(manager) == pytest.approx(before)
+    assert len(manager.get_hypothesis('a').evidence_log) == 5
+    assert manager.get_hypothesis('a').protection_rounds == 2
+
+
+@pytest.mark.asyncio
+async def test_neutral_steps_cannot_trigger_high_confidence_report():
+    strategy = DynamicClassificationStrategy(judge=ScriptedJudge({
+        step: [('h_app', 'neutral', 0.0)] for step in range(1, 5)}))
+    _seed(strategy, [('h_app', 0.65, 2), ('h_dep', 0.35, 2)])
+    past = []
+    for step in range(1, 5):
+        past.append((f'辅助检查{step}', '没有与故障有关的新信息'))
+        result = await strategy.decide(_state(plan=['尚未完成的现场检查'], past_steps=past))
+        assert not result.get('response'), '无实质新证据不能提高置信度并提前收束报告'
+    assert strategy.manager.get_hypothesis('h_app').probability == pytest.approx(0.65)
 
 
 def test_dedupe_same_relation_keeps_max_strength():
@@ -444,8 +589,8 @@ async def test_reset_clears_state_for_reuse():
 
 
 # ── C. 变更/发布事件的矛盾触发判定（_change_conflict_evidences） ──────────
-# 锁死两条纪律: (1) 窗口内有变更 → 支持 h_change,并对领先症状假设判矛盾(触发旁开);
-# (2) 变更数据"没查成"(不可用/未取得)绝不等于"无变更" —— 不得据此判矛盾。
+# 实际取得事件才支持变更线索；时间共现不能反驳症状证据。
+# 空查询或查询失败不能排除变更原因。
 
 
 def test_change_evidence_supports_change_hypothesis():
@@ -458,12 +603,50 @@ def test_change_evidence_supports_change_hypothesis():
     assert evs[0].relation == "support"
 
 
-def test_change_absent_contradicts_change_hypothesis():
-    """窗口内无变更 → 对 h_change 判矛盾(排除'变更/发布引入')。"""
+def test_change_absent_does_not_exclude_unobserved_changes():
+    """查询为空仅表示本次未命中，不能排除未采集的变更。"""
     evs = _change_conflict_evidences("查询变更记录", "窗口内无变更记录", None, 1, "查询变更")
-    assert len(evs) == 1
-    assert evs[0].target_hypothesis_id == _CHANGE_HYPOTHESIS.id
-    assert evs[0].relation == "contradict"
+    assert evs == []
+
+
+@pytest.mark.parametrize("result", [
+    "正在准备查询", "HTTP 500", "", None,
+    "本次查询未命中变更记录；不能据此排除窗口内存在变更",
+    {"data_source": "elasticsearch", "total": 0, "changes": []},
+    {"data_source": "elasticsearch", "total": 2, "changes": []},
+    {"changes": [None, {}]},
+    {"error": "HTTP 500", "changes": [{"change_id": "c1"}]},
+    {"data_source": "unavailable", "changes": [{"change_id": "c1"}]},
+    {"message": "变更记录查询中"},
+])
+def test_change_step_intent_is_not_observed_event(result):
+    assert _change_conflict_evidences("查询变更记录", result, "h_infra", 3, "变更") == []
+
+
+@pytest.mark.parametrize("wrap", [
+    lambda value: value,
+    lambda value: json.dumps(value),
+    lambda value: [{"type": "text", "text": json.dumps(value)}],
+    lambda value: json.dumps([{"type": "text", "text": json.dumps(value)}]),
+])
+def test_actual_change_records_survive_mcp_wrappers(wrap):
+    value = {"data_source": "elasticsearch", "total": 1,
+             "changes": [{"change_id": "c1", "description": "调整连接超时"}]}
+    evs = _change_conflict_evidences("查询变更记录", wrap(value), "h_infra", 3, "变更")
+    assert [(ev.target_hypothesis_id, ev.relation) for ev in evs] == [("h_change", "support")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw, summary, observed", [
+    ({"changes": [], "total": 0}, "命中 1 条变更事件: config change", False),
+    ({"changes": [{"change_id": "c1"}], "total": 1}, "已完成查询", True),
+])
+async def test_change_classification_uses_matching_raw_result(raw, summary, observed):
+    strategy = DynamicClassificationStrategy(judge=ScriptedJudge())
+    state = _state(plan=["继续核查"], past_steps=[("查询变更记录", summary)])
+    state["raw_evidence"] = [("查询变更记录", json.dumps(raw))]
+    await strategy.decide(state)
+    assert (strategy.manager.get_hypothesis("h_change") is not None) is observed
 
 
 def test_change_unavailable_not_treated_as_absent():
@@ -473,14 +656,14 @@ def test_change_unavailable_not_treated_as_absent():
         assert evs == [], f"'{text}' 不应被当成无变更"
 
 
-def test_change_evidence_contradicts_leading_symptom():
-    """已有≥2步观测且领先为症状层假设时,同期变更对其判矛盾(触发旁开式 replan)。"""
+def test_concurrent_change_does_not_disprove_existing_symptom_evidence():
+    """同期发布只提供候选线索，不能推翻真实资源或依赖故障证据。"""
     evs = _change_conflict_evidences(
         "查询变更记录", "命中变更事件: 灰度发布", "h_infra", 3, "查询变更"
     )
     targets = {(e.target_hypothesis_id, e.relation) for e in evs}
     assert (_CHANGE_HYPOTHESIS.id, "support") in targets
-    assert ("h_infra", "contradict") in targets
+    assert targets == {(_CHANGE_HYPOTHESIS.id, "support")}
 
 
 def test_change_evidence_does_not_contradict_before_two_steps():

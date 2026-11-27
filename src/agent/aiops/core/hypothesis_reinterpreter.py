@@ -46,15 +46,13 @@ class HypothesisReinterpreter:
     def examine(
         self,
         hypotheses: List[Hypothesis],
-        past_steps: list,
         current_step: int,
     ) -> List[Hypothesis]:
         """返回应被复活的已淘汰假设列表（纯判断，不修改状态）。
 
         Args:
             hypotheses: 全部假设（含 falsified）。
-            past_steps: [(step_name, result), ...] 已执行步骤序列。
-            current_step: 当前步数（= len(past_steps)）。
+            current_step: 当前已执行步数。
 
         Returns:
             满足复活条件的假设列表。调用方负责执行 manager.reactivate。
@@ -63,7 +61,7 @@ class HypothesisReinterpreter:
         for h in hypotheses:
             if not self._eligible(h, current_step):
                 continue
-            if self._has_net_support(h, past_steps):
+            if self._has_net_support(h, current_step):
                 revived.append(h)
         return revived
 
@@ -79,17 +77,11 @@ class HypothesisReinterpreter:
             return False
         return True
 
-    def _has_net_support(self, h: Hypothesis, past_steps: list) -> bool:
-        """统计淘汰后的新观测，判断净支持证据是否达到复查门槛。
-
-        只统计下标 >= falsified_step 的观测（即淘汰当轮之后新增的结果）。
-        """
-        new_results = [
-            result for i, (_, result) in enumerate(past_steps) if i >= h.falsified_step
-        ]
-        if not new_results:
-            return False
-        text = " ".join(new_results).lower()
-        support = sum(1 for kw in h.expected_findings if kw in text)
-        contra = sum(1 for kw in h.contradictions if kw in text)
-        return support - contra >= self.min_support_hits
+    def _has_net_support(self, h: Hypothesis, current_step: int) -> bool:
+        """只统计淘汰后实际裁判的有效观测，同一来源/步骤不重复计数。"""
+        outcomes = {'support': set(), 'contradict': set()}
+        for ev in h.evidence_log:
+            if (ev.target_hypothesis_id == h.id and h.falsified_step < ev.step <= current_step
+                    and ev.strength > 0 and ev.relation in outcomes):
+                outcomes[ev.relation].add((ev.source, ev.step))
+        return len(outcomes['support']) - len(outcomes['contradict']) >= self.min_support_hits

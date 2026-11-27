@@ -118,23 +118,29 @@ class HypothesisManager:
         使概率和为 1，正确拉开领先与次选假设的差距；单候选时不归一，
         保持独立性。
         """
-        # 1) 分组：同一假设的整批证据合并；逐条记录证据日志（仅对 active 假设）
+        # 已淘汰假设保留新裁判记录供复查，复活前不改变其信念。
         grouped: dict[str, list[Evidence]] = {}
         for ev in self._dedupe(evidences):
             h = self._hypotheses.get(ev.target_hypothesis_id)
-            if h is None or h.status == "falsified":
+            if h is None:
                 continue
             h.evidence_log.append(ev)
+            if h.status == "falsified":
+                continue
             grouped.setdefault(ev.target_hypothesis_id, []).append(ev)
 
         if not grouped:
             return
 
+        # 中性或零强度观测只留审计记录，不能凭归一化制造新置信度。
+        if not any(self._evidence_logit_delta(ev) != 0 for evs in grouped.values() for ev in evs):
+            return
+
         # 2) 批次原子更新：累加 log-odds 后一次性换算概率并统一判定 falsified
         for hid, evs in grouped.items():
             h = self._hypotheses[hid]
-            n_contradict = sum(1 for ev in evs if ev.relation == "contradict")
-            has_effect = any(ev.relation != "neutral" for ev in evs)
+            n_contradict = sum(1 for ev in evs if ev.relation == "contradict" and ev.strength > 0)
+            has_effect = any(self._evidence_logit_delta(ev) != 0 for ev in evs)
 
             if has_effect:
                 logit = log(

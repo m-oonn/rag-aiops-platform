@@ -36,6 +36,7 @@ from src.agent.aiops.tools import load_agent_tools, investigation_tool_catalog, 
 from src.agent.aiops_llm import ainvoke_with_retry, create_agent_llm
 from src.settings import settings
 from src.utils.logger import logger
+from src.utils.log_cache import read_log_cache
 from src.utils.metrics import AIOPS_PARALLEL_BATCHES, AIOPS_TOOL_CALLS_TOTAL
 
 _EXECUTOR_SYSTEM = """你是资深运维诊断专家,负责执行单个诊断步骤。
@@ -112,15 +113,42 @@ def _extract_real_identifiers(histories: list) -> str:
     就能稳定、可复现地把它喂给后续步骤。
     """
     found: dict[str, set] = {}
-    for _s, r in histories:
-        text = str(r)
-        for pat, key in _IDENTIFIER_PATTERNS:
-            for m in re.findall(pat, text, flags=re.IGNORECASE):
-                val = m.strip()
-                # 过滤掉明显的占位/示例值
-                if not val or val.lower().startswith(("log-topic-", "log_topic_")):
-                    continue
-                found.setdefault(key, set()).add(val)
+
+    def remember(key, value):
+        if not isinstance(value, (str, int)) or isinstance(value, bool):
+            return
+        val = str(value).strip()
+        if re.fullmatch(r"[A-Za-z0-9_.-]+", val) and not val.lower().startswith(("log-topic-", "log_topic_")):
+            found.setdefault(key, set()).add(val)
+
+    def walk(value, depth=0):
+        if depth > 12:
+            return
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if key in {"topic_id", "task_id", "kb_id"}:
+                    remember(key, child)
+                else:
+                    walk(child, depth + 1)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child, depth + 1)
+        elif isinstance(value, str):
+            try:
+                parsed = json.loads(value)
+            except ValueError:
+                if len(value.splitlines()) > 1:
+                    for line in value.splitlines():
+                        walk(line, depth + 1)
+                for pat, key in _IDENTIFIER_PATTERNS:
+                    for match in re.findall(pat, value, flags=re.IGNORECASE):
+                        remember(key, match)
+            else:
+                if parsed != value:
+                    walk(parsed, depth + 1)
+
+    for _s, result in histories:
+        walk(result)
     if not found:
         return ""
     lines = []
@@ -180,32 +208,44 @@ def _sanitize_error(e: Exception) -> str:
 
 
 def _local_log_fallback(tool_args: dict) -> str | None:
-    """cls 服务不可达时,从本地日志缓存读取同 topic 的日志作为降级观测。
+    """仅用新鲜且查询条件完全一致的真实日志快照作为降级观测。
 
     Returns:
         含日志的观测文本(与 search_log 返回格式对齐,便于 llm_stub 摘要);
         无缓存返回 None。
     """
-    topic_id = tool_args.get("topic_id")
-    if not topic_id:
+    payload = read_log_cache(_LOG_CACHE_DIR, tool_args)
+    if payload is None:
         return None
-    path = os.path.join(_LOG_CACHE_DIR, f"{topic_id}.json")
-    if not os.path.exists(path):
+    return json.dumps([{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                      ensure_ascii=False)
+
+
+def _tool_result_failure(value: Any, tool_name: str, depth: int = 0) -> tuple[str, str] | None:
+    """Inspect only result envelopes, never errors inside observed logs or payloads."""
+    if depth >= 6:
         return None
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        logs = data.get("logs", [])
-        if not logs:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
             return None
-        # 与 search_log 返回结构对齐(ContentBlock list),llm_stub 可直接摘要
-        payload = {"topic_id": topic_id, "total": len(logs), "logs": logs,
-                   "took_ms": 0, "source": "local_cache(日志服务不可达,本地副本降级)"}
-        return json.dumps([{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
-                          ensure_ascii=False)
-    except Exception as e:
-        logger.warning("[executor] 本地日志降级读取失败: %s", e)
-        return None
+        return _tool_result_failure(value, tool_name, depth + 1)
+    if isinstance(value, list):
+        for block in value:
+            if isinstance(block, dict) and block.get('type') == 'text':
+                failure = _tool_result_failure(block.get('text'), tool_name, depth + 1)
+                if failure:
+                    return failure
+    elif isinstance(value, dict):
+        if value.get('data_source') == 'unavailable':
+            return 'unavailable', str(redact(value.get('error') or value.get('message')
+                or value.get('data_source_note') or 'data_source_unavailable'))[:2000]
+        # Site probes report connection errors as valid observations.
+        if value.get('error') and tool_name not in {
+                'check_website', 'check_ports', 'check_service_health', 'check_api_endpoint'}:
+            return 'failed', str(redact(value['error']))[:2000]
+    return None
 
 
 async def _run_single_tool(tc: dict, tool_map: dict, real_ids: str = "",
@@ -299,9 +339,13 @@ async def _run_single_tool(tc: dict, tool_map: dict, real_ids: str = "",
                 payload = result.get('payload') or {}
                 if payload.get('error'):
                     status, reason = 'failed', str(payload['error'])
+            else:
+                failure = _tool_result_failure(result, tool_name)
+                if failure:
+                    status, reason = failure
             content = (json.dumps(result, ensure_ascii=False) if isinstance(result, (dict, list))
                        else str(result))
-            AIOPS_TOOL_CALLS_TOTAL.labels(tool_name=tool_name, result="success").inc()
+            AIOPS_TOOL_CALLS_TOTAL.labels(tool_name=tool_name, result=status).inc()
         except TerminalApprovalPending:
             status, reason = 'pending_approval', 'approval_required'
             run_store.finish_tool_call_or_raise(record_id, status=status, reason=reason,
@@ -332,6 +376,12 @@ async def _run_single_tool(tc: dict, tool_map: dict, real_ids: str = "",
             AIOPS_TOOL_CALLS_TOTAL.labels(tool_name=tool_name, result="failed").inc()
             logger.warning("[executor] 工具 '%s' 调用异常: %s", tool_name, e)
 
+    if tool_name == "search_log" and (status == "unavailable" or reason in {"timeout", "connection_error"}):
+        local = _local_log_fallback(tool_args)
+        if local:
+            status, reason, content = "fallback", "local_log_cache", local
+            logger.info("[executor] search_log 服务调用失败，使用同查询本地快照")
+
     run_store.finish_tool_call_or_raise(record_id, status=status, reason=reason, result=content,
                                         elapsed_ms=(time.monotonic() - started) * 1000)
     logger.info(f"[executor] 工具 '{tool_name}' 调用完成,结果长度 {len(content)}")
@@ -341,6 +391,18 @@ async def _run_single_tool(tc: dict, tool_map: dict, real_ids: str = "",
         'action': 'evidence_read' if tool_name == 'read_run_evidence' else 'observation_query',
         'checked_at': datetime.now(timezone.utc).isoformat(),
         'elapsed_ms': round((time.monotonic() - started) * 1000, 2)})
+
+
+async def _gather_or_cancel(*coroutines) -> list:
+    tasks = [asyncio.create_task(coro) for coro in coroutines]
+    try:
+        return await asyncio.gather(*tasks)
+    except BaseException:
+        # A failed batch must finish its children before the run can be closed.
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 async def _run_tool_calls(tool_calls: list, tool_map: dict, real_ids: str = "",
@@ -356,8 +418,8 @@ async def _run_tool_calls(tool_calls: list, tool_map: dict, real_ids: str = "",
         for tc in tool_calls:
             results.append(await _run_single_tool(tc, tool_map, real_ids, state, step))
         return results
-    return await asyncio.gather(*(_run_single_tool(tc, tool_map, real_ids, state, step)
-                                  for tc in tool_calls))
+    return await _gather_or_cancel(*(_run_single_tool(tc, tool_map, real_ids, state, step)
+                                    for tc in tool_calls))
 
 
 def _record_blocked_tool_call(tool_name: str, arguments: dict, tool_call_id: str | None,
@@ -436,7 +498,9 @@ def _record_probe_evidence(state: PlanExecuteState, raw_text: str, kind: str) ->
             evidence_id = run_store.add_evidence(str(state["thread_id"]), state.get("user_id"), str(target_id), str(operation), value)
         except Exception as exc:
             logger.warning("[executor] Probe 证据入账失败: %s", exc)
-            continue
+            raise run_store.EvidencePersistenceError(
+                "现场证据保存失败，诊断已中断；已有材料已保留，请在存储恢复后重新发起诊断"
+            ) from exc
         collected = str(value.get("collected_at") or "")
         events.append({"evidence_id": evidence_id, "target_id": str(target_id), "kind": str(operation),
                        'raw_hash': value['raw_hash'],
@@ -723,7 +787,7 @@ async def _run_step(task: str, state: PlanExecuteState) -> tuple[str, str]:
                     _raw = getattr(tm, "content", "")
                     if isinstance(_raw, str) and _raw.strip() and not limitation:
                         raw_evidence_parts.append(json.dumps(_raw, ensure_ascii=False))
-                    if state.get('autonomous_investigation') and isinstance(tm.artifact, dict):
+                    if isinstance(tm.artifact, dict):
                         raw_evidence_parts.append(json.dumps(tm.artifact, ensure_ascii=False))
                 messages.extend(tool_msgs)
             if not result:
@@ -792,13 +856,16 @@ async def executor(state: PlanExecuteState) -> Dict[str, Any]:
                 and not state.get("autonomous_investigation") and len(plan) >= 2
                 and _is_parallel_step(plan[0]) and _is_parallel_step(plan[1])):
             start_t = time.monotonic()
-            (r1, raw1), (r2, raw2) = await asyncio.gather(
+            (r1, raw1), (r2, raw2) = await _gather_or_cancel(
                 _run_step(plan[0], state), _run_step(plan[1], state)
             )
             elapsed = time.monotonic() - start_t
             logger.info("[executor] 并行批执行 2 步完成, 耗时 %.2fs", elapsed)
             AIOPS_PARALLEL_BATCHES.labels(result="success").inc()
             done = len(state.get("past_steps", [])) + 2
+            from src.agent.aiops.strategies.investigation import execution_checks
+            availability = source_availability(_tools, execution_checks({
+                'raw_evidence': [*(state.get('raw_evidence') or []), (plan[0], raw1), (plan[1], raw2)]}))
             return {
                 "plan": plan[2:],
                 "past_steps": [(_plain_label(plan[0]), r1), (_plain_label(plan[1]), r2)],
@@ -841,7 +908,7 @@ async def executor(state: PlanExecuteState) -> Dict[str, Any]:
         }
     except TerminalProtocolError:
         raise
-    except run_store.ToolCallAuditError:
+    except (run_store.ToolCallAuditError, run_store.EvidencePersistenceError):
         raise
     except Exception as e:
         logger.warning("[executor] 执行步骤 '%s' 异常降级: %s", task, e)

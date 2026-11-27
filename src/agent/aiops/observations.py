@@ -1,6 +1,6 @@
 """Deterministic observations, never a causal classifier."""
 import json
-from datetime import datetime
+from src.probe.evidence import probe_collection_time
 
 
 FAULT_LABELS = {
@@ -10,11 +10,19 @@ FAULT_LABELS = {
     'expected_port_not_listening': '期望端口未监听',
     'dependency_tcp_failed': '配置依赖 TCP 探测失败',
     'dependency_http_failed': 'HTTP 探测返回失败状态',
+    'dependency_http_unavailable': '未取得可核验的 HTTP 响应',
     'dependency_query_failed': '依赖的实际功能检查未通过',
     'port_owner_mismatch': '监听端口归属与服务 PID 不符',
     'configuration_error_log_matches_snapshot': '配置错误日志与当前独立配置快照字段及哈希一致',
     'configured_downstream_endpoint_mismatch': '应用加载的下游端点与登记端点不一致',
 }
+
+
+def dependency_http_status(http):
+    if not isinstance(http, dict) or http.get('error'):
+        return None
+    status = http.get('status')
+    return status if type(status) is int and 100 <= status <= 599 else None
 
 
 def dependency_healthy(payload):
@@ -24,9 +32,8 @@ def dependency_healthy(payload):
     if payload.get('probe_kind') not in (None, '', 'tcp') or 'query' in payload:
         return payload.get('query') == 'ok' and not payload.get('error_type')
     if 'http' in payload:
-        http = payload['http'] or {}
-        return (not http.get('error') and type(http.get('status')) is int
-                and 200 <= http['status'] < 300)
+        status = dependency_http_status(payload['http'])
+        return status is not None and 200 <= status < 300
     return True
 
 
@@ -46,7 +53,7 @@ def current_probe_records(records):
         value = json.loads(record['payload'])
         if value.get('data_source') != 'probe_target':
             continue
-        when = datetime.fromisoformat(value['collected_at'].replace('Z', '+00:00'))
+        when = probe_collection_time(value['collected_at'])
         scope = observation_scope(value)
         if scope not in latest or when >= latest[scope][0]:
             latest[scope] = (when, key, record)
@@ -123,10 +130,12 @@ def observation_clues(records, scope=None):
                 codes.append('dependency_query_failed')
             if payload.get('tcp') == 'failed':
                 codes.append('dependency_tcp_failed')
-            if payload.get('http', {}).get('status', 200) >= 400:
-                codes.append('dependency_http_failed')
-            if payload.get('http', {}).get('error'):
-                codes.append('dependency_http_unavailable')
+            if 'http' in payload:
+                status = dependency_http_status(payload['http'])
+                if status is None:
+                    codes.append('dependency_http_unavailable')
+                elif not 200 <= status < 300:
+                    codes.append('dependency_http_failed')
         related = []
         if operation == 'ports' and complete and isinstance(payload.get('ports'), list):
             for service in scope.get('services', {}).values():

@@ -6,6 +6,7 @@
 
 import json
 from typing import Any, Optional
+from sqlalchemy import case, func
 
 from src.database.models import (AiopsApproval, AiopsRun, AiopsStepSnapshot, AiopsEvidence, OpsWatchIncident,
                                  AiopsToolCall, ProbeTarget, ProbeSnapshot)
@@ -59,7 +60,8 @@ def _parse_utc(value) -> datetime | None:
     return None
 
 
-def _update_run(thread_id: str, *, required: bool = False, **fields) -> None:
+def _update_run(thread_id: str, *, required: bool = False, **fields) -> datetime | None:
+    fields.setdefault("updated_at", datetime.now(timezone.utc))
     if "status" in fields and fields["status"] != STATUS_PENDING_TERMINAL:
         fields.setdefault("terminal_approval", None)
     try:
@@ -74,10 +76,11 @@ def _update_run(thread_id: str, *, required: bool = False, **fields) -> None:
             if "status" in fields:
                 incident_fields["diagnosis_status"] = fields["status"]
             if "report" in fields:
-                incident_fields["diagnosis_report"] = fields["report"]
+                incident_fields["diagnosis_report"] = db.query(AiopsRun.report).filter_by(thread_id=thread_id).scalar()
             if incident_fields:
                 db.query(OpsWatchIncident).filter_by(diagnosis_thread_id=thread_id).update(incident_fields)
             db.commit()
+            return fields["updated_at"]
         finally:
             db.close()
     except Exception as e:
@@ -101,8 +104,8 @@ def create_run(thread_id: str, user_id: Optional[int], query: str) -> None:
         raise
 
 
-def mark_pending_review(thread_id: str, report: str) -> None:
-    _update_run(thread_id, required=True, status=STATUS_PENDING_REVIEW, report=report)
+def mark_pending_review(thread_id: str, report: str) -> str:
+    return _utc_iso(_update_run(thread_id, required=True, status=STATUS_PENDING_REVIEW, report=report))
 
 
 def mark_pending_terminal(thread_id: str, approval: dict) -> None:
@@ -131,8 +134,64 @@ def mark_completed(thread_id: str, report: str) -> None:
         logger.warning("[run_store] 经验候选未保存(thread=%s, error_type=%s)", thread_id, type(exc).__name__)
 
 
+def _failure_report(error: str):
+    """Append a failure to the saved draft atomically, retaining useful findings."""
+    note = f"\n\n## 诊断未完成\n{error}"
+    return case(
+        (func.length(func.trim(func.coalesce(AiopsRun.report, ""))) == 0, error),
+        (AiopsRun.report.endswith(note), AiopsRun.report),
+        else_=AiopsRun.report + note,
+    )
+
+
 def mark_failed(thread_id: str, error: str, *, report: str | None = None) -> None:
-    _update_run(thread_id, required=True, status=STATUS_FAILED, report=report if report is not None else error)
+    _update_run(thread_id, required=True, status=STATUS_FAILED,
+                report=report if report is not None else _failure_report(error))
+
+
+def _transition_pending(thread_id: str, expected_status: str, expected_updated_at, **fields) -> bool:
+    """Change exactly the pending revision inspected by a resume preflight."""
+    if expected_status not in {STATUS_PENDING_REVIEW, STATUS_PENDING_TERMINAL}:
+        return False
+    fields["updated_at"] = datetime.now(timezone.utc)
+    if fields.get("status") != STATUS_PENDING_TERMINAL:
+        fields["terminal_approval"] = None
+    try:
+        db = SessionLocal()
+        try:
+            query = db.query(AiopsRun).filter(
+                AiopsRun.thread_id == thread_id,
+                AiopsRun.status == expected_status,
+            )
+            if expected_updated_at is not None:
+                query = query.filter(AiopsRun.updated_at == expected_updated_at)
+            updated = query.update(fields)
+            if updated == 1:
+                incident_fields = {"diagnosis_status": fields["status"]}
+                if "report" in fields:
+                    incident_fields["diagnosis_report"] = db.query(AiopsRun.report).filter_by(thread_id=thread_id).scalar()
+                db.query(OpsWatchIncident).filter_by(diagnosis_thread_id=thread_id).update(
+                    incident_fields)
+                db.commit()
+                return True
+            db.rollback()
+        finally:
+            db.close()
+    except Exception as exc:
+        logger.warning("[run_store] 续跑状态暂不可声明(thread=%s, error_type=%s)", thread_id, type(exc).__name__)
+        return False
+    return False
+
+
+def claim_resume(thread_id: str, expected_status: str, expected_updated_at=None) -> bool:
+    """Only a committed SQL transition grants execution across processes."""
+    return _transition_pending(thread_id, expected_status, expected_updated_at, status=STATUS_RUNNING)
+
+
+def fail_pending(thread_id: str, expected_status: str, expected_updated_at, error: str) -> bool:
+    """A late rejected/expired approval cannot fail a newer execution."""
+    return _transition_pending(thread_id, expected_status, expected_updated_at,
+                               status=STATUS_FAILED, report=_failure_report(error))
 
 
 def add_approval(
@@ -176,12 +235,32 @@ def get_run(thread_id: str) -> Optional[AiopsRun]:
         raise RunReadError("diagnostic_run_read_failed") from e
 
 
+def list_runs(
+    user_id: int, *, limit: int = 100, offset: int = 0,
+    stable_order: bool = False, before_id: int | None = None,
+) -> list[AiopsRun]:
+    try:
+        with SessionLocal() as db:
+            query = db.query(AiopsRun).filter(AiopsRun.user_id == user_id)
+            if stable_order:
+                if before_id is not None:
+                    query = query.filter(AiopsRun.id < before_id)
+                return query.order_by(AiopsRun.id.desc()).limit(limit).all()
+            return query.order_by(AiopsRun.updated_at.desc(), AiopsRun.id.desc()).offset(offset).limit(limit).all()
+    except Exception as exc:
+        logger.warning("[run_store] 查询运行列表失败(user=%s, error_type=%s)", user_id, type(exc).__name__)
+        raise RunReadError("diagnostic_run_list_read_failed") from exc
+
+
 def is_watch_run(thread_id: str) -> bool:
     """A system principal exists only for a durably linked watch incident."""
-    with SessionLocal() as db:
-        return db.query(OpsWatchIncident.id).join(
-            AiopsRun, AiopsRun.thread_id == OpsWatchIncident.diagnosis_thread_id
-        ).filter(AiopsRun.thread_id == thread_id, AiopsRun.user_id.is_(None)).first() is not None
+    try:
+        with SessionLocal() as db:
+            return db.query(OpsWatchIncident.id).join(
+                AiopsRun, AiopsRun.thread_id == OpsWatchIncident.diagnosis_thread_id
+            ).filter(AiopsRun.thread_id == thread_id, AiopsRun.user_id.is_(None)).first() is not None
+    except Exception as exc:
+        raise RunReadError("watch_run_read_failed") from exc
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -253,6 +332,10 @@ def list_step_snapshots(thread_id: str) -> list:
 
 class ToolCallAuditError(RuntimeError):
     """A live tool result could not be durably written to the call ledger."""
+
+
+class EvidencePersistenceError(RuntimeError):
+    """A verified live observation could not be saved for citation and rereading."""
 
 
 class ToolCallAuditReadError(RuntimeError):

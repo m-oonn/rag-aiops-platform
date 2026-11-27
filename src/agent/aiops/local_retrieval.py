@@ -100,6 +100,7 @@ _BILINGUAL: dict[str, list[str]] = {
 }
 
 _jsonl_index: dict[str, list[Path]] | None = None
+_jsonl_index_files: tuple[Path, ...] = ()
 
 
 # ── 搜索词处理 ──────────────────────────────────────────
@@ -214,19 +215,15 @@ def _extract_cat_keywords(name_lower: str, path_lower: str) -> set[str]:
 
 
 def _build_jsonl_index() -> dict[str, list[Path]]:
-    """构建 JSONL 文件级关键词倒排索引(只跑一次)。"""
-    global _jsonl_index
-    if _jsonl_index is not None:
+    """Reuse the keyword index until the searchable file list changes."""
+    global _jsonl_index, _jsonl_index_files
+    files = tuple(sorted(p for p in _RUNBOOKS_DIR.rglob("*.jsonl")
+                         if p.name not in _SKIP_NAMES
+                         and not any(part.name in _SKIP_DIRS for part in p.parents)))
+    if _jsonl_index is not None and files == _jsonl_index_files:
         return _jsonl_index
     idx: dict[str, list[Path]] = defaultdict(list)
-    if not _RUNBOOKS_DIR.is_dir():
-        _jsonl_index = {}
-        return _jsonl_index
-    for p in _RUNBOOKS_DIR.rglob("*.jsonl"):
-        if p.name.lower() in _SKIP_NAMES:
-            continue
-        if any(part.name in _SKIP_DIRS for part in p.parents):
-            continue
+    for p in files:
         kw = _extract_cat_keywords(p.name.lower(), str(p.parent).lower())
         for k in kw:
             idx[k].append(p)
@@ -234,6 +231,7 @@ def _build_jsonl_index() -> dict[str, list[Path]]:
             for cn in _BILINGUAL.get(k, []):
                 idx[cn].append(p)
     _jsonl_index = dict(idx)
+    _jsonl_index_files = files
     logger.debug(f"[planner] JSONL 索引构建完成, {len(_jsonl_index)} 关键词")
     return _jsonl_index
 
@@ -254,16 +252,24 @@ def _search_jsonl(filepath: Path, query_lower: str, limit: int) -> list[str]:
                     rec = json.loads(line)
                 except json.JSONDecodeError:
                     continue
-                cat = (rec.get("root_cause_category") or "").lower()
-                symptoms = " ".join(rec.get("symptoms") or []).lower()
-                pattern = (rec.get("failure_pattern") or "").lower()
-                component = (rec.get("component") or "").lower()
+                if not isinstance(rec, dict):
+                    continue
+                mitigation = rec.get("mitigation_principle") or ""
+                if not isinstance(mitigation, str):
+                    continue
+                cat = str(rec.get("root_cause_category") or "").lower()
+                symptoms_value = rec.get("symptoms") or []
+                if not isinstance(symptoms_value, list):
+                    symptoms_value = [symptoms_value]
+                symptoms = " ".join(str(item) for item in symptoms_value if item is not None).lower()
+                pattern = str(rec.get("failure_pattern") or "").lower()
+                component = str(rec.get("component") or "").lower()
                 search_text = f"{cat} {symptoms} {pattern} {component}"
                 if any(t in search_text for t in terms):
                     results.append(
                         f"根因: {rec.get('root_cause_category')} | "
-                        f"症状: {', '.join(rec.get('symptoms', [])[:3])} | "
-                        f"修复: {(rec.get('mitigation_principle') or '')[:150]}"
+                        f"症状: {', '.join(str(item) for item in symptoms_value[:3] if item is not None)} | "
+                        f"修复: {mitigation[:150]}"
                     )
                     if len(results) >= limit:
                         break
@@ -352,18 +358,24 @@ def _retrieve_hf(query: str, limit: int = 3) -> list[str]:
     terms = split_search_terms(query.lower())
     if not terms:
         return results
-    target_service = ""
-    for t in terms:
-        if t in _SRE_NAVIGATOR_SCENARIOS:
-            target_service = _SRE_NAVIGATOR_SCENARIOS[t]
-            break
+    target_services = {_SRE_NAVIGATOR_SCENARIOS[t].lower() for t in terms
+                       if t in _SRE_NAVIGATOR_SCENARIOS}
     try:
         with open(sre_file, encoding="utf-8") as f:
             for line in f:
-                rec = json.loads(line.strip())
+                try:
+                    rec = json.loads(line.strip())
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
                 msgs = rec.get("messages", [])
+                if not isinstance(msgs, list):
+                    continue
+                msgs = [m for m in msgs if isinstance(m, dict) and isinstance(m.get("content"), str)]
                 content = msgs[0].get("content", "") if msgs else ""
-                if target_service and target_service.lower() not in content.lower():
+                matches = target_services if target_services else terms
+                if not any(term in content.lower() for term in matches):
                     continue
                 for m in reversed(msgs):
                     if m.get("role") == "assistant":
@@ -403,7 +415,7 @@ def retrieve_local(query: str) -> str:
                        if "/Incident-Playbook/" not in str(fp).replace("\\", "/")]
         imported = [(s, fp) for s, fp in md_scored
                     if "/Incident-Playbook/" in str(fp).replace("\\", "/")]
-        for _, fp in (handwritten + imported)[:_EXPERIENCE_TOP_K]:
+        for _, fp in handwritten + imported:
             content = _content_preview(fp, max_chars=500)
             if content and content not in seen:
                 seen.add(content)
@@ -413,7 +425,7 @@ def retrieve_local(query: str) -> str:
 
         # 第二轮: JSONL 倒排索引 → 定向搜
         idx = _build_jsonl_index()
-        search_words = [w.strip(",.;:!?\"'") for w in lower_q.split() if len(w.strip(",.;:!?\"'")) > 2]
+        search_words = split_search_terms(lower_q)
         for word in search_words:
             for fp in idx.get(word, []):
                 hits = _search_jsonl(fp, lower_q, limit=2)
@@ -447,9 +459,8 @@ def retrieve_local(query: str) -> str:
         # 兜底: _BILINGUAL_CATS 推断类别 → 搜 JSONL
         if not parts:
             search_words = [w.strip(",.;:!?\"'") for w in lower_q.split() if len(w.strip(",.;:!?\"'")) > 2]
-            for jsonl_file in sorted(
-                _RUNBOOKS_DIR.rglob("*.jsonl"), key=lambda f: f.stat().st_size, reverse=True,
-            )[:5]:
+            fallback_files = sorted(_jsonl_index_files, key=lambda f: f.stat().st_size, reverse=True)
+            for jsonl_file in fallback_files[:5]:
                 found = False
                 for kw in search_words:
                     guess_cat = _BILINGUAL_CATS.get(kw)
@@ -464,9 +475,7 @@ def retrieve_local(query: str) -> str:
                 if found:
                     break
             if not parts:
-                for jsonl_file in sorted(
-                    _RUNBOOKS_DIR.rglob("*.jsonl"), key=lambda f: f.stat().st_size, reverse=True,
-                )[:2]:
+                for jsonl_file in fallback_files[:2]:
                     h = _search_jsonl(jsonl_file, "outage", limit=1)
                     if h:
                         parts.append(f"【TRAC-RCA (通用)】{h[0]}")

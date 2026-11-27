@@ -206,7 +206,8 @@ async def ainvoke_structured(
         [*prompt.messages, ("system", hint_msg)]
     ).partial(**prompt.partial_variables)
     raw = await ainvoke_with_retry(
-        json_prompt | llm, prompt_input, label="structured.json_fallback"
+        json_prompt | llm, prompt_input, label="structured.json_fallback",
+        **({'max_attempts': max_attempts} if max_attempts is not None else {})
     )
     metadata = getattr(raw, 'response_metadata', {}) or {}
     choices = metadata.get('choices') or []
@@ -216,8 +217,12 @@ async def ainvoke_structured(
         if row is not None:
             row.update(status='rejected', failure={'code': 'output_truncated'})
         raise StructuredOutputError('Model output was truncated at the token limit', code='output_truncated')
-    content = getattr(raw, "content", "") or str(raw)
-    content = content.strip()
+    content = getattr(raw, "content", "")
+    if isinstance(content, list):
+        content = ''.join(block if isinstance(block, str) else block.get('text', '')
+            for block in content if isinstance(block, str)
+            or (isinstance(block, dict) and block.get('type') == 'text' and isinstance(block.get('text'), str)))
+    content = content.strip() if isinstance(content, str) else ''
 
     row = None
     try:

@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
@@ -13,6 +14,7 @@ from typing import Callable
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.agent.aiops.observations import dependency_http_status
 from src.agent.aiops.recommendations import _configured_object
 from src.agent.aiops.structured import ainvoke_structured, capture_decision_output
 from src.agent.aiops_llm import create_agent_llm
@@ -71,7 +73,7 @@ def _fact_text(finding, record):
         detail = 'TCP=' + str(body.get('tcp', 'failed'))
     elif code == 'dependency_http_failed':
         detail = finding['summary']
-        status = (body.get('http') or {}).get('status')
+        status = dependency_http_status(body.get('http'))
         if status is not None:
             detail += f'（HTTP {status}）'
     elif code == 'configured_downstream_endpoint_mismatch':
@@ -81,7 +83,7 @@ def _fact_text(finding, record):
     return f"{label}：{detail} [{finding['evidence_id']}]"
 
 
-def _lifecycle_stop(records, service):
+def _lifecycle_stop(records, service, target_id):
     """Return the controlled stop one witness service recorded for one instance.
 
     A stopped dependency leaves the same three lifecycle events in its own log:
@@ -89,11 +91,18 @@ def _lifecycle_stop(records, service):
     exit.  They describe what the log states about one process, not why anyone
     asked it to stop.
     """
-    events, evidence_ids = [], []
+    def event_time(event):
+        try:
+            value = datetime.fromisoformat(event['at'].replace('Z', '+00:00'))
+            return value.astimezone(timezone.utc) if value.tzinfo else None
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return None
+
+    events = []
     for evidence_id, record in (records or {}).items():
         raw = json.loads(record['payload'])
         body = raw.get('payload') or {}
-        if (raw.get('operation') != 'text_logs' or body.get('error')
+        if (raw.get('target_id') != target_id or raw.get('operation') != 'text_logs' or body.get('error')
                 or body.get('service') != service):
             continue
         for line in body.get('lines') or []:
@@ -101,23 +110,36 @@ def _lifecycle_stop(records, service):
                 event = json.loads(line)
             except (TypeError, ValueError):
                 continue
-            if isinstance(event, dict):
+            if isinstance(event, dict) and event_time(event) is not None:
                 events.append((evidence_id, event))
-        evidence_ids.append(evidence_id)
     for evidence_id, exited in events:
         if exited.get('event') != 'service_exited' or exited.get('reason') != 'shutdown_completed':
             continue
         pid, instance = exited.get('pid'), exited.get('instance_id')
-        started = next((event for _, event in events if event.get('event') == 'service_started'
-            and event.get('pid') == pid and (instance is None or event.get('instance_id') == instance)), None)
-        stopped = next((event for _, event in events if event.get('event') == 'shutdown_requested'
-            and event.get('pid') == pid and event.get('reason') == 'controlled_stop'), None)
-        if started is None or stopped is None:
+        if type(pid) is not int or pid <= 0 or not isinstance(instance, str) or not instance.strip():
             continue
-        return {'evidence_ids': list(dict.fromkeys(evidence_ids)), 'pid': pid,
-                'listen_port': started.get('listen_port'), 'started_at': started.get('at', ''),
-                'stopped_at': stopped.get('at', ''),
-                'channel': (stopped.get('stop_request') or {}).get('channel') or '未记录'}
+        for start_id, started in events:
+            if (started.get('event') != 'service_started' or started.get('pid') != pid
+                    or started.get('instance_id') != instance
+                    or event_time(started) > event_time(exited)):
+                continue
+            for stop_id, stopped in events:
+                if (stopped.get('event') != 'shutdown_requested' or stopped.get('pid') != pid
+                        or stopped.get('reason') != 'controlled_stop'
+                        or stopped.get('instance_id') not in (None, instance)
+                        or not event_time(started) <= event_time(stopped) <= event_time(exited)):
+                    continue
+                # Older stop requests omit instance_id; reject ambiguous PID reuse.
+                if stopped.get('instance_id') is None and any(
+                        event.get('event') == 'service_started' and event.get('pid') == pid
+                        and event.get('instance_id') != instance
+                        and event_time(started) <= event_time(event) <= event_time(exited)
+                        for _, event in events):
+                    continue
+                return {'evidence_ids': list(dict.fromkeys([start_id, stop_id, evidence_id])), 'pid': pid,
+                        'listen_port': started.get('listen_port'), 'started_at': started['at'],
+                        'stopped_at': stopped['at'],
+                        'channel': (stopped.get('stop_request') or {}).get('channel') or '未记录'}
     return None
 
 
@@ -126,7 +148,7 @@ def _lifecycle_text(service, stop):
     return (f'{service} 自身日志按同一 PID {stop["pid"]} 记录：先以监听端口 '
             f'{stop["listen_port"]} 启动（{stop["started_at"]}），随后收到 controlled_stop '
             f'停止请求（{stop["stopped_at"]}，渠道 {stop["channel"]}），并完成 shutdown_completed 退出；'
-            '当前连接失败、端口无监听与未观察到配置身份进程与该退出一致。'
+            '以上仅为该实例的生命周期日志记录。'
             '该日志没有记录这次停止由谁请求、因何触发，异常传播路径也未证实。')
 
 
@@ -147,21 +169,21 @@ def build_bundle(diagnosis, *, records=None, resolution=None):
     aliases = {}
     for item in advice:
         for scope in item.get('related_scopes', []):
-            aliases[_scope_key(scope)] = item['scope']
+            aliases[(item.get('target_id') or diagnosis.get('target_id'), _scope_key(scope))] = item['scope']
 
     def identity(scope, target):
         canonical = _configured_object(scope, resolution, records or {}, target)
         if isinstance(canonical, tuple):
             scope = {canonical[0]: canonical[1]}
         elif records is None:
-            scope = aliases.get(_scope_key(scope), scope)
+            scope = aliases.get((target, _scope_key(scope)), scope)
         return 'obj-' + _hash([target, scope])[:16], scope
 
     objects, facts, actions = {}, {}, {}
     for index, finding in enumerate(findings):
         key, scope = identity(finding['scope'], finding.get('target_id'))
         obj = objects.setdefault(key, {'label': _label(scope) if scope else finding['summary'],
-                                      'scope': scope, 'codes': [], 'facts': []})
+                                      'scope': scope, 'target_id': finding.get('target_id'), 'codes': [], 'facts': []})
         obj['codes'].append(finding['code'])
         ident = f'fact-{index}'
         obj['facts'].append(ident)
@@ -203,13 +225,14 @@ def build_bundle(diagnosis, *, records=None, resolution=None):
     def lifecycle(obj):
         """Prefer a logged stop over the generic sentence when one is witnessed."""
         service = (obj.get('scope') or {}).get('service')
-        stop = _lifecycle_stop(records, service) if service and records else None
+        stop = _lifecycle_stop(records, service, obj['target_id']) if service and records else None
         if not stop:
             return None, []
         witnesses = [key for key, fact in facts.items()
                      if set(fact.get('evidence_ids', [])) & set(stop['evidence_ids'])
                      and fact['text'].startswith('现场日志观察')]
-        return (_lifecycle_text(service, stop) if witnesses else None), witnesses
+        cited = {ident for key in witnesses for ident in facts[key].get('evidence_ids', [])}
+        return (_lifecycle_text(service, stop) if set(stop['evidence_ids']) <= cited else None), witnesses
     explanations = {}
     for key in direct:
         obj = objects[key]
@@ -228,7 +251,8 @@ def build_bundle(diagnosis, *, records=None, resolution=None):
         facts['note-confirmed-cause']['evidence_ids'] = list(dict.fromkeys(ref['evidence_id'] for ref in diagnosis['evidence']))
     for index, original in enumerate(advice):
         item = deepcopy(original)
-        key, _ = identity(item['scope'], diagnosis.get('target_id'))
+        item['target_id'] = item.get('target_id') or diagnosis.get('target_id')
+        key, _ = identity(item['scope'], item['target_id'])
         if item.get('finding_code') == 'dependency_http_failed':
             item['action'] = ('分别复测 ' + _label(item['scope'])
                 + ' 的同一接口；若仍失败，结合本轮检查结果与新增具体错误补查，取得明确依据后确定处理办法。')

@@ -4,7 +4,7 @@ import json
 import ntpath
 from datetime import datetime
 
-from src.probe.evidence import PROBE_TOOL_OPERATIONS
+from src.probe.evidence import PROBE_TOOL_OPERATIONS, probe_collection_time
 
 
 def _log_repeat_has_new_evidence(row, ids, records, resolution=None):
@@ -12,7 +12,7 @@ def _log_repeat_has_new_evidence(row, ids, records, resolution=None):
     from src.agent.aiops.strategies.investigation import probe_query_key, _probe_summary_status
     from src.probe.evidence import diagnostic_fingerprint
     logs = [json.loads(records[ident]['payload']) for ident in row['evidence_ids']]
-    boundary = max(datetime.fromisoformat(raw['collected_at'].replace('Z', '+00:00')) for raw in logs)
+    boundary = max(probe_collection_time(raw['collected_at']) for raw in logs)
     service = row['arguments']['service']
 
     def request_ids(raw, *, after=None, failed_only=False):
@@ -46,7 +46,7 @@ def _log_repeat_has_new_evidence(row, ids, records, resolution=None):
         if (raw.get('data_source') != 'probe_target' or raw.get('target_id') != logs[-1].get('target_id')
                 or raw.get('truncated') or body.get('error') or body.get('not_applicable')
                 or _probe_summary_status(raw, body) == 'not_applicable' or not tool
-                or datetime.fromisoformat(raw['collected_at'].replace('Z', '+00:00')) <= boundary):
+                or probe_collection_time(raw['collected_at']) <= boundary):
             continue
         consumer_matches = False
         if operation == 'dependency_probe' and body.get('source_service') == service:
@@ -56,7 +56,7 @@ def _log_repeat_has_new_evidence(row, ids, records, resolution=None):
                 and item.get('data_source') == 'probe_target'
                 and item.get('target_id') == raw.get('target_id')
                 and not item.get('truncated') and not (item.get('payload') or {}).get('error')]
-            inventory = max(inventories, key=lambda item: item['collected_at'], default={}).get('payload') or {}
+            inventory = max(inventories, key=lambda item: probe_collection_time(item['collected_at']), default={}).get('payload') or {}
             registered = (inventory.get('dependency_details') or {}).get(body.get('dependency')) or {}
             consumer_matches = (scope.get('status') == 'resolved'
                 and service in scope.get('allowed_services', [])
@@ -73,7 +73,7 @@ def _log_repeat_has_new_evidence(row, ids, records, resolution=None):
         key = probe_query_key(tool, body, observation=True)
         same_before = any(
             old.get('operation') == operation
-            and datetime.fromisoformat(old['collected_at'].replace('Z', '+00:00')) <= boundary
+            and probe_collection_time(old['collected_at']) <= boundary
             and probe_query_key(tool, old.get('payload') or {}, observation=True) == key
             and diagnostic_fingerprint(old) == diagnostic_fingerprint(raw)
             for old in (json.loads(record['payload']) for record in records.values()))
@@ -141,7 +141,7 @@ def arguments_error(tool, arguments, state, records):
     inventories = [row for row in inventories if not row.get('truncated') and not row['payload'].get('error')]
     if not inventories:
         return ''  # Collector remains the authority when no fresh inventory is available.
-    inventory = max(inventories, key=lambda row: datetime.fromisoformat(row['collected_at'].replace('Z', '+00:00')))['payload']
+    inventory = max(inventories, key=lambda row: probe_collection_time(row['collected_at']))['payload']
     if operation == 'dependency_probe' and 'configured_dependencies' in inventory:
         if arguments.get('dependency') not in inventory['configured_dependencies']:
             return '检查参数指定的依赖未配置。'
@@ -205,7 +205,7 @@ def check_progress(check, state, records):
                 if (value.get('data_source') == 'probe_target' and value.get('operation') == PROBE_TOOL_OPERATIONS[tool]
                         and probe_query_key(tool, value.get('payload') or {}, observation=True) == key):
                     matches.append((ident, value))
-        matches.sort(key=lambda item: datetime.fromisoformat(item[1]['collected_at'].replace('Z', '+00:00')))
+        matches.sort(key=lambda item: probe_collection_time(item[1]['collected_at']))
         latest = matches[-1][1] if matches else None
         attempts = [item for item in execution_checks(state) if not error and item.get('tool') == tool
                     and probe_query_key(tool, item.get('arguments') or {}) == probe_query_key(tool, args)]

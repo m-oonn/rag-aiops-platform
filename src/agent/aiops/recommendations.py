@@ -34,7 +34,7 @@ def manual_recommendations(findings, *, resolution=None, records=None):
     records = current_probe_records(records or {})
     recommendations = []
     grouped = {}
-    config_services = {f['scope'].get('service') for f in findings
+    config_services = {(f.get('target_id'), f['scope'].get('service')) for f in findings
                        if f['code'] == 'configuration_error_log_matches_snapshot'}
     for finding in findings:
         code = finding['code']
@@ -58,7 +58,7 @@ def manual_recommendations(findings, *, resolution=None, records=None):
                             '确认状态、响应内容和新日志一致。')
         elif code == 'dependency_http_failed':
             obj = _configured_object(finding['scope'], resolution, records, finding.get('target_id'))
-            if isinstance(obj, tuple) and obj[0] == 'service' and obj[1] in config_services:
+            if isinstance(obj, tuple) and obj[0] == 'service' and (finding.get('target_id'), obj[1]) in config_services:
                 continue
             action = '核查该接口对应应用的错误日志及近期变更；确认相关配置或代码异常后，由人修正或回退已确认的变更。'
             prerequisite = '先确认日志与本次失败请求、应用对象和时间窗口对应；不能仅凭HTTP失败认定配置错误或下游故障。'
@@ -89,7 +89,7 @@ def manual_recommendations(findings, *, resolution=None, records=None):
             continue
         item = {
             'origin': 'verified_observation_template', 'status': 'manual_review_required',
-            'finding_code': code, 'scope': finding['scope'],
+            'finding_code': code, 'scope': finding['scope'], 'target_id': finding.get('target_id'),
             'evidence': refs,
             'action': action, 'preconditions': [prerequisite,
                 '执行前重新采集当前状态，确认故障仍存在且具备对应业务的操作权限。'],
@@ -106,6 +106,8 @@ def format_manual_recommendations(recommendations):
         return '\n\n人工处理建议：本次没有形成可用的已核验故障层，暂不给出具体修复操作；请补齐现场证据后再判断。'
     lines = ['', '', '人工处理建议（待人工核对，尚未执行；不作为根因证明）：']
     for item in recommendations:
+        if item.get('target_id'):
+            lines.append('目标主机：' + str(item['target_id']))
         lines.append('处理对象：' + json.dumps(item['scope'], ensure_ascii=False))
         if item.get('related_scopes'):
             lines.append('同一配置对象的关联检查：' + json.dumps(item['related_scopes'], ensure_ascii=False))

@@ -110,6 +110,7 @@ class StepCompleteEvent(TypedDict):
     total: int
     current_step: str
     remaining_steps: int
+    completed_steps: NotRequired[List[Dict[str, Any]]]
 
 
 class StatusEvent(TypedDict, total=False):
@@ -132,6 +133,7 @@ class DraftEvent(TypedDict):
     message: str
     report: str
     investigation: NotRequired[dict]
+    diagnosis: NotRequired[dict]
 
 
 class ReportEvent(TypedDict):
@@ -155,6 +157,7 @@ class PendingReviewEvent(TypedDict):
     thread_id: str
     message: str
     draft: str
+    expected_updated_at: NotRequired[str]
 
 
 class CompleteEvent(TypedDict, total=False):
@@ -197,6 +200,7 @@ class EvidenceEvent(TypedDict, total=False):
     collected_at: str
     summary: str
     fresh: bool
+    raw_hash: str
 
 
 DiagnosisEvent = Union[
@@ -225,8 +229,14 @@ def make_plan_event(plan: List[str]) -> Dict[str, Any]:
     }
 
 
+def completed_step_summaries(past_steps) -> List[Dict[str, Any]]:
+    return [{"last_step": step, "result_digest": str(result)[:200],
+             "digest_truncated": len(str(result)) > 200} for step, result in past_steps]
+
+
 def make_step_complete_event(
-    done: int, total: int, current_step: str, remaining_steps: int
+    done: int, total: int, current_step: str, remaining_steps: int,
+    *, completed_steps: List[Dict[str, Any]] | None = None,
 ) -> Dict[str, Any]:
     return {
         "type": EVENT_STEP_COMPLETE,
@@ -237,6 +247,7 @@ def make_step_complete_event(
         "total": total,
         "current_step": current_step,
         "remaining_steps": remaining_steps,
+        **({"completed_steps": completed_steps} if completed_steps and len(completed_steps) > 1 else {}),
     }
 
 
@@ -247,14 +258,17 @@ def make_status_event(stage: str, role: str, message: str, **extra: Any) -> Dict
     return ev
 
 
-def make_draft_event(report: str) -> Dict[str, Any]:
-    return {
+def make_draft_event(report: str, diagnosis: dict | None = None) -> Dict[str, Any]:
+    event = {
         "type": EVENT_DRAFT,
         "stage": "draft_ready",
         "role": ROLE_REPLANNER,
         "message": "报告草稿已生成",
         "report": report,
     }
+    if diagnosis is not None:
+        event["diagnosis"] = diagnosis
+    return event
 
 
 def make_report_event(report: str, diagnosis: dict | None = None) -> Dict[str, Any]:
@@ -270,13 +284,14 @@ def make_report_event(report: str, diagnosis: dict | None = None) -> Dict[str, A
     return event
 
 
-def make_pending_review_event(thread_id: str, draft: str) -> Dict[str, Any]:
+def make_pending_review_event(thread_id: str, draft: str, *, expected_updated_at: str | None = None) -> Dict[str, Any]:
     return {
         "type": EVENT_PENDING_REVIEW,
         "stage": "pending_review",
         "thread_id": thread_id,
         "message": "报告草稿已生成, 等待人工审批",
         "draft": draft,
+        **({"expected_updated_at": expected_updated_at} if expected_updated_at else {}),
     }
 
 
@@ -321,4 +336,5 @@ def make_evidence_event(*, evidence_id: str, target_id: str, kind: str, source: 
                         collected_at: str, summary: str, fresh: bool = True, raw_hash: str | None = None) -> Dict[str, Any]:
     return {"type": EVENT_EVIDENCE, "stage": "evidence_collected", "evidence_id": evidence_id,
             "target_id": target_id, "kind": kind, "source": source,
-            "collected_at": collected_at, "summary": summary, "fresh": fresh}
+            "collected_at": collected_at, "summary": summary, "fresh": fresh,
+            **({"raw_hash": raw_hash} if raw_hash else {})}

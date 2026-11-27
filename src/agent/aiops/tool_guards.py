@@ -55,16 +55,17 @@ _CHANGE_DEFAULT_DUR_MS = 3600 * 1000  # 1 小时,与 search_changes 自身默认
 
 
 def _pick_real_identifier(real_ids: str, key: str) -> str | None:
-    """从 _extract_real_identifiers 生成的文本块里按 key 取第一个真实值。"""
+    """仅返回历史中无歧义的标识符，多目标时由调用者明确选择。"""
     if not real_ids:
         return None
+    values = set()
     for line in real_ids.splitlines():
         line = line.strip()
         if line.startswith(f"{key} = "):
             v = line.split("=", 1)[1].strip().strip("'\"")
             if v:
-                return v
-    return None
+                values.add(v)
+    return next(iter(values)) if len(values) == 1 else None
 
 
 def _sanitize_search_log_query(query: str) -> str:
@@ -115,16 +116,18 @@ def _reanchor_metric_time_window(tool_name: str, tool_args: dict) -> None:
     dur = timedelta(hours=1)
     raw_s = str(tool_args.get("start_time") or "")
     raw_e = str(tool_args.get("end_time") or "")
+    valid_window = False
     try:
         s = datetime.strptime(raw_s, _METRIC_TIME_FMT)
         e = datetime.strptime(raw_e, _METRIC_TIME_FMT)
         if e > s and timedelta(minutes=1) <= (e - s) <= timedelta(hours=24):
             dur = e - s
+            valid_window = True
     except (ValueError, TypeError):
         pass
-    if raw_e:
+    if valid_window:
         try:
-            if datetime.strptime(raw_e, _METRIC_TIME_FMT) >= now - timedelta(minutes=15):
+            if now - timedelta(minutes=15) <= datetime.strptime(raw_e, _METRIC_TIME_FMT) <= now:
                 return  # 窗口本身就贴近当前,不动
         except ValueError:
             pass
@@ -150,14 +153,15 @@ def _reanchor_change_time_window(tool_name: str, tool_args: dict) -> None:
     def _to_ms(v: Any) -> int:
         try:
             return int(float(v))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return 0
 
     raw_s = _to_ms(tool_args.get("start_time"))
     raw_e = _to_ms(tool_args.get("end_time"))
-    if raw_s > 0 and raw_e > raw_s and (raw_e - raw_s) <= 24 * 3600 * 1000:
+    valid_window = raw_s > 0 and 0 < raw_e - raw_s <= 24 * 3600 * 1000
+    if valid_window:
         dur_ms = raw_e - raw_s
-    if raw_e > 0 and raw_e >= now_ms - 15 * 60 * 1000:
+    if valid_window and now_ms - 15 * 60 * 1000 <= raw_e <= now_ms:
         return  # 窗口本身就贴近当前,不动
     new_s = now_ms - dur_ms
     new_e = now_ms
@@ -207,8 +211,7 @@ class GuardResult:
 class TopicAlignmentGuard:
     """search_log 的 topic_id 对齐：用历史真实返回覆盖 LLM 生成的占位/默认值。
 
-    背景: 重规划"验证 X"步骤时,LLM 对服务名提取不稳,可能生成默认/错误 topic,
-    导致日志查询打到错误的主题上（topic 漂移）。历史步骤的真实 topic_id 优先。
+    只纠正缺失或已知占位值，保留明确选择的主题，避免跨服务串查。
     """
 
     name = "topic_alignment"
@@ -221,6 +224,8 @@ class TopicAlignmentGuard:
             return None
         prev = args.get("topic_id", "")
         if prev == rid:
+            return None
+        if prev and str(prev).lower() != "placeholder" and not str(prev).lower().startswith(("log-topic-", "log_topic_")):
             return None
         new_args = dict(args)
         new_args["topic_id"] = rid

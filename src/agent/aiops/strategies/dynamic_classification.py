@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Dict, List, Optional
 
 from src.agent.aiops.core.evidence_judge import EvidenceJudge
@@ -338,56 +339,58 @@ def _evidence_sufficiency_problem(past_steps: list) -> str | None:
     return None
 
 
-# ── 变更事件相关性判定(2026-10-10) ────────────────────────────────
-# 把"故障时间 ↔ 变更时间对齐"确定性转成对假设的显式证据, 让"指标异常 + 刚发过版"
-# 可靠走矛盾触发(4.3 旁开 replan), 而不是停在"资源瓶颈"这类症状层。
-_CHANGE_STEP_MARKERS = ("变更", "发布", "部署", "灰度", "回滚", "上线")
-_CHANGE_RESULT_MARKERS = ("变更事件", "变更记录", "发布记录", "部署记录", "变更类型", "change event")
+# ── 变更观测边界 ────────────────────────────────────────────────
 _CHANGE_ABSENT_MARKERS = ("无变更", "未发现变更", "没有变更", "无发布记录", "无部署记录",
-                          "未发生变更", "窗口内无变更", "无任何变更")
-# 变更数据"没查成"的信号: 不可达/未取得/工具缺失 —— 不能当成"无变更"
+                          "未发生变更", "窗口内无变更", "无任何变更", "未命中")
 _CHANGE_UNAVAILABLE_MARKERS = ("不可用", "未取得", "unavailable", "不存在", "跳过",
-                               "调用失败", "连接失败", "超时")
-# 症状层假设(非根因): 有同期变更时让位于变更根因(链首触发事件优先)
-_SYMPTOM_HYPOTHESIS_IDS = {"h_infra", "h_app", "h_net", "h_dep", "h_container", "h_api"}
+                               "调用失败", "连接失败", "超时", "查询失败")
 
 
-def _is_change_step(step: str) -> bool:
-    return any(k in str(step) for k in _CHANGE_STEP_MARKERS)
+def _has_change_record(value: Any, depth: int = 0) -> bool:
+    """识别实际事件或旧版明确命中文本，不从步骤意图/通用提示制造观测。"""
+    if depth > 10:
+        return False
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except (ValueError, TypeError):
+            lines = value.splitlines()
+            if len(lines) > 1:
+                return any(_has_change_record(line, depth + 1) for line in lines)
+            if value.lstrip().startswith(("{", "[")):
+                return False
+            if any(marker in value for marker in (*_CHANGE_ABSENT_MARKERS, *_CHANGE_UNAVAILABLE_MARKERS)):
+                return False
+            return bool(re.match(r"^\s*(?:命中|查到|成功查询)\s*(?:[1-9]\d*\s*条\s*)?变更(?:事件|记录)", value))
+        return _has_change_record(parsed, depth + 1)
+    if isinstance(value, list):
+        return any(_has_change_record(item, depth + 1) for item in value)
+    if not isinstance(value, dict):
+        return False
+    if value.get("error") or value.get("isError") or value.get("data_source") == "unavailable":
+        return False
+    if "changes" in value:
+        changes = value["changes"]
+        return isinstance(changes, list) and any(
+            isinstance(item, dict) and bool(item.get("change_id")) for item in changes
+        )
+    if "found" in value:
+        change = value.get("change")
+        return value["found"] is True and isinstance(change, dict) and bool(change.get("change_id"))
+    if value.get("type") == "text":
+        return _has_change_record(value.get("text"), depth + 1)
+    return _has_change_record(value.get("content"), depth + 1)
 
 
 def _change_conflict_evidences(step: str, result: Any, pre_top_id: Optional[str],
                                step_no: int, source: str) -> List[Evidence]:
-    """变更事件 → 假设证据的确定性判定(仿 chaos 注入 override 的做法)。
-
-    - 窗口内**有**变更: 支持 h_change, 并对当前领先的**症状层**假设给一条有界矛盾
-      (strength 0.5) → 触发旁开 replan; 语义上把变更视为链首触发事件, 症状是次生现象。
-    - 窗口内**无**变更: 对 h_change 判矛盾, 让 Agent 换向。
-    - 变更数据**不可用**/非变更步骤: 不产出任何证据(避免把"没查成"当成"无变更")。
-    """
-    text = str(result)
-    looks_like_change = _is_change_step(step) or any(k in text for k in _CHANGE_RESULT_MARKERS)
-    if not looks_like_change:
+    """实际变更只提供候选线索；空查询不能排除，时间共现不能推翻其他证据。"""
+    if not _has_change_record(result):
         return []
-    if any(k in text for k in _CHANGE_UNAVAILABLE_MARKERS):
-        return []
-    if any(k in text for k in _CHANGE_ABSENT_MARKERS):
-        return [Evidence(source=source, target_hypothesis_id=_CHANGE_HYPOTHESIS.id,
-                         relation="contradict", strength=0.6,
-                         description="[变更相关性] 窗口内无变更记录, 排除'变更/发布引入'",
-                         step=step_no)]
-    evs = [Evidence(source=source, target_hypothesis_id=_CHANGE_HYPOTHESIS.id,
+    return [Evidence(source=source, target_hypothesis_id=_CHANGE_HYPOTHESIS.id,
                     relation="support", strength=0.7,
-                    description="[变更相关性] 窗口内存在变更, 支持'变更/发布引入'",
+                    description="[变更相关性] 已取得变更记录，需继续核对与故障的关系",
                     step=step_no)]
-    # 仅在已有至少 2 步观测(领先假设已由真实证据确立)时, 才对症状假设判矛盾,
-    # 避免首步"领先"是任意先验导致的误触发。
-    if step_no >= 2 and pre_top_id and pre_top_id in _SYMPTOM_HYPOTHESIS_IDS:
-        evs.append(Evidence(source=source, target_hypothesis_id=pre_top_id,
-                            relation="contradict", strength=0.5,
-                            description="[变更相关性] 存在同期变更, 领先症状假设让位于变更根因",
-                            step=step_no))
-    return evs
 
 
 def _local_respond(
@@ -578,6 +581,7 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
         self._belief_history: List[dict] = []
         # 是否已观测到非中性证据(孵化门控依据,见 _incubate_allowed)
         self._evidence_seen = False
+        self._consumed_steps = 0
 
     def reset(self) -> None:
         """清空策略内部状态，供每次新诊断前复用同一实例。"""
@@ -592,6 +596,7 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
         self._sidebar_branches = []
         self._belief_history = []
         self._evidence_seen = False
+        self._consumed_steps = 0
 
     def checkpoint(self) -> dict:
         return {
@@ -600,6 +605,7 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
             "sidebar_branches": [b.model_dump() for b in self._sidebar_branches],
             "belief_history": self._belief_history,
             "evidence_seen": self._evidence_seen,
+            "consumed_steps": self._consumed_steps,
         }
 
     def restore_checkpoint(self, data: dict) -> None:
@@ -609,8 +615,25 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
         self._sidebar_branches = [SidebarBranch.model_validate(b) for b in data.get("sidebar_branches", [])]
         self._belief_history = list(data.get("belief_history", []))
         self._evidence_seen = bool(data.get("evidence_seen"))
+        # 旧检查点没有游标；已记录的信念轮次之前不能再次施加证据。
+        self._consumed_steps = int(data.get("consumed_steps", max(
+            (item.get("step", 0) for item in self._belief_history), default=0
+        )))
 
     async def decide(self, state: PlanExecuteState) -> Dict[str, Any]:
+        SidebarEngine.update_branch_status(self._sidebar_branches, {s for s, _ in state.get('past_steps', [])})
+        result = await self._decide(state)
+        if result.get('response'):
+            for branch in self._sidebar_branches:
+                if branch.status == 'running':
+                    branch.status = 'abandoned'
+        # 孵化、复活和终结均已完成，再保存同一时刻的公开投影。
+        self._record_belief()
+        result.update(hypothesis_space=self._snapshot(), belief_history=self._belief_history,
+                      sidebar_branches=[b.model_dump() for b in self._sidebar_branches])
+        return result
+
+    async def _decide(self, state: PlanExecuteState) -> Dict[str, Any]:
         logger.info("=== [role=replanner] DynamicClassificationStrategy:评估 ===")
 
         input_text = state.get("input", "")
@@ -623,10 +646,12 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
             self._init_hypotheses(input_text, state)
             logger.info("[dynamic_class] 初始化 %d 条假设", len(self.manager.get_active_hypotheses()))
 
-        # 2. 将最新步骤结果转换为证据并更新信念
+        # 2. 消费本批新增结果；游标随策略检查点保存，恢复后不重复施加证据。
         latest_contradiction = False
-        if past_steps:
-            latest_step, latest_result = past_steps[-1]
+        has_new_results = len(past_steps) > self._consumed_steps
+        for index in range(self._consumed_steps, len(past_steps)):
+            latest_step, latest_result = past_steps[index]
+            self._step_count = index + 1
             # 修复(时序 bug)：必须在信念更新**前**记录当前领先假设。
             # 若在 update_beliefs 后再查 top，矛盾证据已把原 top 压下去，
             # 导致"领先假设被矛盾 → 旁开 replan"永远检测不到（test_contradiction_triggers_replan）。
@@ -640,23 +665,23 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
             #   ENABLE_RAW_EVIDENCE_FOR_JUDGE 开启时优先采信未加工的原始工具返回，
             #   并把转述文本作为补充拼接（保留 LLM 可能抽取出的、原文没有的语义线索）。
             judge_observation = latest_result
+            raw_for_step = self._raw_evidence_for(latest_step, state, index)
             if getattr(settings, "ENABLE_RAW_EVIDENCE_FOR_JUDGE", False):
-                raw_for_step = self._raw_evidence_for(latest_step, state)
                 if raw_for_step:
                     judge_observation = (
                         f"{raw_for_step}\n\n[补充: 助手对该步骤的文字总结]\n{latest_result}"
                     )
 
             evidences = await self.judge.judge_async(
-                self.manager.get_active_hypotheses(),
+                (self.manager.get_active_hypotheses() if settings.ABLATION_DISABLE_HYPOTHESIS_PROTECTION
+                 else self.manager.get_all_hypotheses()),
                 judge_observation,
                 step=self._step_count,
                 source=latest_step,
             )
-            # 变更事件相关性: 把"故障时间 ↔ 变更时间对齐"确定性转成显式证据。
-            # 命中时按需注入 h_change 假设(懒加载, 无变更场景不参与竞争, 回归安全)。
+            # 事件边界优先用对应原文，助手总结不能把空查询改写成实际命中。
             change_evs = _change_conflict_evidences(
-                latest_step, latest_result, pre_top_id, self._step_count, latest_step
+                latest_step, raw_for_step or latest_result, pre_top_id, self._step_count, latest_step
             )
             if change_evs:
                 if self.manager.get_hypothesis(_CHANGE_HYPOTHESIS.id) is None:
@@ -665,13 +690,15 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
             # 记录是否观测到真实证据(孵化门控依据)。505 误孵化根因:前几步观测全 neutral
             # (步骤文本/时间戳/错误回显), top 停在先验 0.20 < 0.35 就触发孵化,凭空扩展
             # 假设空间——必须等默认假设被真实证据检验过才允许"现有假设解释不了"的判断。
-            if any(ev.relation != "neutral" for ev in evidences):
+            if any(ev.relation != "neutral" and ev.strength > 0 for ev in evidences):
                 self._evidence_seen = True
             self.manager.update_beliefs(evidences)
             # 消融(关假设保护): 不施加弱信号保护性抬升,让低概率假设直接参与淘汰竞争。
             if not settings.ABLATION_DISABLE_HYPOTHESIS_PROTECTION:
                 self._incubate_weak_signals(evidences)
-            latest_contradiction = self._hypothesis_contradicted(pre_top_id, evidences)
+            latest_contradiction |= self._hypothesis_contradicted(pre_top_id, evidences)
+            self._consumed_steps = index + 1
+        self._step_count = len(past_steps)
 
         # 3. 获取当前领先假设
         top_list = self.manager.get_top_hypotheses(k=2)
@@ -690,8 +717,6 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
 
         # 快照必须在信念更新后计算，确保返回的假设空间反映最新证据
         snapshot = self._snapshot()
-        # 记录本轮信念分布，供可视化假设信念变化曲线
-        self._record_belief()
 
         # 证据充分性门控: 关键证据源(日志)整体缺失(工具故障/服务不可达)时记下说明,
         # 供 _local_respond 在报告中诚实标注"证据不足", 不把并列猜测伪装成锁定根因。
@@ -718,7 +743,7 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
         # 回溯信号会被 4.x 的出报告分支吞掉，漏掉被错杀的真根因。
         # 消融(关假设保护): 不做回溯复活,被淘汰的假设不再有机会被救回。
         reactivated = (
-            [] if settings.ABLATION_DISABLE_HYPOTHESIS_PROTECTION
+            [] if settings.ABLATION_DISABLE_HYPOTHESIS_PROTECTION or not has_new_results
             else self._maybe_reactivate_hypotheses(past_steps)
         )
         if reactivated:
@@ -791,6 +816,7 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
         # 不孵化——此时只是"默认假设还没被检验",不是"默认假设解释不了观测"。
         if (
             self._step_count >= _INCUBATE_AFTER_STEPS
+            and has_new_results
             and current_top_prob < _INCUBATE_TOP_THRESHOLD
             and self._incubate_allowed(input_text)
         ):
@@ -816,6 +842,8 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
 
     def _record_belief(self) -> None:
         """记录当前轮各假设概率，供可视化信念变化曲线。"""
+        if self._belief_history and self._belief_history[-1]['step'] == self._step_count:
+            self._belief_history.pop()
         self._belief_history.append(
             {
                 "step": self._step_count,
@@ -844,7 +872,7 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
         弱信号的容忍与孵化。
         """
         for ev in evidences:
-            if ev.relation != "support":
+            if ev.relation != "support" or ev.strength <= 0:
                 continue
             h = self.manager.get_hypothesis(ev.target_hypothesis_id)
             if h is None or h.status != "active":
@@ -853,23 +881,19 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
                 # 小幅抬升，避免一步登天；上限 0.35 防止过度自信
                 h.probability = max(0.01, min(h.probability + 0.06, 0.35))
 
-    def _raw_evidence_for(self, step_label: str, state: PlanExecuteState) -> str:
+    def _raw_evidence_for(self, step_label: str, state: PlanExecuteState, step_index: int) -> str:
         """取当前步骤对应的工具原始返回（未加工的原始日志）。
 
-        与 past_steps 同步追加、按序对应；取最后一个匹配步骤标签的原始返回。
+        与 past_steps 同步追加、按同标签的执行次序对应。
         找不到（旧状态/无工具/工具无返回）返回空串，调用方自动回退到转述文本。
         """
         raw = state.get("raw_evidence", []) or []
         if not raw:
             return ""
-        # 优先取最后一条同标签记录（同一步骤可能因 replan 重复出现）
-        for s, r in reversed(raw):
-            if s == step_label and r:
-                return str(r)
-        # 标签不匹配时退化为取最后一条非空原始证据（保持鲁棒）
-        for _s, r in reversed(raw):
-            if r:
-                return str(r)
+        occurrence = sum(1 for s, _ in state.get("past_steps", [])[:step_index + 1] if s == step_label)
+        matches = [r for s, r in raw if s == step_label]
+        if 0 < occurrence <= len(matches):
+            return str(matches[occurrence - 1] or "")
         return ""
 
     def _hypothesis_contradicted(
@@ -879,7 +903,7 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
         if not hypothesis_id:
             return False
         return any(
-            ev.target_hypothesis_id == hypothesis_id and ev.relation == "contradict"
+            ev.target_hypothesis_id == hypothesis_id and ev.relation == "contradict" and ev.strength > 0
             for ev in evidences
         )
 
@@ -1005,7 +1029,6 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
         reactivated = []
         for h in self.reinterpreter.examine(
             self.manager.get_all_hypotheses(),
-            past_steps,
             current_step=self._step_count,
         ):
             restored = self.manager.reactivate(

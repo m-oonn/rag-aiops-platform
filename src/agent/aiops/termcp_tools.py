@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import time
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -112,11 +113,11 @@ def _json_value(value: Any) -> Any:
 def _match_pending_request(before: dict, after: dict, shell_id: str, command: str) -> dict:
     prior_ids = {
         str(row.get("id"))
-        for row in before.get("requests", [])
+        for row in _approval_requests(before)
         if isinstance(row, dict) and row.get("id")
     }
     matches = [
-        row for row in after.get("requests", [])
+        row for row in _approval_requests(after)
         if isinstance(row, dict)
         and str(row.get("id")) not in prior_ids
         and row.get("shell_id") == shell_id
@@ -128,6 +129,13 @@ def _match_pending_request(before: dict, after: dict, shell_id: str, command: st
     if len(matches) != 1:
         raise TerminalProtocolError("Could not uniquely match the Termcp approval; stopping without replay")
     return matches[0]
+
+
+def _approval_requests(payload: Any) -> list:
+    rows = payload.get("requests") if isinstance(payload, dict) else None
+    if not isinstance(rows, list) or any(not isinstance(row, dict) or not row.get("id") for row in rows):
+        raise TerminalProtocolError("Invalid Termcp approval ledger; stopping without replay")
+    return rows
 
 
 def wrap_termcp_tools(tools: list[BaseTool]) -> list[BaseTool]:
@@ -169,6 +177,7 @@ def wrap_termcp_tools(tools: list[BaseTool]) -> list[BaseTool]:
             before = None
             if name == "shell_key":
                 before = await api("GET", f"/api/sessions/{session_id}/approval")
+                _approval_requests(before)
 
             try:
                 result = await _original.ainvoke(kwargs)
@@ -177,19 +186,16 @@ def wrap_termcp_tools(tools: list[BaseTool]) -> list[BaseTool]:
                     raise TerminalProtocolError("Terminal write outcome is unknown; stopping without replay") from exc
                 raise
             value = _json_value(result)
-            if name == "session_start" and isinstance(value, dict):
-                session_id = str(value.get("session_id") or "")
+            if name in {"session_start", "shell_open"}:
+                if not isinstance(value, dict):
+                    raise TerminalProtocolError("Termcp returned no session/shell identity; stopping without replay")
                 shell_id = str(value.get("shell_id") or "")
-                if not session_id or not shell_id:
-                    raise TerminalProtocolError("Termcp returned no session/shell id")
-                sessions_by_shell[shell_id] = session_id
+                session_id = str(value.get("session_id") or (kwargs.get("session_id") if name == "shell_open" else "") or "")
+                if (not all(re.fullmatch(r"[A-Za-z0-9_-]{1,80}", item) for item in (shell_id, session_id))
+                        or (name == "shell_open" and session_id != kwargs.get("session_id"))
+                        or (shell_id in sessions_by_shell and sessions_by_shell[shell_id] != session_id)):
+                    raise TerminalProtocolError("Termcp returned an invalid session/shell identity; stopping without replay")
                 register_shell_session(shell_id, session_id)
-            elif name == "shell_open" and isinstance(value, dict):
-                shell_id = str(value.get("shell_id") or "")
-                session_id = str(value.get("session_id") or kwargs.get("session_id") or "")
-                if shell_id and session_id:
-                    sessions_by_shell[shell_id] = session_id
-                    register_shell_session(shell_id, session_id)
             elif name == "shell_input":
                 if not isinstance(value, dict) or value.get("review_pending") is not True:
                     raise TerminalProtocolError("Termcp did not stage this input for review")
@@ -202,12 +208,21 @@ def wrap_termcp_tools(tools: list[BaseTool]) -> list[BaseTool]:
                 command = buffered_text.get(shell_id, "")
                 buffered_text[shell_id] = ""
                 row = _match_pending_request(before or {}, after, shell_id, command)
+                if row.get("session_id") != session_id or type(row.get("expires_at")) is not int or row["expires_at"] <= 0:
+                    raise TerminalProtocolError("Invalid Termcp approval identity or deadline; stopping without replay")
                 raise TerminalApprovalPending(
                     request_id=str(row["id"]), session_id=session_id, shell_id=shell_id,
-                    command=command, expires_at=int(row.get("expires_at") or 0),
+                    command=command, expires_at=row["expires_at"],
                 )
-            elif name == "session_list" and isinstance(value, dict):
-                value["sessions"] = [s for s in value.get("sessions", []) if s.get("id") in sessions_by_shell.values()]
+            elif name in {"session_list", "shell_list"}:
+                key = "sessions" if name == "session_list" else "shells"
+                if (not isinstance(value, dict) or not isinstance(value.get(key), list)
+                        or (name == "shell_list" and value.get("session_id") != kwargs.get("session_id"))):
+                    raise ValueError("Termcp returned an invalid resource list; retry listing this run's resources")
+                allowed_ids = (set(sessions_by_shell.values()) if name == "session_list" else
+                               {shell for shell, parent in sessions_by_shell.items() if parent == kwargs.get("session_id")})
+                value[key] = [row for row in value[key] if isinstance(row, dict)
+                              and isinstance(row.get("id"), str) and row["id"] in allowed_ids]
                 return json.dumps(value)
             return result
 

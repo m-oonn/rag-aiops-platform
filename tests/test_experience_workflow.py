@@ -186,3 +186,69 @@ def test_orphaned_file_from_interrupted_publish_does_not_block_retry(prepared, c
     assert orphan.read_text(encoding="utf-8") == "上一次中断留下的材料"
     doc = db.get(KnowledgeDocument, result.json()["experience"]["document_id"])
     assert Path(doc.file_path) != orphan
+
+
+def test_concurrent_capture_reuses_winner_without_rolling_back_caller(prepared, db, monkeypatch):
+    from src.agent.aiops import experience
+    from src.database.models import AiopsExperience
+    winner = experience.find_candidate(db, "experience-run")
+    winner_id = winner.candidate_uid
+    actual_find = experience.find_candidate
+    reads = 0
+
+    def stale_first_read(session, thread_id):
+        nonlocal reads
+        reads += 1
+        return None if reads == 1 else actual_find(session, thread_id)
+
+    monkeypatch.setattr(experience, "find_candidate", stale_first_read)
+    unrelated = KnowledgeBase(kb_uid="keep-caller-work", name="Caller", owner_id=1)
+    db.add(unrelated)
+    row = experience.capture_candidate(db, run_store.get_run("experience-run"))
+    db.commit()
+    assert row.candidate_uid == winner_id
+    assert db.query(AiopsExperience).count() == 1
+    assert db.query(KnowledgeBase).filter_by(kb_uid="keep-caller-work").one()
+
+
+@pytest.mark.parametrize("delete_library", [False, True])
+def test_deleted_publication_can_be_republished(prepared, client, auth_headers, test_user, db, monkeypatch, delete_library):
+    from types import SimpleNamespace
+    from src.agent.aiops.experience import filter_published_results
+    from src.api.routers.knowledge_base import vector_db_client
+
+    admin(db, test_user)
+    db.add(KnowledgeBase(id=904, kb_uid="replacement", name="Replacement", owner_id=test_user.id,
+                         chunking_config={"retrieval_mode": "bm25"}))
+    db.commit()
+    body = {"action": "publish", "kb_id": 901, "note": "确认历史材料"}
+    first = client.post(ROOT + "/review", headers=auth_headers, json=body).json()["experience"]
+    doc = db.get(KnowledgeDocument, first["document_id"])
+    cached = SimpleNamespace(metadata={"doc_id": doc.id, "source_url": doc.source_url})
+    assert filter_published_results([cached]) == [cached]
+
+    if delete_library:
+        monkeypatch.setattr(vector_db_client, "delete_by_kb_id", Mock())
+        response = client.delete("/api/v1/knowledge-bases/901", headers=auth_headers)
+    else:
+        response = client.request("DELETE", "/api/v1/knowledge-bases/documents/batch-delete",
+                                  headers=auth_headers, json=[doc.id])
+    assert response.status_code == 200, response.text
+    assert filter_published_results([cached]) == []
+    after = client.get(ROOT, headers=auth_headers).json()["experience"]
+    assert after["status"] == "publication_missing"
+    assert after["document_id"] is None and after["history"] == first["history"]
+    assert client.post(ROOT, headers=auth_headers).json()["experience"] == after
+
+    body = {**body, "kb_id": 904, "note": "补发到新库"}
+    response = client.post(ROOT + "/review", headers=auth_headers, json=body)
+    assert response.status_code == 200, response.text
+    published = response.json()["experience"]
+    assert published["status"] == "published" and published["version"] == first["version"] + 1
+    current = db.get(KnowledgeDocument, published["document_id"])
+    hit = SimpleNamespace(metadata={"doc_id": current.id, "source_url": current.source_url})
+    assert filter_published_results([cached, hit]) == [hit]
+    assert published["history"][:1] == first["history"]
+    assert published["history"][-1]["kb_id"] == 904
+    assert client.get(ROOT, headers=auth_headers).json()["experience"] == published
+    assert client.post(ROOT + "/review", headers=auth_headers, json=body).status_code == 409

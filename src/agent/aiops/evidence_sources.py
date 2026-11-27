@@ -11,13 +11,14 @@
 """
 
 import json
+from datetime import datetime, timezone
 from typing import Any, Iterable, List
 
 # (证据源 key, 展示名, 该源包含的工具名)
 EVIDENCE_SOURCES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("metrics", "指标(Prometheus)", ("query_cpu_metrics", "query_memory_metrics")),
     ("logs", "日志(Elasticsearch)",
-     ("search_log", "search_topic_by_service_name", "get_current_timestamp")),
+     ("search_log", "search_topic_by_service_name")),
     ("changes", "变更/发布事件", ("search_changes", "get_change_detail")),
     ("knowledge", "知识库/经验检索",
      ("search_knowledge_base", "list_knowledge_bases", "get_document_info")),
@@ -80,12 +81,27 @@ def source_availability(tools: Iterable[Any] | None, checks: list | None = None)
             'status': 'registered', 'checked_at': None,
         })
     for item in snapshot:
-        relevant = [c for c in checks or [] if c.get('tool') in item['tools']]
+        relevant = [c for c in checks or [] if isinstance(c, dict) and c.get('tool') in item['tools']]
         if not relevant:
             continue
-        latest_by_tool = {c['tool']: c for c in relevant}
-        failed = [c for c in latest_by_tool.values() if c.get('status') != 'success']
-        latest = failed[-1] if failed else relevant[-1]
+        def check_order(entry):
+            index, check = entry
+            value = check.get("checked_at")
+            try:
+                parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return (1, parsed, index)
+            except (TypeError, ValueError):
+                return (0, datetime.min, index)
+        latest_by_tool = {}
+        for index, check in enumerate(relevant):
+            tool = check.get("tool")
+            if tool is None or tool not in latest_by_tool or check_order((index, check)) > check_order(latest_by_tool[tool]):
+                latest_by_tool[tool] = (index, check)
+        failed = [entry for entry in latest_by_tool.values()
+                  if entry[1].get('status') != 'success']
+        latest = max(failed, key=check_order)[1] if failed else max(latest_by_tool.values(), key=check_order)[1]
         reason = str(latest.get('reason', '')).lower()
         status = latest.get('status')
         item['checked_at'] = latest.get('checked_at')

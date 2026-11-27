@@ -1,3 +1,5 @@
+import json
+
 import pytest
 
 from src.agent.aiops.report_text import readable_tool_text, summarize_step_result
@@ -54,7 +56,39 @@ def test_summarize_search_changes_shape():
     raw = '{"service_name": "order-service", "changes": [], "total": 0, "data_source": "elasticsearch"}'
     out = summarize_step_result(raw)
     assert out.startswith("查了变更记录（来自日志库）")
-    assert "排除" in out
+    assert "未查到匹配的变更记录" in out
+    assert "不能据此排除" in out
+
+
+@pytest.mark.parametrize("shape", [
+    {"service_name": "api", "changes": [], "total": 0},
+    {"topic_id": "api-logs", "logs": [], "total": 0},
+    {"topics": [], "total": 0},
+])
+@pytest.mark.parametrize("failure", [
+    {"data_source": "unavailable", "message": "真实数据不可用(未配置后端)"},
+    {"data_source": "elasticsearch", "error": "connection refused"},
+])
+def test_failed_search_is_not_described_as_a_successful_empty_search(shape, failure):
+    out = summarize_step_result(json.dumps({**shape, **failure}, ensure_ascii=False))
+    assert "未取得" in out
+    assert "不可用" in out or "失败" in out
+    assert "没有查到" not in out
+    assert "找到 0" not in out
+    assert "先排除" not in out
+    assert failure.get("message", failure.get("error")) in out
+
+
+@pytest.mark.parametrize("shape", [
+    {"service_name": "api", "changes": [], "total": 12},
+    {"topic_id": "api-logs", "logs": [], "total": 12},
+])
+def test_empty_result_page_keeps_the_nonzero_match_count(shape):
+    out = summarize_step_result(json.dumps(shape))
+    assert "12" in out
+    assert "未返回明细" in out
+    assert "没有查到" not in out
+    assert "先排除" not in out
 
 
 def test_summarize_topics_shape():

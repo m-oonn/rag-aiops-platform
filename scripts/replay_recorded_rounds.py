@@ -89,6 +89,43 @@ def load_round(directory):
     return {'target': target, 'rows': rows, 'recorded_at': recorded_at}
 
 
+def _tool_call_record(memory, step, checked_at):
+    """Describe the scheduled check as an executed-but-unobserved tool call."""
+    arguments = (memory or {}).get('next_arguments') or {}
+    tool = (((memory or {}).get('next_tools') or [''])[0])
+    return {'data_source': 'tool_execution', 'tool': tool,
+            'arguments': arguments.get(tool) or {},
+            'status': 'unavailable', 'reason': 'replay: scheduled check was not executed',
+            'checked_at': checked_at, 'elapsed_ms': 0}
+
+
+def _decide(state, suggestion, now):
+    """Decide, then follow at most one newly scheduled check.
+
+    The paid rounds stopped where the model stopped.  Today's rules may first
+    schedule one more concrete check (for example the missing entry log) instead
+    of accepting the recorded stop.  The live loop would run that check and ask
+    again, so the replay does the same with an `unavailable` tool record; the
+    second decision must then reach a terminal diagnosis.  Only one extra check
+    is followed, so a rule that keeps scheduling still fails the invariant.
+    """
+    records = evidence_index(state, now=now)
+    update = decide_from_evidence(
+        state, InvestigationProposal.model_validate(suggestion), records,
+        require_concrete_checks=True)
+    planned = list(update.get('plan') or [])
+    if not planned or update.get('diagnosis'):
+        return update
+    step = planned[0]
+    blob = _tool_call_record(update.get('investigation_memory'), step, now.isoformat())
+    followed = {**state, 'investigation_memory': update.get('investigation_memory') or {},
+                'raw_evidence': [*(state.get('raw_evidence') or []),
+                                 (step, json.dumps(blob, ensure_ascii=False))]}
+    return decide_from_evidence(
+        followed, InvestigationProposal.model_validate(suggestion),
+        evidence_index(followed, now=now), require_concrete_checks=True)
+
+
 def replay(loaded, suggestion):
     checkpoint_id, typ, blob = loaded['rows'][-1]
     values = SER.loads_typed((typ, blob))['channel_values']
@@ -96,10 +133,7 @@ def replay(loaded, suggestion):
     recorded_kind = (values.get('diagnosis') or {}).get('kind')
     now = loaded['recorded_at'] or datetime.now(timezone.utc)
     with patch.object(settings, 'PROBE_TARGET_ID', loaded['target']):
-        records = evidence_index(state, now=now)
-        update = decide_from_evidence(
-            state, InvestigationProposal.model_validate(suggestion), records,
-            require_concrete_checks=True)
+        update = _decide(state, suggestion, now)
     diagnosed = update.get('diagnosis') or {}
     memory = update.get('investigation_memory') or {}
     return {
@@ -139,15 +173,22 @@ def load_corpus(path=None):
     return json.loads(gzip.decompress(path.read_bytes()).decode('utf-8'))
 
 
+def _tool_call_record(memory, step, checked_at):
+    """Describe the scheduled check as an executed-but-unobserved tool call."""
+    arguments = (memory or {}).get('next_arguments') or {}
+    tool = (((memory or {}).get('next_tools') or [''])[0])
+    return {'data_source': 'tool_execution', 'tool': tool,
+            'arguments': arguments.get(tool) or {},
+            'status': 'unavailable', 'reason': 'replay: scheduled check was not executed',
+            'checked_at': checked_at, 'elapsed_ms': 0}
+
+
 def replay_distilled(record):
     suggestion = record.get('suggestion') or {}
-    state = record.get('state') or {}
+    state = dict(record.get('state') or {})
     with patch.object(settings, 'PROBE_TARGET_ID', record.get('target_id')):
         now = datetime.fromisoformat(str(record['recorded_at'])).replace(tzinfo=timezone.utc)
-        records = evidence_index(state, now=now)
-        update = decide_from_evidence(
-            state, InvestigationProposal.model_validate(suggestion), records,
-            require_concrete_checks=True)
+        update = _decide(state, suggestion, now)
     diagnosed = update.get('diagnosis') or {}
     memory = update.get('investigation_memory') or {}
     return {

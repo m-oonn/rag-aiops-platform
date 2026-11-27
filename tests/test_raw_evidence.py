@@ -75,18 +75,19 @@ def test_raw_evidence_for_lookup() -> None:
     """策略层 _raw_evidence_for 能按步骤标签取到对应的原始返回。"""
     strat = DynamicClassificationStrategy()
     state = {
+        "past_steps": [("查日志", "转述"), ("查指标", "转述")],
         "raw_evidence": [
             ("查日志", "dial tcp 10.0.4.55:443 handshake stalled"),
             ("查指标", "cpu 使用率 95%"),
-        ]
+        ],
     }
-    assert "dial tcp" in strat._raw_evidence_for("查日志", state)
-    assert "cpu 使用率" in strat._raw_evidence_for("查指标", state)
-    # 标签不存在时退化为最后一条非空
-    assert strat._raw_evidence_for("不存在的步骤", state)
+    assert "dial tcp" in strat._raw_evidence_for("查日志", state, 0)
+    assert "cpu 使用率" in strat._raw_evidence_for("查指标", state, 1)
+    # 标签不在 past_steps 里时不下结论，交由调用方回退到转述文本
+    assert strat._raw_evidence_for("不存在的步骤", state, 1) == ""
     # 空状态返回空串
-    assert strat._raw_evidence_for("x", {}) == ""
-    assert strat._raw_evidence_for("x", {"raw_evidence": []}) == ""
+    assert strat._raw_evidence_for("x", {}, 0) == ""
+    assert strat._raw_evidence_for("x", {"raw_evidence": []}, 0) == ""
 
 
 def test_judge_switch_default_off() -> None:

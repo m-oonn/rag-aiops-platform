@@ -3,6 +3,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
+from sqlalchemy.exc import IntegrityError
 
 from src.database.models import (AiopsExperience, AiopsEvidence, AiopsToolCall,
                                  KnowledgeBase, KnowledgeDocument, DocumentChunk)
@@ -14,6 +15,15 @@ class ExperienceConflict(ValueError):
     pass
 
 
+def _publication_source(row):
+    return f"aiops-experience://{row.candidate_uid}/v{row.version}/run/{row.thread_id}"
+
+
+def _publication_document(db, row):
+    doc = db.get(KnowledgeDocument, row.document_id) if row.document_id else None
+    return doc if doc and doc.source_url == _publication_source(row) else None
+
+
 def filter_published_results(results):
     """Recheck publication state even for cached keyword or vector results."""
     doc_ids = {row.metadata.get("doc_id") for row in results if row.metadata.get("doc_id") is not None}
@@ -23,9 +33,24 @@ def filter_published_results(results):
     from src.utils.logger import logger
     try:
         with SessionLocal() as db:
-            blocked = {str(row.document_id) for row in db.query(AiopsExperience).filter(
-                AiopsExperience.document_id.in_(doc_ids), AiopsExperience.status != "published").all()}
-        return [row for row in results if str(row.metadata.get("doc_id")) not in blocked]
+            bindings = db.query(AiopsExperience, KnowledgeDocument).outerjoin(
+                KnowledgeDocument, AiopsExperience.document_id == KnowledgeDocument.id
+            ).filter(AiopsExperience.document_id.in_(doc_ids)).all()
+            current_sources = {str(doc.id): doc.source_url for _, doc in bindings if doc is not None}
+            allowed = {(str(doc.id), doc.source_url) for candidate, doc in bindings
+                       if candidate.status == "published" and doc is not None and doc.status == 2
+                       and doc.source_url == _publication_source(candidate)}
+            known_ids = {str(candidate.document_id) for candidate, _ in bindings}
+        visible = []
+        for result in results:
+            doc_id = str(result.metadata.get("doc_id"))
+            source = result.metadata.get("source_url") or current_sources.get(doc_id) or ""
+            if str(source).startswith("aiops-experience://"):
+                if (doc_id, source) in allowed:
+                    visible.append(result)
+            elif result.metadata.get("source_url") or doc_id not in known_ids or doc_id in current_sources:
+                visible.append(result)
+        return visible
     except Exception as exc:
         logger.warning("[experience] 发布状态暂不可核验(error_type=%s)", type(exc).__name__)
         return [row for row in results if row.metadata.get("doc_id") is None]
@@ -62,21 +87,32 @@ def capture_candidate(db, run):
     })
     candidate = AiopsExperience(candidate_uid="xp-" + uuid4().hex, thread_id=run.thread_id,
                                 version=1, status="pending", payload=payload, history=[])
-    db.add(candidate)
-    db.flush()
+    try:
+        with db.begin_nested():
+            db.add(candidate)
+            db.flush()
+    except IntegrityError:
+        # Completion and a user retry can capture the same immutable run concurrently.
+        existing = find_candidate(db, run.thread_id)
+        if existing is None:
+            raise
+        return existing
     return candidate
 
 
-def candidate_view(row):
+def candidate_view(db, row):
     if row is None:
         return None
+    missing = row.status == "published" and _publication_document(db, row) is None
     return {"id": row.candidate_uid, "thread_id": row.thread_id, "version": row.version,
-            "status": row.status, "payload": row.payload, "document_id": row.document_id,
+            "status": "publication_missing" if missing else row.status,
+            "payload": row.payload, "document_id": None if missing else row.document_id,
             "history": row.history or []}
 
 
 def review_candidate(db, row, *, action, reviewer_id, note, kb_id=None):
-    expected = "published" if action == "withdraw" else "pending"
+    republish = action == "publish" and row.status == "published" and _publication_document(db, row) is None
+    expected = "published" if action == "withdraw" or republish else "pending"
     if row.status != expected:
         raise ExperienceConflict("经验状态已变化，请刷新后复查")
     kb = None
@@ -88,7 +124,12 @@ def review_candidate(db, row, *, action, reviewer_id, note, kb_id=None):
             raise ExperienceConflict("经验发布目前要求本地 BM25 知识库")
     status = {"publish": "published", "reject": "rejected", "withdraw": "withdrawn"}[action]
     # Claim the transition in this SQL transaction before creating files/chunks.
-    updated = db.query(AiopsExperience).filter_by(id=row.id, status=expected).update({"status": status})
+    changes = {"status": status}
+    if republish:
+        changes["version"] = row.version + 1
+    updated = db.query(AiopsExperience).filter_by(
+        id=row.id, status=expected, version=row.version
+    ).update(changes)
     if updated != 1:
         raise ExperienceConflict("经验状态已变化，请刷新后复查")
     path = None
@@ -102,7 +143,8 @@ def review_candidate(db, row, *, action, reviewer_id, note, kb_id=None):
                        + "\n\n审核意见：" + redact(note))
             root = Path(settings.UPLOAD_DIR) / "aiops-experience"
             root.mkdir(parents=True, exist_ok=True)
-            path = root / (row.candidate_uid + ".md")
+            # Each attempt owns its file; an interrupted transaction may leave an orphan.
+            path = root / f"{row.candidate_uid}-{uuid4().hex}.md"
             with path.open("x", encoding="utf-8") as handle:
                 wrote_file = True
                 handle.write(content)
@@ -115,7 +157,7 @@ def review_candidate(db, row, *, action, reviewer_id, note, kb_id=None):
             doc = KnowledgeDocument(doc_uid=uuid4().hex, kb_id=kb.id, filename=path.name,
                 file_path=str(path), file_type="md", file_size=path.stat().st_size,
                 status=2, chunk_count=len(chunks), chunking_config={"retrieval_mode": "bm25"},
-                source_url=f"aiops-experience://{row.candidate_uid}/v{row.version}/run/{row.thread_id}")
+                source_url=_publication_source(row))
             db.add(doc)
             db.flush()
             for chunk in chunks:
@@ -123,7 +165,7 @@ def review_candidate(db, row, *, action, reviewer_id, note, kb_id=None):
                                      page_num=chunk.metadata.page, vector_id=""))
             row.document_id = doc.id
         elif action == "withdraw" and row.document_id:
-            doc = db.get(KnowledgeDocument, row.document_id)
+            doc = _publication_document(db, row)
             if doc:
                 doc.status = 3
                 doc.error_msg = "经验已撤回；来源与审核记录保留"

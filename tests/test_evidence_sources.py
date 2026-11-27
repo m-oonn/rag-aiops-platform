@@ -26,6 +26,15 @@ def _tools(*names):
     return [SimpleNamespace(name=n) for n in names]
 
 
+def test_local_clock_success_does_not_verify_the_log_backend():
+    clock = {'tool': 'get_current_timestamp', 'status': 'success', 'checked_at': 'now'}
+    by_source = lambda tools: {s['source']: s for s in source_availability(_tools(*tools), [clock])}
+    assert by_source(['get_current_timestamp'])['logs']['available'] is False
+    logs = by_source(['get_current_timestamp', 'search_log'])['logs']
+    assert logs['available'] is True
+    assert logs['status'] == 'registered' and logs['checked_at'] is None
+
+
 def test_all_sources_available():
     snap = source_availability(_tools(*ALL_TOOLS))
     assert all(it["available"] for it in snap)
@@ -46,6 +55,23 @@ def test_readiness_distinguishes_registration_failure_and_recovery():
     assert status([denied, good, recovered])['available'] is True
 
 
+def test_source_failure_status_uses_latest_failed_tool_observation():
+    tools = _tools('query_cpu_metrics', 'query_memory_metrics')
+    checks = [
+        {'tool': 'query_cpu_metrics', 'status': 'failed',
+         'reason': 'connection refused', 'checked_at': '2026-11-20T10:00:00Z'},
+        {'tool': 'query_memory_metrics', 'status': 'failed',
+         'reason': 'connection refused', 'checked_at': '2026-11-20T11:00:00Z'},
+        {'tool': 'query_cpu_metrics', 'status': 'failed',
+         'reason': '403 permission denied', 'checked_at': '2026-11-20T12:00:00Z'},
+    ]
+
+    metrics = next(s for s in source_availability(tools, checks) if s['source'] == 'metrics')
+
+    assert metrics['status'] == 'authentication_failed'
+    assert metrics['checked_at'] == '2026-11-20T12:00:00Z'
+
+
 def test_diagnostic_source_only_appears_when_tool_loaded():
     absent = source_availability(_tools("query_cpu_metrics"))
     assert all(item["source"] != "diagnostic" for item in absent)
@@ -53,6 +79,41 @@ def test_diagnostic_source_only_appears_when_tool_loaded():
     diagnostic = next(item for item in present if item["source"] == "diagnostic")
     assert diagnostic["available"] is True
     assert diagnostic["tools"] == ["diagnostic_exec"]
+
+
+def test_source_status_uses_checked_at_when_history_is_out_of_order():
+    tools = _tools("search_log", "search_topic_by_service_name")
+    checks = [
+        {"tool": "search_log", "status": "failed", "reason": "connection refused",
+         "checked_at": "2026-11-20T12:00:00Z"},
+        {"tool": "search_topic_by_service_name", "status": "failed", "reason": "connection refused",
+         "checked_at": "2026-11-20T10:00:00Z"},
+    ]
+    logs = next(s for s in source_availability(tools, checks) if s["source"] == "logs")
+    assert logs["checked_at"] == "2026-11-20T12:00:00Z"
+
+
+def test_source_status_orders_mixed_timezone_history():
+    tools = _tools("search_log", "search_topic_by_service_name")
+    checks = [
+        {"tool": "search_log", "status": "failed", "reason": "connection refused",
+         "checked_at": "2026-11-20T12:00:00"},
+        {"tool": "search_topic_by_service_name", "status": "failed", "reason": "connection refused",
+         "checked_at": "2026-11-20T11:00:00+00:00"},
+    ]
+    logs = next(s for s in source_availability(tools, checks) if s["source"] == "logs")
+    assert logs["checked_at"] == "2026-11-20T12:00:00"
+
+
+def test_source_status_ignores_corrupt_history_entries():
+    tools = _tools("search_log")
+    checks = [
+        None,
+        {"tool": "search_log", "status": "success", "checked_at": "2026-11-20T12:00:00Z"},
+    ]
+    logs = next(s for s in source_availability(tools, checks) if s["source"] == "logs")
+    assert logs["status"] == "callable"
+    assert logs["checked_at"] == "2026-11-20T12:00:00Z"
 
 
 def test_missing_sources_detected():

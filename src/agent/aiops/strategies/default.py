@@ -13,7 +13,7 @@ from src.agent.aiops.state import PlanExecuteState
 from src.agent.aiops.strategies.base import BaseReplanStrategy
 from src.agent.aiops.structured import ainvoke_structured
 from src.agent.aiops_llm import create_agent_llm
-from src.agent.aiops.evidence_sources import format_knowledge_references
+from src.agent.aiops.evidence_sources import format_availability_note, format_knowledge_references
 from src.agent.aiops.report_text import summarize_step_result
 from src.utils.logger import logger
 
@@ -150,11 +150,15 @@ async def _generate_response(state: PlanExecuteState) -> Dict[str, Any]:
                 "messages": [
                     ("user", f"原始任务: {input_text}"),
                     ("user", f"执行历史:\n{history}"),
-                    ("user", "请基于以上信息生成全面的最终诊断报告"),
+                    ("user", format_availability_note(state.get('evidence_source_availability'))
+                     + "请基于以上信息生成全面的最终诊断报告；已注册但未核验的来源不能当作正常证据。"),
                 ]
             }
         )
-        final = result.response
+        final = result.response.strip()
+        if not final:
+            raise ValueError('诊断报告正文为空')
+        final += '\n\n' + format_availability_note(state.get('evidence_source_availability'))
         final += format_knowledge_references(state.get("raw_evidence"))
         logger.info(f"[replanner] 报告生成完成,长度 {len(final)}")
         return {"response": final}
@@ -175,7 +179,8 @@ async def _generate_response(state: PlanExecuteState) -> Dict[str, Any]:
                 ## 说明
                 抱歉,自动整理完整报告时出了点问题,以上是目前已收集到的信息。
                 """
-            ).strip() + format_knowledge_references(state.get("raw_evidence"))
+            ).strip() + '\n\n' + format_availability_note(state.get('evidence_source_availability'))
+            + format_knowledge_references(state.get("raw_evidence"))
         }
 
 

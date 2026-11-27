@@ -49,6 +49,6 @@ def build_human_review_node():
         remaining = [s for s in (state.get("plan") or []) if s not in new_plan]
         merged = (new_plan + remaining)[:6]
         logger.info("[human_review] 审批驳回, 回到 executor: %s", merged)
-        return {"plan": merged, "response": ""}
+        return {"plan": merged, "response": "", "diagnosis": None}
 
     return human_review

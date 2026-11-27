@@ -123,6 +123,90 @@ def test_stopped_dependency_explains_its_logged_stop_instead_of_the_generic_sent
     assert '没有记录这次停止由谁请求、因何触发' in section
 
 
+@pytest.mark.parametrize('broken', ['missing_pid', 'missing_instance', 'missing_time',
+                                    'stop_before_start', 'exit_before_stop', 'other_instance'])
+def test_lifecycle_explanation_requires_one_identifiable_ordered_instance(broken):
+    from src.agent.aiops.reporting import build_bundle, render_report, rule_layout
+    current, diagnosis, records = report_input(stopped=True)
+    record = next(row for row in records.values()
+                  if 'lines' in json.loads(row['payload']).get('payload', {})
+                  and json.loads(row['payload'])['payload'].get('service') == 'downstream')
+    raw = json.loads(record['payload'])
+    events = [json.loads(line) for line in raw['payload']['lines']]
+    if broken in {'missing_pid', 'missing_instance', 'missing_time'}:
+        field = {'missing_pid': 'pid', 'missing_instance': 'instance_id', 'missing_time': 'at'}[broken]
+        for event in events:
+            event.pop(field, None)
+    elif broken == 'stop_before_start':
+        events[1]['at'] = '2026-11-10T11:57:00+00:00'
+    elif broken == 'exit_before_stop':
+        events[2]['at'] = '2026-11-10T11:58:01.300000+00:00'
+    else:
+        events[1]['instance_id'] = 'previous-instance-with-reused-pid'
+    raw['payload']['lines'] = [json.dumps(event) for event in events]
+    record['payload'] = json.dumps(raw)
+    bundle = build_bundle(diagnosis, records=records, resolution=current['target_resolution'])
+    section = render_report(bundle, rule_layout(bundle)).split('证据支持的解释：', 1)[1].split('人工处理建议', 1)[0]
+    assert '随后收到 controlled_stop' not in section
+    assert '启动、退出及异常传播原因尚未确认' in section
+
+
+def test_lifecycle_witnesses_are_only_the_same_target_events_actually_used():
+    from src.agent.aiops.reporting import _lifecycle_stop
+    _, _, records = report_input(stopped=True)
+    original_id, record = next((key, row) for key, row in records.items()
+        if 'lines' in json.loads(row['payload']).get('payload', {})
+        and json.loads(row['payload'])['payload'].get('service') == 'downstream')
+    raw = json.loads(record['payload'])
+    target = raw['target_id']
+    events = raw['payload']['lines']
+    split_records = {}
+    for index, line in enumerate(events):
+        part = deepcopy(raw)
+        part['payload']['lines'] = [line]
+        split_records[str(index)] = {'payload': json.dumps(part)}
+    unrelated = deepcopy(raw)
+    unrelated['payload']['lines'] = ['unrelated request']
+    split_records['unrelated'] = {'payload': json.dumps(unrelated)}
+    stop = _lifecycle_stop(split_records, 'downstream', target)
+    assert set(stop['evidence_ids']) == {'0', '1', '2'}
+    foreign = json.loads(split_records['1']['payload'])
+    foreign['target_id'] = 'another-host'
+    split_records['1']['payload'] = json.dumps(foreign)
+    assert _lifecycle_stop(split_records, 'downstream', target) is None
+
+
+def test_report_does_not_explain_a_fault_with_another_targets_lifecycle():
+    from src.agent.aiops.reporting import build_bundle, render_report, rule_layout
+    current, diagnosis, records = report_input(stopped=True)
+    record = next(row for row in records.values()
+        if 'lines' in json.loads(row['payload']).get('payload', {})
+        and json.loads(row['payload'])['payload'].get('service') == 'downstream')
+    raw = json.loads(record['payload'])
+    raw['target_id'] = 'another-host'
+    record['payload'] = json.dumps(raw)
+    bundle = build_bundle(diagnosis, records=records, resolution=current['target_resolution'])
+    section = render_report(bundle, rule_layout(bundle)).split('证据支持的解释：', 1)[1].split('人工处理建议', 1)[0]
+    assert '随后收到 controlled_stop' not in section
+
+
+def test_lifecycle_explanation_does_not_cite_only_part_of_a_split_chain():
+    from src.agent.aiops.reporting import build_bundle, render_report, rule_layout
+    current, diagnosis, records = report_input(stopped=True)
+    ident, record = next((key, row) for key, row in records.items()
+        if json.loads(row['payload']).get('operation') == 'text_logs'
+        and json.loads(row['payload'])['payload'].get('service') == 'downstream')
+    raw = json.loads(record['payload'])
+    extra = deepcopy(raw)
+    extra['payload']['lines'] = raw['payload']['lines'][1:]
+    raw['payload']['lines'] = raw['payload']['lines'][:1]
+    records[ident] = {'payload': json.dumps(raw)}
+    records['not-in-observation-notes'] = {'payload': json.dumps(extra)}
+    bundle = build_bundle(diagnosis, records=records, resolution=current['target_resolution'])
+    section = render_report(bundle, rule_layout(bundle)).split('证据支持的解释：', 1)[1].split('人工处理建议', 1)[0]
+    assert '随后收到 controlled_stop' not in section
+
+
 def test_independent_fault_cannot_be_hidden_by_model_layout():
     from src.agent.aiops.reporting import build_bundle, rule_layout, validate_layout
     current, diagnosis, records = report_input(two_faults=True)

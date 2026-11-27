@@ -26,10 +26,13 @@ class TargetCatalog(BaseModel):
 
 def normalized_url(value, *, allow_query=False):
     url = urlsplit(value)
-    if (url.scheme not in {'http', 'https'} or not url.hostname or url.username or url.password
+    if (url.scheme not in {'http', 'https'} or not url.hostname
+            or url.username is not None or url.password is not None
             or (not allow_query and (url.query or url.fragment))):
         raise ValueError('entry must be an HTTP URL without credentials, query or fragment')
-    port = url.port or (443 if url.scheme == 'https' else 80)
+    port = url.port if url.port is not None else (443 if url.scheme == 'https' else 80)
+    if not 1 <= port <= 65535:
+        raise ValueError('entry port must be between 1 and 65535')
     return (url.scheme, url.hostname.lower(), port, url.path.rstrip('/') or '/')
 
 
@@ -57,7 +60,17 @@ def resolve_target(raw, query, inventory, target_id, aliases='{}'):
     except (ValueError, TypeError):
         alias_table = {}
     exact, fuzzy = [], []
-    urls = re.findall(r'https?://[^\s，。；、<>]+', query)
+    # Keep full-width closing brackets out of URL tokens in surrounding prose.
+    url_pattern = r'''https?://[^\s，。；、<>"'“”‘’`）】]+'''
+    urls = []
+    for match in re.finditer(url_pattern, query, re.I):
+        url = match.group()
+        opening = query[match.start() - 1] if match.start() else ''
+        closing = {'(': ')', '（': '）', '[': ']'}.get(opening)
+        if closing and url.endswith(closing):
+            url = url[:-1]
+        urls.append(url)
+    name_query = re.sub(url_pattern, '', query, flags=re.I)
     for name, service in catalog.services.items():
         names = [name, *service.aliases]
         for spoken, mapping in alias_table.items() if isinstance(alias_table, dict) else []:
@@ -66,7 +79,6 @@ def resolve_target(raw, query, inventory, target_id, aliases='{}'):
                           (value if isinstance(value, list) else [value]) if isinstance(v, str)]
                 if name in values or spoken == name:
                     names.append(spoken)
-        name_query = re.sub(r'https?://[^\s，。；、<>]+', '', query)
         mentioned = any(re.search(r'(?<![\w-])' + re.escape(n) + r'(?![\w-])', name_query, re.I) if n.isascii()
                         else n in name_query for n in names if n)
         url_match = False

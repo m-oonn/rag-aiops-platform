@@ -59,12 +59,22 @@ def _tail_note(obj: dict, line: str) -> str:
     core = msg.strip()[:6]
     if core and core in line:
         return line
-    return f"{line}（日志库备注：{msg.strip()[:60]}）"
+    return f"{line}（数据源备注：{msg.strip()[:60]}）"
 
 
 def _format_json_object(obj: dict) -> str | None:
     """对已知 MCP 输出形态生成一句人话摘要；未知形态返回 None。"""
     ds_tag = _ds_tag(obj)
+    search_label = ('服务日志' if 'topic_id' in obj and 'logs' in obj else
+                    '变更记录' if 'changes' in obj and 'service_name' in obj else
+                    '日志主题' if 'topics' in obj else None)
+    if search_label and (obj.get('data_source') == 'unavailable' or obj.get('error')
+                         or obj.get('success') is False):
+        detail = obj.get('error')
+        line = f"{search_label}查询失败或数据源不可用{ds_tag}：本次未取得可判定的查询结果。"
+        if detail:
+            line += f"错误：{str(detail)[:120]}。"
+        return _tail_note(obj, line)
 
     if "topic_id" in obj and "logs" in obj:
         st, et = _fmt_ts(obj.get("start_time")), _fmt_ts(obj.get("end_time"))
@@ -74,7 +84,9 @@ def _format_json_object(obj: dict) -> str | None:
         cond = ""
         if isinstance(query, str) and query.strip() and query != "*":
             cond = f"，搜索词「{query[:60]}」"
-        if total == 0 or not (obj.get("logs") or []):
+        if not (obj.get("logs") or []) and isinstance(total, int) and total > 0:
+            line = f"翻了服务日志{window}：匹配 {total} 条记录，本次未返回明细{cond}。"
+        elif not (obj.get("logs") or []):
             line = f"翻了服务日志{window}：没有查到匹配的记录{cond}。"
         else:
             line = f"翻了服务日志{window}：找到 {total} 条相关记录{cond}。"
@@ -84,11 +96,11 @@ def _format_json_object(obj: dict) -> str | None:
         st, et = _fmt_ts(obj.get("start_time")), _fmt_ts(obj.get("end_time"))
         window = f"（窗口 {st}–{et}）" if st and et else ""
         total = obj.get("total")
-        if total == 0 or not (obj.get("changes") or []):
-            line = f"查了变更记录{ds_tag}{window}：这段时间没有发布、改配置或扩缩容的动作——先排除\"改出来\"的问题。"
-            msg = obj.get("message")
-            if isinstance(msg, str) and ("无" in msg or "未" in msg):
-                return line  # 备注与"没有变更"同义，不重复
+        if not (obj.get("changes") or []) and isinstance(total, int) and total > 0:
+            line = f"查了变更记录{ds_tag}{window}：匹配 {total} 条变更，本次未返回明细。"
+            return _tail_note(obj, line)
+        if not (obj.get("changes") or []):
+            line = f"查了变更记录{ds_tag}{window}：本次查询未查到匹配的变更记录，不能据此排除变更相关原因。"
             return _tail_note(obj, line)
         return _tail_note(obj, f"查了变更记录{ds_tag}{window}：找到 {total} 条变更。")
 

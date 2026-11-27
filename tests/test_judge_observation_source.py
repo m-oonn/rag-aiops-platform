@@ -74,6 +74,30 @@ def test_judge_uses_raw_evidence_when_switch_on(monkeypatch) -> None:
     assert "LLM 转述" in j.seen[0]                                  # 转述作为补充仍在
 
 
+def test_missing_raw_does_not_borrow_other_step(monkeypatch):
+    monkeypatch.setattr(settings, "ENABLE_RAW_EVIDENCE_FOR_JUDGE", True)
+    judge = _RecordingJudge()
+    strategy = DynamicClassificationStrategy(judge=judge)
+    state = {"input": "服务异常", "plan": ["继续检查"],
+             "past_steps": [("检查CPU", "CPU正常")],
+             "raw_evidence": [("检查日志", "application crashed")]}
+    asyncio.run(strategy.decide(state))
+    assert judge.seen == ["CPU正常"]
+
+
+def test_repeated_labels_use_corresponding_raw_occurrence(monkeypatch):
+    monkeypatch.setattr(settings, "ENABLE_RAW_EVIDENCE_FOR_JUDGE", True)
+    judge = _RecordingJudge()
+    strategy = DynamicClassificationStrategy(judge=judge)
+    state = {"input": "服务异常", "plan": ["继续检查"],
+             "past_steps": [("检查日志", "首次"), ("检查日志", "复查")],
+             "raw_evidence": [("检查日志", "first-raw"), ("检查日志", "second-raw")]}
+    asyncio.run(strategy.decide(state))
+    assert len(judge.seen) == 2
+    assert "first-raw" in judge.seen[0] and "second-raw" not in judge.seen[0]
+    assert "second-raw" in judge.seen[1]
+
+
 def test_user_report_no_mechanism_leak() -> None:
     """盲测上报文案不得点名机制/部件（去诱导）。"""
     from scripts.blind_fault_gen import USER_REPORT

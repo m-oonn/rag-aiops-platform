@@ -12,7 +12,7 @@
 from __future__ import annotations
 
 import re
-from typing import TYPE_CHECKING, Any, List, Optional
+from typing import TYPE_CHECKING, Any, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -119,22 +119,9 @@ _EVIDENCE_SYSTEM_PROMPT = (
     "MQ consumer lag 只是级联次生症状——此时必须判外部依赖故障 support(strength≥0.6)、"
     "应用层判 neutral 或弱支持(strength≤0.3)，不得被 MQ lag 的主观测带偏。"
     "（遵循第 6 条因果链原则：链首触发事件优先，级联症状不覆盖根因。）\n"
-    "8. 混沌工程/故障注入/人为注入造成的网络延迟、丢包属于网络问题，这是**根因锁定信号**。"
-    "观测文本中只要出现『混沌/故障注入/人为注入/注入延迟/注入丢包/注入网络』等表述，"
-    "**必须**将网络/连通性问题判为 support 且 strength≥0.8，这是链首触发事件，优先级最高；"
-    "因延迟触发的线程池耗尽、熔断、降级失败、服务重启等是次生影响，"
-    "**严禁**据此将应用层异常或配置错误判为高强度 support（只能判 neutral 或 strength≤0.3 的弱支持），"
-    "不得让次生假设成为根因。"
-    "『停止故障注入后恢复』、『回退注入后正常』是验证根因的手段，"
-    "应进一步增强网络假设的支持（strength≥0.7），而不是转向配置或应用。\n"
-    "\n"
-    "示例（必须遵循）：\n"
-    "观测：『混沌工程平台注入200ms网络延迟后错误率飙升，Hystrix熔断策略未生效，"
-    "线程池被耗尽，停止故障注入后延迟恢复但线程池需重启』\n"
-    "正确判定：网络/连通性问题 support 0.9（根因锁定）；应用层异常 neutral（线程池耗尽是次生症状）；"
-    "配置错误 neutral（降级失败不是根因）；外部依赖 neutral；基础设施 neutral。\n"
-    "错误判定警示：应用层异常 support 0.7（线程池耗尽）是典型的症状误判，必须避免。\n"
-    "\n"
+    "8. 混沌工程、演练平台或故障注入只是背景信息，不能据此决定故障层级。"
+    "只有具体的链路观测才能支持网络假设；注入CPU负载、应用异常或配置错误时，"
+    "应分别核对相应假设。未启用的注入或平台正常状态不构成业务故障证据。\n"
     "9. 由版本升级/回滚/降级直接触发并通过回退版本解决的问题（如 SDK 行为变更、"
     "客户端协议不兼容）属于应用层异常，而不是配置变更；『回退/回滚版本』是验证手段，"
     "不要把动作本身判为配置变更。但灰度发布/滚动发布/部署操作直接触发的故障"
@@ -177,7 +164,7 @@ class _EvidenceVerdict(BaseModel):
     """LLM 对单个假设的判定。"""
 
     target_hypothesis_id: str = Field(description="假设 ID")
-    relation: str = Field(description="support / contradict / neutral")
+    relation: Literal["support", "contradict", "neutral"] = Field(description="support / contradict / neutral")
     strength: float = Field(ge=0.0, le=1.0, description="证据强度 0~1")
     reasoning: str = Field(description="一句话判定理由")
 
@@ -238,17 +225,17 @@ class EvidenceJudge:
         structured = self._llm.with_structured_output(_EvidenceBatch, method="function_calling")
         result = await structured.ainvoke(messages)
 
-        id2hyp = {h.id: h for h in hypotheses}
+        expected_ids = {h.id for h in hypotheses}
+        returned_ids = [v.target_hypothesis_id for v in result.verdicts]
+        if len(returned_ids) != len(expected_ids) or set(returned_ids) != expected_ids:
+            raise ValueError("LLM 判定必须与本次假设一一对应")
         evidences: List[Evidence] = []
         for v in result.verdicts:
-            if v.target_hypothesis_id not in id2hyp:
-                continue
-            relation = v.relation if v.relation in ("support", "contradict", "neutral") else "neutral"
             evidences.append(
                 Evidence(
                     source=source,
                     target_hypothesis_id=v.target_hypothesis_id,
-                    relation=relation,
+                    relation=v.relation,
                     strength=min(max(v.strength, 0.0), 1.0),
                     description=f"[LLM] {v.reasoning}",
                     step=step,
@@ -257,10 +244,6 @@ class EvidenceJudge:
         if not evidences:
             raise ValueError("LLM 未返回任何判定")
 
-        # 混沌/故障注入根因锁定：即使 LLM 摇摆，也强制保证网络假设获得强支持
-        evidences = self._apply_chaos_injection_override(
-            hypotheses, observation, evidences, step, source
-        )
         return self._apply_severity_weighting(hypotheses, observation, evidences)
 
     def judge(
@@ -278,34 +261,6 @@ class EvidenceJudge:
         # 严重级仍保留在原 observation 中，供 _apply_severity_weighting 加权。
         match_text = _strip_severity_tags(text)
         evidences: List[Evidence] = []
-
-        # 混沌/故障注入优先规则：只要观测包含注入关键词，直接锁定网络假设为根因，
-        # 并跳过其他假设的详细关键词匹配，避免线程池耗尽/熔断等次生症状误判为应用/配置问题。
-        if self._contains_injection_keyword(text):
-            for h in hypotheses:
-                if "网络" in h.name or "连通性" in h.name:
-                    evidences.append(
-                        Evidence(
-                            source=source,
-                            target_hypothesis_id=h.id,
-                            relation="support",
-                            strength=0.9,
-                            description="[规则兜底] 观测包含混沌/故障注入关键词，根因锁定为网络问题",
-                            step=step,
-                        )
-                    )
-                else:
-                    evidences.append(
-                        Evidence(
-                            source=source,
-                            target_hypothesis_id=h.id,
-                            relation="neutral",
-                            strength=0.0,
-                            description="[规则兜底] 混沌/故障注入场景下，其他假设为次生症状或无关",
-                            step=step,
-                        )
-                    )
-            return evidences
 
         for h in hypotheses:
             support_patterns = h.expected_findings or []
@@ -425,68 +380,3 @@ class EvidenceJudge:
         tiers = [0.35, 0.25, 0.20]
         base = sum(tiers[: len(hits)]) + 0.10 * max(0, len(hits) - 3) + 0.20
         return min(round(base, 2), 1.0)
-
-    @staticmethod
-    def _contains_injection_keyword(text: str) -> bool:
-        """判断观测是否包含混沌/故障注入类关键词。"""
-        injection_keywords = [
-            "混沌", "故障注入", "人为注入", "注入延迟", "注入丢包",
-            "注入网络", "chaos", "injection", "inject",
-        ]
-        return any(kw in text for kw in injection_keywords)
-
-    @classmethod
-    def _apply_chaos_injection_override(
-        cls,
-        hypotheses: List[Hypothesis],
-        observation: str,
-        evidences: List[Evidence],
-        step: int,
-        source: str,
-    ) -> List[Evidence]:
-        """对包含混沌/注入关键词的观测进行根因锁定修正。
-
-        如果 LLM 未给网络假设足够强度的 support，强制提升；
-        同时将应用层/配置层因次生症状（线程池耗尽、熔断、降级失败等）
-        给出的高强度 support 压制为 neutral 或弱支持。
-        """
-        text = observation.lower() if isinstance(observation, str) else str(observation).lower()
-        if not cls._contains_injection_keyword(text):
-            return evidences
-
-        # 找到网络假设和相关次生假设的 ID
-        net_ids = {h.id for h in hypotheses if "网络" in h.name or "连通性" in h.name}
-        secondary_ids = {h.id for h in hypotheses if h.name in {"应用层异常", "配置错误"}}
-
-        result: List[Evidence] = []
-        net_max_strength = 0.0
-        for ev in evidences:
-            if ev.target_hypothesis_id in net_ids and ev.relation == "support":
-                net_max_strength = max(net_max_strength, ev.strength)
-
-        # 如果网络假设没有足够强支持，追加一条强支持证据
-        if net_max_strength < 0.8:
-            for hid in net_ids:
-                result.append(
-                    Evidence(
-                        source=source,
-                        target_hypothesis_id=hid,
-                        relation="support",
-                        strength=0.85,
-                        description="[根因锁定] 观测包含混沌/故障注入，强制提升网络假设支持",
-                        step=step,
-                    )
-                )
-
-        for ev in evidences:
-            # 对次生假设因线程池耗尽/熔断/降级失败等给出的 support 进行压制
-            if (
-                ev.target_hypothesis_id in secondary_ids
-                and ev.relation == "support"
-                and ev.strength > 0.3
-                and any(kw in text for kw in ["线程池", "熔断", "降级", "重启", "hystrix"])
-            ):
-                ev = ev.model_copy(update={"strength": 0.3, "relation": "neutral"})
-            result.append(ev)
-
-        return result

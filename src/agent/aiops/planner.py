@@ -29,7 +29,7 @@ from src.settings import settings
 from src.utils.logger import logger
 from src.probe.evidence import validate_tool_evidence
 from src.probe.protocol import redact
-from src.agent.aiops.executor import _record_probe_evidence
+from src.agent.aiops.executor import _record_probe_evidence, _tool_result_failure, _TOOL_INVOKE_TIMEOUT
 from src.agent.aiops.target_catalog import resolve_target
 from src.agent.aiops.evidence_reader import evidence_read_tool, can_read_run_evidence
 from src.agent.aiops.evidence_sources import source_availability, knowledge_context
@@ -38,6 +38,7 @@ _EXPERIENCE_TOP_K = 2  # 少 tokens(2026-09-23): 3→2, 2 条相关经验足够�
 
 # 单次初始计划的展示与执行批次上限；不是自主调查总检查次数上限。
 _MAX_PLAN_STEPS = 6
+_EXPERIENCE_TIMEOUT = _TOOL_INVOKE_TIMEOUT
 
 def _sanitize_plan_steps(steps: list[str], tools: list) -> list[str]:
     """有日志工具时换为相关日志核对，否则移除不能执行的文件读取。"""
@@ -239,7 +240,14 @@ async def _audited_experience(state, query):
     if call_id is None:
         raise run_store.ToolCallAuditError("experience_audit_unavailable")
     try:
-        result = await asyncio.to_thread(_retrieve_experience, query)
+        # A timed-out worker may finish later; its result never enters this run.
+        result = await asyncio.wait_for(asyncio.to_thread(_retrieve_experience, query),
+                                        timeout=_EXPERIENCE_TIMEOUT)
+    except asyncio.TimeoutError:
+        run_store.finish_tool_call_or_raise(call_id, status='failed', reason='timeout',
+            result='规划参考检索超时；本轮继续现场检查，不能据此认定没有相关知识。',
+            elapsed_ms=(time.monotonic() - started) * 1000)
+        return ''
     except BaseException as exc:
         run_store.finish_tool_call_or_raise(call_id, status="cancelled" if isinstance(exc, asyncio.CancelledError) else "failed",
             reason=type(exc).__name__, result="参考检索未完成", elapsed_ms=(time.monotonic() - started) * 1000)
@@ -330,6 +338,8 @@ async def planner(state: PlanExecuteState) -> Dict[str, Any]:
     input_text = state.get("input", "")
     reference_context = ""
     resolution, probe_raw, probe_events = {}, [], []
+    tools, readiness = [], []
+    terminal_enabled = bool(state.get("terminal_enabled"))
 
     try:
         experience_context = ''
@@ -340,9 +350,6 @@ async def planner(state: PlanExecuteState) -> Dict[str, Any]:
         )
         tools, err = await load_agent_tools(bool(state.get("terminal_enabled")))
         terminal_enabled = bool(state.get("terminal_enabled"))
-        if not tools and settings.TERMCP_ENABLED and not terminal_enabled and not settings.PROBE_ENABLED:
-            terminal_enabled = True
-            tools, err = await load_agent_tools(True)
         if err:
             logger.warning(f"[planner] MCP 工具加载失败: {err}")
         if can_read_run_evidence(state.get('thread_id'), state.get('user_id')):
@@ -352,7 +359,6 @@ async def planner(state: PlanExecuteState) -> Dict[str, Any]:
         inventory = None
         probe_raw = []
         probe_events = []
-        readiness = []
         if settings.PROBE_ENABLED:
             # Deterministic first observation: the model may choose the later
             # investigation path, but planning always starts from current Probe
@@ -387,7 +393,13 @@ async def planner(state: PlanExecuteState) -> Dict[str, Any]:
                     call_result = result
                     if tool_name == 'probe_inventory':
                         result = validate_tool_evidence(result, tool_name=tool_name, target_id=settings.PROBE_TARGET_ID)
+                        if (result.get('payload') or {}).get('error'):
+                            raise RuntimeError(str(redact(result['payload']['error'])))
                         inventory = result.get('payload')
+                    else:
+                        failure = _tool_result_failure(result, tool_name)
+                        if failure:
+                            raise RuntimeError(failure[1])
                     text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, default=str)
                     safe_text = json.dumps(redact(result), ensure_ascii=False, default=str)
                     probe_context += f"\n【{tool_name} 初始现场】{safe_text[:3000]}"
@@ -399,6 +411,9 @@ async def planner(state: PlanExecuteState) -> Dict[str, Any]:
                     call_status, call_reason = 'success', ''
                 except asyncio.CancelledError:
                     call_status, call_reason = 'cancelled', 'tool_call_cancelled'
+                    raise
+                except run_store.EvidencePersistenceError:
+                    call_reason = 'evidence_persistence_failed'
                     raise
                 except Exception as exc:
                     call_reason = type(exc).__name__
@@ -460,7 +475,7 @@ async def planner(state: PlanExecuteState) -> Dict[str, Any]:
             'evidence_source_availability': source_availability(tools, readiness),
         }
 
-    except run_store.ToolCallAuditError:
+    except (run_store.ToolCallAuditError, run_store.EvidencePersistenceError):
         raise
     except Exception:
         logger.exception("[planner] 生成计划失败,用默认计划")
@@ -472,4 +487,6 @@ async def planner(state: PlanExecuteState) -> Dict[str, Any]:
             'evidence_events': probe_events,
             'target_resolution': resolution,
             "investigation_reference_context": reference_context,
+            "investigation_tools": investigation_tool_catalog(tools),
+            'evidence_source_availability': source_availability(tools, readiness),
         }
