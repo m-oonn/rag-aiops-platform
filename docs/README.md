@@ -2,6 +2,8 @@
 
 - [AIOps 桌面体验优化](aiops-desktop-ux-20261121.md)：代码完成 50/50，逐项记录根因、修改和页面证据；页面验收 45 项通过，5 项待验。
 
+- [AIOps 功能连续性改进记录](aiops-functional-improvements-20261118.md)：用户已将累计目标延长到200项，代码完成200/200，差额0项；逐项复现、根因、修改和定向验证结果见记录，实际服务与页面仍按记录区分待运行验收，全程不编译。
+
 - [项目流程逐项修复与验收](project-workflow-fixes-20261117.md)：监察身份/人工审核/页面工具账本/快照错误语义、HTTP 与桌面信号适配、经验候选审核发布及撤回；区分免费回归、本地真实 HTTP 和未完成的 mall/DSH 现场验收。
 
 - [DSH 排查经验、节点与工具参考](dsh-autonomous-investigation-reference-20261117.md)、[配置接线示例](dsh-autonomous-investigation-config.example.env)：按实际调查步骤整理工具、输入输出、失败换路、复现及恢复检查；区分已有配置和待实现接口，本轮仅文档与记录。

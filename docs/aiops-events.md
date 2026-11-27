@@ -38,6 +38,8 @@ plan → step_complete ×N（中途可由 status 提示）→ report / draft
 
 ## 字段明细（JSON 示例）
 
+2026-11-18：并行执行时，`step_complete` 和 executor 步骤快照可附 `completed_steps`，每项含 `last_step`、`result_digest`、`digest_truncated`。消费者依次完成该批次步骤；旧单步字段仍表示最后一步，单步事件保持原格式。`evidence` 事件在已有采集元数据之外可附 `raw_hash`，与证据账本重新读取的哈希一致；旧调用未提供哈希时不补造。
+
 ```jsonc
 // plan
 {"type": "plan", "stage": "plan_created", "role": "planner", "message": "诊断计划已制定,共 4 步", "plan": ["...", "..."]}
@@ -67,6 +69,10 @@ plan → step_complete ×N（中途可由 status 提示）→ report / draft
 ```
 
 ## 消费建议
+
+2026-11-18：正式持久诊断的 `pending_review` 附 `expected_updated_at`，取自该草稿入库时的更新时间；重新读取可使用运行的 `updated_at`。报告审核 `POST /api/v1/aiops/runs/{thread_id}/review` 必须回传 `expected_updated_at`，连同 `action` 与可选 `instruction`；缺失或无效版本返回422，旧版本返回409并要求重新读取复核。请求进入后台续跑时再次核对版本，已有SQL CAS继续防止核对后发生的并发切换。旧事件仍可展示，但需重新读取取得版本后才能审核。
+
+2026-11-18：人工复核驳回后，`plan` 事件与 human_review 快照保留新计划，事件附 `diagnosis: null` 使上一版结论失效；历史证据继续保留。`draft` 可附当前 `diagnosis`，用于审核新草稿，重新读取从同一 checkpoint 获取结论。
 
 2026-10-23 增加可选 investigation 摘要：自主调查的 replanner status/report/draft 和 complete 事件可携带同一投影。内容包括 candidates（稳定 ID、解释、状态、必要预期、关联证据）、累计 events（保护、到期、改向及理由）、下一检查、鉴别问题、预期观察和阻塞原因。投影来自 investigation_memory.hypothesis_tracking，终态兼容 diagnosis.mechanisms；不包含候选 proposal、观测去重 token 或原始工具返回，并通过现有 redact 脱敏。
 
