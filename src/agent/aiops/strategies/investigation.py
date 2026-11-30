@@ -755,7 +755,11 @@ def _decision_check_agenda(memory, state, records):
             elif (candidate.get('status') == 'protected' and
                     len(state.get('past_steps', [])) - candidate['birth_step'] >= mechanism_config(state)['protection_steps']):
                 error = error or '假设保护期限已到。'
-        progress = check_progress(check, state, records)
+        # The option already carries question/expected_observation/next_check;
+        # repeating them inside every progress row only inflates the prompt.
+        progress = [{key: value for key, value in row.items()
+                     if key not in {'next_check', 'question', 'expected_observation'}}
+                    for row in check_progress(check, state, records)]
         for row in progress:
             if not row['evidence_ids'] or row['status'] in {'unavailable', 'not_applicable'}:
                 continue
