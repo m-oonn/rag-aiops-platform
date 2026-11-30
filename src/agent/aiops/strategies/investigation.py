@@ -3121,14 +3121,20 @@ def investigation_context(state, records):
     # Emit keys in arrival order so a new observation appends to the end of the
     # projection instead of reshuffling it; the serialized context is the prompt
     # cache prefix, so only appends (and the rolling eight-record window) may move.
-    selected = set(sources.values()) | set(cause_ids) | set(list(records)[-8:]) | set(quotes)
+    selected = set(sources.values()) | set(cause_ids) | set(list(records)[-8:])
     for key in records:
+        cited = key in quotes
+        if key not in selected and not cited:
+            continue
         if key not in selected:
+            # A historical citation keeps its verified quote, not a second excerpt.
+            context[key] = {"step": records[key]["step"], **records[key].get('provenance', {}),
+                            **records[key].get('sampling', {}), "verified_quote": quotes[key]}
             continue
         context[key] = {"step": records[key]["step"],
                         **records[key].get('provenance', {}), **records[key].get('sampling', {}),
                         "excerpt": records[key]["payload"][:2000]}
-        if key in quotes:
+        if cited:
             context[key]["verified_quote"] = quotes[key]
     # Project only successful run-scoped reads, reconstructed from validated originals.
     from src.agent.aiops.evidence_reader import read_query_key, stored_excerpt

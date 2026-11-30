@@ -103,7 +103,7 @@ async def test_probe_coverage_states_survive_real_sse_and_reopened_refresh(
         return inv.InvestigationDecision(hypothesis='原因尚未核实', scope='专用测试对象',
             next_check='继续覆盖检查5', next_tools=['probe_dependency_probe'],
             next_arguments={'probe_dependency_probe': {'dependency': 'downstream'}},
-            repeat_reason='核实本轮连接失败是否持续', repeat_evidence_ids=list(context)[-1:],
+            repeat_reason='核实本轮连接失败是否持续', repeat_evidence_ids=[],
             discriminating_question='TCP失败的更深原因是否已核实',
             expected_observation='能独立验证连接失败原因的现场证据',
             blocked_reason='构造检查结束，更深原因未验证')
