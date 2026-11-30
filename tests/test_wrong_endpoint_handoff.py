@@ -83,6 +83,7 @@ async def test_reader_executes_exact_plan_without_another_model(monkeypatch):
     ex = importlib.import_module('src.agent.aiops.executor')
     current = reader_state()
     current['autonomous_investigation'] = True
+    current['thread_id'] = 'reader-audit'
     tool = SimpleNamespace(name='read_run_evidence', description='read saved evidence', args={},
         ainvoke=AsyncMock(return_value={'data_source': 'evidence_excerpt', 'evidence_id': EID,
             'excerpt': 'business request failed', 'new_observation': False}))

@@ -220,6 +220,7 @@ async def test_fresh_failure_basis_reaches_exact_log_execution_without_second_mo
     answer = log_check(next_check='inspect new failed request', repeat_reason='核对失败请求后的日志',
         repeat_evidence_ids=basis)
     current.update(decide(current, answer), autonomous_investigation=True)
+    current['thread_id'] = 'root-cause-first'
     assert current['plan'] == [answer.next_check]
     ex = importlib.import_module('src.agent.aiops.executor')
     from src.probe.protocol import evidence

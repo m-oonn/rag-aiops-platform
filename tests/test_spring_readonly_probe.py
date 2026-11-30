@@ -290,6 +290,7 @@ async def test_recorded_post_observation_passes_the_real_executor_without_a_mode
     args = {'service': 'portal', 'path': 'docker://allowed-portal-1/http-exchanges'}
     current = {'autonomous_investigation': True, 'investigation_tools': [{'name': tool.name}],
         'past_steps': [], 'raw_evidence': [('inventory', json.dumps(collector.inventory()))],
+        'thread_id': 'spring-readonly', 'user_id': 1,
         'investigation_memory': {'next_check': 'read recorded business request',
             'next_tools': [tool.name], 'next_arguments': {tool.name: args}},
         'target_resolution': {'status': 'resolved', 'target_id': 'test',

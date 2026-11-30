@@ -228,7 +228,8 @@ async def test_corrected_check_survives_json_restore_and_executes_without_anothe
     monkeypatch.setattr(inv, 'ainvoke_structured', invoke)
     monkeypatch.setattr(inv, 'create_agent_llm', Mock())
     result = await inv.InvestigationStrategy().decide(state)
-    restored = json.loads(json.dumps({**state, **result, 'autonomous_investigation': True}))
+    restored = json.loads(json.dumps({**state, **result, 'autonomous_investigation': True,
+                                      'thread_id': 'identity-followup'}))
     ex = importlib.import_module('src.agent.aiops.executor')
     observed = []
 
@@ -340,7 +341,8 @@ def test_saved_agenda_audit_binds_previous_candidate_and_exact_successful_execut
 async def test_saved_agenda_survives_json_restore_executes_without_model_then_stops_repeating(monkeypatch, multi):
     state, wrong, _, _ = saved_check_fixture(multi=multi)
     state.update(inv.decide_from_evidence(state, wrong, inv.evidence_index(state)))
-    state = json.loads(json.dumps({**state, 'autonomous_investigation': True}))
+    state = json.loads(json.dumps({**state, 'autonomous_investigation': True,
+                                   'thread_id': 'saved-agenda'}))
     ex = importlib.import_module('src.agent.aiops.executor')
     observed = []
 
@@ -489,7 +491,8 @@ async def test_saved_recovery_executes_only_the_scoped_check_without_an_executor
     state, wrong, _, _ = fixture()
     state.update(inv.decide_from_evidence(state, wrong, inv.evidence_index(state)))
     # A checkpoint JSON roundtrip must preserve the same concrete request.
-    state = json.loads(json.dumps({**state, 'autonomous_investigation': True}))
+    state = json.loads(json.dumps({**state, 'autonomous_investigation': True,
+                                   'thread_id': 'saved-recovery'}))
     ex = importlib.import_module('src.agent.aiops.executor')
     observed = []
 

@@ -268,10 +268,12 @@ def mcp_url(gateway_url):
 def target_catalog(cfg):
     """Expose configured query names, never the token, CA or gateway settings."""
     from dataclasses import asdict
+    hidden = {'process_args', 'bearer_token_file'}
     return json.dumps({'target_id': cfg.target_id,
-        'services': {name: {key: item for key, item in asdict(value).items() if key != 'process_args'}
+        'services': {name: {key: item for key, item in asdict(value).items() if key not in hidden}
                      for name, value in cfg.services.items()},
-        'dependencies': {name: asdict(value) for name, value in cfg.dependencies.items()}},
+        'dependencies': {name: {key: item for key, item in asdict(value).items() if key not in hidden}
+                         for name, value in cfg.dependencies.items()}},
         ensure_ascii=False)
 
 

@@ -300,8 +300,7 @@ repeat_reason并在repeat_evidence_ids引用对应旧ID。旧ID不能放入suppo
 日志参数路径表（来自已验证 inventory，仅供构造参数，不是根因证据）：{text_log_paths}
 实际调用记录（失败不是现场事实）：{checks}
 网关历史线索（摘要不能作当前根因证据）：{clues}
-采样前后对比（工具内容对比，不是结论）：{progress}""")]).partial(
-    prediction_contract=_PREDICTION_CONTRACT, text_log_paths='{}')
+采样前后对比（工具内容对比，不是结论）：{progress}""")]).partial(prediction_contract=_PREDICTION_CONTRACT)
 
 
 def _payloads(value):

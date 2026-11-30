@@ -73,12 +73,13 @@ def test_source_availability_distinguishes_config_missing_unknown_and_unloaded(a
 
 def test_invalid_or_missing_inventory_is_unknown_not_proof_of_source_absence():
     current = current_state()
+    empty = {'evidence_id': None, 'services': {}, 'dependencies': {}}
     raw = json.loads(current['raw_evidence'][-1][1])
     raw['truncated'] = True
     current['raw_evidence'][-1] = ('incomplete inventory', json.dumps(raw))
-    assert project(current)['decision_agenda']['sources'] == {'evidence_id': None, 'services': {}}
+    assert project(current)['decision_agenda']['sources'] == empty
     current['raw_evidence'].pop()
-    assert project(current)['decision_agenda']['sources'] == {'evidence_id': None, 'services': {}}
+    assert project(current)['decision_agenda']['sources'] == empty
 
 
 @pytest.mark.asyncio

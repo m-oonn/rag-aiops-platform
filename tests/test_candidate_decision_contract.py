@@ -208,6 +208,7 @@ async def test_argument_only_intent_executes_without_a_contract_correction(monke
     """
     current = state(('inventory', {'configured_services': {
         'edge': {'kind': 'process', 'text_logs_available': True, 'text_logs': ['D:/edge.log']}}}))
+    current['thread_id'] = 'argument-only'
     edge_id = 'h-9cce480e737bafc4'
     question_id = 'q-223d9dbadc45'
     current['investigation_memory'] = {
@@ -537,7 +538,8 @@ async def test_candidates_execute_consume_and_reopen_without_model_reselection(t
     monkeypatch.setattr(settings, 'ENABLE_HITL', False)
     monkeypatch.setattr(settings, 'AIOPS_CHECKPOINT_DB_PATH', str(tmp_path / 'candidates.sqlite'))
     initial = state(('dependency_probe', {'dependency': 'entry', 'tcp': 'ok', 'http': {'status': 503}}))
-    initial.update(autonomous_investigation=True, plan=['initial'], response='')
+    initial.update(autonomous_investigation=True, plan=['initial'], response='',
+                   thread_id='candidate-contract')
     async def planner(current):
         return {'plan': ['initial']}
     async def probe(dependency: str):
