@@ -12,6 +12,7 @@ from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, StrictInt, StrictBool, create_model
 
 from src.agent.aiops.structured import ainvoke_structured, StructuredOutputError, capture_decision_output
+from src.agent.aiops.cause_contracts import direct_section, docker_in_scope, registered_section
 from src.agent.aiops_llm import create_agent_llm, _is_retryable_error
 from src.agent.aiops.evidence_sources import format_knowledge_references, knowledge_context
 from src.agent.aiops.recommendations import manual_recommendations, format_manual_recommendations
@@ -159,10 +160,7 @@ contradictions 只保存待核实说明；日志为空、缺少退出历史不�
 自由文本因果解释无法由程序验证为已排除；无条件的旧引用仍可展示，但不充当关键解释已排除的证明。
 日志条件可核验本次请求的传输预期。例：text_logs/服务#实际请求ID: upstream_request.connection_established == true，实际false可反驳“连接已经建立”这个有限条件；不直接宣称所有内部错误均不存在。
 若原因果解释的必要预期已被反驳且没有其他独立依据，更新为已核验的有限条件，不继续将同一无依据解释作为独立关键项。原提议仍留在调查轨迹；真正未决的关键问题须保留并调查。
-可确认的直接原因码有 configured_downstream_endpoint_mismatch：必须引用同一运行的加载配置快照、配置端点失败探测、登记端点成功探测、带同一配置哈希的应用失败请求日志、及匹配请求ID的入口503日志。缺少任一项时不得确认。
-另一原因码 downstream_stopped_after_request：须引用下游同PID/实例的启动、停止请求、完成退出日志，退出后的配置身份进程缺失、无监听、登记端点失败探测，以及配置端口与登记一致的快照、同配置哈希的应用失败日志、同request_id入口503日志。仅无监听不能证明停止原因。
-第三原因码 configuration_value_rejected：须引用同一运行的配置快照、应用自身记录该字段值被拒绝的失败请求日志（error_type 与 HTTP 状态均非空、同 source_sha256、同字段、同值）、以及匹配同一 request_id 的入口503日志。缺任一项不得确认；仅凭“值看起来不对”不能确认。
-三类结论只回答本次请求的直接运行原因，不说明变更者、停止发起者、动机或完整历史；不影响当前直接原因的历史问题保留 unresolved，标为非关键并说明理由。原因齐备后，无下一项工具检查时清空next_check/next_tools/next_arguments/discriminating_question/expected_observation，不把“核对已有证据并总结”写成工具检查。
+{direct_contracts}
 继续检查时填写 next_question_id，使用此前记忆中未决问题的稳定 ID；没有旧问题时可留空。
 localized_fault 只填写已被证据直接确认的故障现象。healthy_within_scope 只描述核查的具体对象及窗口，
 故障层有直接证据时，即使更深原因 unavailable/unresolved，也可报告 localized_fault，并保留这些限制；
@@ -222,15 +220,7 @@ scope_observations 中的未采集依赖先作为覆盖缺口补查；已有成�
 日志有独立字段片段时，引用完整字段，避免只引用截断的lines前缀。声称配置与日志来源一致时，
 分别引用日志和配置快照的完整source_sha256；配置值和报错类型也各引用其实际证据，不把哈希一致当因果证明。
 不要编造片段ID、拼接不相邻字段或将转义日志解码后当原文引用；旧 quote 方式仍须连续原文匹配。
-registered_service_stopped 是独立的当前可用性契约：登记容器停止、Docker实际端口或网络别名映射与
-本轮对应连接失败一致；内部依赖还须有实际消费者HTTP失败，或使用消费者加载配置的固定数据库/缓存只读操作失败。不能由服务名相似推断映射。
-该契约只覆盖链中失败的访问或只读操作。其他服务running不等于业务正常，不得据此排除未检查的依赖故障。
-registered_host_rejected 要求同服务实际加载的allowed_hosts不接受本次网址主机，且该网址HTTP400明确返回DisallowedHost。
-registered_dependency_endpoint_mismatch 要求运行时配置与实际失败操作端点一致、登记端点从同一消费者可达，且实际消费者业务返回500以上。
-registered_authentication_rejected 要求本应用身份验证被明确拒绝、TCP正常、另一登记消费者对同端点查询成功，且实际业务失败。
-registered_static_mount_mismatch 要求实际加载静态目录的挂载与登记不符、登记源内相同资源存在、应用查找该资源失败，且同服务的准确资源URL返回404；不能仅凭404或路径可疑确认。
-这些配置契约同样只接受registered_chains列出的完整链和subject；启动环境不能替代运行时加载配置，不能由配置看起来可疑推断原因。
-decision_agenda.direct_cause_review.registered_chains 只公布已核验链；你仍须自主决定是否支持、
+{registered_contracts}decision_agenda.direct_cause_review.registered_chains 只公布已核验链；你仍须自主决定是否支持、
 填写cause_subject、root_cause与全部引用。只确认“当前服务停止造成相应访问不可用”，
 不确认谁停止或为何停止；这些更早历史可保留未知，不应虚构为当前可用性结论的必需解释。
 除受支持的直接原因契约外，当前裁决不具备自由文本因果验证能力；
@@ -3790,12 +3780,15 @@ class InvestigationStrategy(BaseReplanStrategy):
             # A correction may follow a long model wait; its context and schema
             # must agree on which original observations are still valid.
             live_records = evidence_index(state)
+            registered = registered_section(docker_in_scope(state, live_records))
             live_inputs = {
                 'evidence': json.dumps(investigation_context(state, live_records), ensure_ascii=False),
                 'memory': json.dumps(_decision_memory_context(memory, state, live_records), ensure_ascii=False),
                 'text_log_paths': json.dumps(redact(_text_log_path_context(state, live_records)), ensure_ascii=False),
                 'progress': json.dumps(observation_progress(live_records), ensure_ascii=False),
                 'observations': json.dumps(observation_clues(live_records, state.get('target_resolution')), ensure_ascii=False),
+                'direct_contracts': direct_section(),
+                'registered_contracts': f'{registered}\n' if registered else '',
             }
             inputs = {**inputs, **{key: value for key, value in live_inputs.items()
                                   if key in prompt.input_variables}}
