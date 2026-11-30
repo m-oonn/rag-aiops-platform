@@ -3098,11 +3098,13 @@ def investigation_context(state, records):
     for alternative in memory.get("alternatives", []):
         citations.extend(alternative.get("evidence", []))
     context = {}
+    # Verified quotes are keyed by evidence id and injected in arrival order
+    # below, so a newly cited observation never shifts earlier context keys.
+    quotes = {}
     for citation in citations:
         key, quote = citation.get("evidence_id"), citation.get("quote", "")
         if key in records and quote and quote in records[key]["payload"]:
-            context[key] = {"step": records[key]["step"], "verified_quote": quote[:2000],
-                            **records[key].get('provenance', {}), **records[key].get('sampling', {})}
+            quotes.setdefault(key, quote[:2000])
     # Keep the latest configured source facts citable after unrelated raw outputs roll over.
     sources = {}
     for key, record in current_probe_records(records).items():
@@ -3116,10 +3118,18 @@ def investigation_context(state, records):
     scoped = {key: record for key, record in current_probe_records(records).items()
         if in_business_scope(json.loads(record['payload']), state.get('target_resolution'), records)}
     cause_ids = sorted(set().union(*_direct_cause_evidence(scoped, state).values()))
-    for key in dict.fromkeys([*sources.values(), *cause_ids, *list(records)[-8:]]):
-        context[key] = {**context.get(key, {}), "step": records[key]["step"],
+    # Emit keys in arrival order so a new observation appends to the end of the
+    # projection instead of reshuffling it; the serialized context is the prompt
+    # cache prefix, so only appends (and the rolling eight-record window) may move.
+    selected = set(sources.values()) | set(cause_ids) | set(list(records)[-8:]) | set(quotes)
+    for key in records:
+        if key not in selected:
+            continue
+        context[key] = {"step": records[key]["step"],
                         **records[key].get('provenance', {}), **records[key].get('sampling', {}),
                         "excerpt": records[key]["payload"][:2000]}
+        if key in quotes:
+            context[key]["verified_quote"] = quotes[key]
     # Project only successful run-scoped reads, reconstructed from validated originals.
     from src.agent.aiops.evidence_reader import read_query_key, stored_excerpt
     reads = [item for item in execution_checks(state)
