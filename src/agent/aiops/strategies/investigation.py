@@ -2867,6 +2867,8 @@ def _evidence_summaries(records, state):
                 result += f", error category {payload['error_category']}"
             if status is not None:
                 result += f", HTTP {status}"
+            elif isinstance(http, dict) and http.get('skipped'):
+                result += f", HTTP not probed ({http['skipped']})"
             elif 'http' in payload:
                 http_error = http.get('error') if isinstance(http, dict) else None
                 result += f", HTTP unavailable ({str(http_error or 'no valid status')[:120]})"
@@ -3391,7 +3393,10 @@ def compact_fact_lines(records, state):
             http = body.get('http')
             status = dependency_http_status(http)
             error = http.get('error') if isinstance(http, dict) else None
-            result = status if status is not None else (error or '未返回')
+            if isinstance(http, dict) and http.get('skipped'):
+                result = f"未探测（{http['skipped']}）"
+            else:
+                result = status if status is not None else (error or '未返回')
             lines.append(f"{body.get('dependency')}：TCP={body.get('tcp', '未知')}，HTTP={result} [{key}]")
         elif operation == 'ports':
             listeners = [f"{row.get('local', {}).get('port')} / PID {row.get('pid', '未知')}"

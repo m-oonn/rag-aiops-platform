@@ -369,7 +369,12 @@ class WindowsCollector:
         except OSError as exc:
             result["tcp"] = "failed"
             result["tcp_error"] = type(exc).__name__
-        if cfg.health_scheme:
+        if cfg.health_scheme and result["tcp"] == "failed":
+            # A refused TCP connect already proves the endpoint cannot answer
+            # HTTP; probing it again only repeats the same failure at full
+            # timeout cost.  Keep the key so summaries and status stay stable.
+            result["http"] = {"skipped": "tcp failed"}
+        elif cfg.health_scheme:
             host = f"[{cfg.host}]" if ":" in cfg.host else cfg.host
             url = f"{cfg.health_scheme}://{host}:{cfg.port}{cfg.health_path}"
             try:

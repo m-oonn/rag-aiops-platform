@@ -133,6 +133,10 @@ def test_public_diagnosis_tracking_and_sse_share_sanitized_events(verification):
     ('dependency_probe', {'dependency': 'downstream', 'tcp': 'failed',
                           'http': {'error': 'URLError'}},
      False, 'observed', ['TCP failed', 'HTTP unavailable (URLError)']),
+    ('dependency_probe', {'dependency': 'downstream', 'tcp': 'failed',
+                          'tcp_error': 'ConnectionRefusedError',
+                          'http': {'skipped': 'tcp failed'}},
+     False, 'observed', ['TCP failed', 'HTTP not probed (tcp failed)']),
     ('text_logs', {'service': 'localapp', 'path': 'app.log', 'lines': ['tail']},
      True, 'partial', ['1 log lines']),
 ])

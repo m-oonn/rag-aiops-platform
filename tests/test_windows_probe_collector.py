@@ -386,6 +386,21 @@ def test_dependency_http_preserves_status_bounds_body_and_does_not_redirect(tmp_
     assert validate_evidence(result, target_id=cfg.target_id) is result
 
 
+def test_dependency_probe_skips_http_after_a_failed_tcp_connect(tmp_path, monkeypatch):
+    from src.probe.windows import collector as module
+    cfg, _ = _config(tmp_path)
+    monkeypatch.setattr(module.socket, 'create_connection', Mock(side_effect=ConnectionRefusedError()))
+    opened = Mock()
+    monkeypatch.setattr(module, 'build_opener', opened)
+    result = WindowsCollector(cfg).dependency_probe('database')
+    payload = result['payload']
+    assert payload['tcp'] == 'failed'
+    assert payload['tcp_error'] == 'ConnectionRefusedError'
+    assert payload['http'] == {'skipped': 'tcp failed'}
+    opened.assert_not_called()  # A refused socket cannot answer HTTP.
+    assert payload['elapsed_ms'] < 3000
+
+
 def test_port_filter_finds_listener_after_unrelated_connections(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from src.probe.evidence import validate_evidence
@@ -547,6 +562,10 @@ def test_dependency_bearer_stays_local_and_out_of_evidence(tmp_path, monkeypatch
     original = path.read_text(encoding='utf-8')
     path.write_text(original + f"bearer_token_file = '{secret}'\nhttp_timeout_seconds = 8\n", encoding='utf-8')
     cfg = load_config(path)
+    # A successful TCP step keeps the authenticated HTTP request exercised
+    # without depending on a real listener's backlog.
+    monkeypatch.setattr(module.socket, 'create_connection', Mock(
+        return_value=__import__('contextlib').nullcontext()))
     observed = []
     class Reply(BytesIO):
         code = 200
