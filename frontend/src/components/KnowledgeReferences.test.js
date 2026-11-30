@@ -5,7 +5,7 @@ const request = vi.hoisted(() => vi.fn());
 vi.mock("../lib/api", () => ({ request }));
 let wrapper;
 const reference = { doc_id: 34, chunk_id: "chunk-101", source: "手册.pdf", content: "历史片段" };
-beforeEach(() => request.mockReset());
+beforeEach(() => { request.mockReset(); });
 afterEach(() => wrapper?.unmount());
 async function open() {
   wrapper = mount(KnowledgeReferences, { props: { references: [reference] }, global: { stubs: {

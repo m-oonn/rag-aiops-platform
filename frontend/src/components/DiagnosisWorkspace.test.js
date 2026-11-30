@@ -186,6 +186,7 @@ describe("diagnosis workspace interactions", () => {
     expect(vi.getTimerCount()).toBe(0);
     await button(wrapper, "重新回放").trigger("click");
     await wrapper.get("#diagnosis-tab-report").trigger("click");
+    await vi.advanceTimersByTimeAsync(0);
     expect(vi.getTimerCount()).toBe(0);
   });
   it("keeps the live cursor independent of tabs and retains a manually selected record when data arrives", async () => {
@@ -217,6 +218,7 @@ describe("diagnosis workspace interactions", () => {
     await wrapper.setProps({ runId: "", evidence: [], diagnosis: null, investigation: null, plans: [] });
     await nextTick();
     expect(wrapper.findAll(".check-list li")).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(0);
     expect(vi.getTimerCount()).toBe(0);
     expect(wrapper.text()).not.toContain("downstream");
   });

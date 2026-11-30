@@ -94,8 +94,8 @@ it("discards a previous identity response", async () => {
   let resolveOld;
   mocks.request.mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve; }));
   await mountView();
-  session.user = { id: 8, role: "user" };
   mocks.request.mockRejectedValue(new Error("无权限"));
+  session.user = { id: 8, role: "user" };
   await flushPromises();
   resolveOld({ experience: { ...pending, payload: { ...pending.payload, report: "旧身份内容" } } });
   await flushPromises();
@@ -116,7 +116,7 @@ it("keeps a pending review locked when the empty library retry is clicked", asyn
   const reads = mocks.request.mock.calls.filter(([, options]) => !options?.method).length;
   expect(button("重新读取知识库").element.disabled).toBe(true);
   await button("重新读取知识库").trigger("click");
-  await button("拒绝候选").trigger("click");
+  await button("正在拒绝…").trigger("click");
   expect(mocks.request.mock.calls.filter(([, options]) => options?.method === "POST")).toHaveLength(1);
   expect(mocks.request.mock.calls.filter(([, options]) => !options?.method)).toHaveLength(reads);
   finish({ experience: { ...pending, status: "rejected" } });

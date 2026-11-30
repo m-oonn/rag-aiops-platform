@@ -7,12 +7,15 @@ vi.mock("../lib/api", () => ({request:vi.fn(async path => path === '/aiops/runs'
   status:'completed', updated_at: path.endsWith('/older') ? '2026-11-18T14:00:00Z' : '2026-11-18T13:00:00Z',
 }))}));
 let wrapper;
+const mountHistory = () => mount(DiagnosisHistory, {
+  global: { stubs: { RouterLink: { props: ["to"], template: "<a><slot /></a>" } } },
+});
 afterEach(() => wrapper?.unmount());
 it('reorders the visible history after authoritative update times change', async () => {
   localStorage.clear();
   rememberRun(7,{thread_id:'older',query:'原本旧诊断',updated_at:'2026-11-18T10:00:00Z'});
   rememberRun(7,{thread_id:'newer',query:'原本新诊断',updated_at:'2026-11-18T11:00:00Z'});
-  wrapper = mount(DiagnosisHistory);
+  wrapper = mountHistory();
   await flushPromises();
   expect(wrapper.findAll('.cell-title')[0].text()).toContain('原本旧诊断');
 });
@@ -22,7 +25,7 @@ it('recovers a server run after this browser history has been cleared', async ()
   request.mockImplementation(async path => path === '/aiops/runs'
     ? {runs:[{thread_id:'server-run', query:'恢复的诊断', status:'completed', updated_at:'2026-11-18T15:00:00Z'}]}
     : {thread_id:'server-run', query:'恢复的诊断', status:'completed', updated_at:'2026-11-18T15:00:00Z'});
-  wrapper = mount(DiagnosisHistory);
+  wrapper = mountHistory();
   await flushPromises();
   expect(wrapper.text()).toContain('恢复的诊断');
   expect(localStorage.getItem('aiops:runs:v2:7')).toContain('server-run');
@@ -45,7 +48,7 @@ it('retries the failed history page while preserving the pages already read', as
       })),
     };
   });
-  wrapper = mount(DiagnosisHistory);
+  wrapper = mountHistory();
   await flushPromises();
   const button = (text) => wrapper.findAll('button').find(item => item.text() === text);
   await button('从服务器加载更早记录').trigger('click');
@@ -75,12 +78,12 @@ it('retries a cached row detail when its server page is reached', async () => {
       ? {runs:[{thread_id:'older-page', query:'较早的历史', status:'running'}]}
       : {runs:[], next_before_id:100};
   });
-  wrapper = mount(DiagnosisHistory);
+  wrapper = mountHistory();
   await flushPromises();
   expect(wrapper.text()).toContain('状态未核实');
   await wrapper.findAll('button').find(button => button.text() === '从服务器加载更早记录').trigger('click');
   await flushPromises();
   expect(details).toBe(2);
-  expect(wrapper.text()).toContain('故障层已定位');
+  expect(wrapper.text()).toContain('出现异常，原因还未确认');
   expect(wrapper.text()).not.toContain('状态未核实');
 });
