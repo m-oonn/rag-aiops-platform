@@ -181,6 +181,9 @@ class EvidenceJudge:
     Args:
         llm: 可选 ChatOpenAI 实例。提供时 judge_async 走 LLM 语义判断；
              失败或未提供时降级到规则 judge()（同步，确定性）。
+             生产装配里只有 settings.ENABLE_LLM_EVIDENCE_JUDGE 为真时才会传入 llm
+             （dynamic_classification.py 的 _maybe_create_judge_llm）。默认关闭，
+             此时本类的规则分支仍在用，只是 _EVIDENCE_SYSTEM_PROMPT 不参与调用。
     """
 
     def __init__(self, llm: Optional[Any] = None) -> None:

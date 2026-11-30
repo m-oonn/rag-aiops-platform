@@ -187,8 +187,9 @@ async def _generate_response(state: PlanExecuteState) -> Dict[str, Any]:
 class DefaultReplanStrategy(BaseReplanStrategy):
     """默认 replan 策略：简单的三决策 + 硬限制。
 
-    这是当前生产使用的策略。Phase 3 的 DynamicClassificationStrategy
-    将替代此策略注入 AIOpsService。
+    非自主调查路径的实际执行者（PROBE_ENABLED 与终端均关闭时，replanner 直接
+    调用本策略的 decide）。自主调查路径下 replanner 会强制换用
+    InvestigationStrategy，本策略与被替换的 DynamicClassificationStrategy 不再参与。
     """
 
     async def decide(self, state: PlanExecuteState) -> Dict[str, Any]:
