@@ -46,6 +46,24 @@ def _quick_intent_check(query: str) -> Optional[str]:
     return None
 
 
+def _filter_relevant(results: List[Any], stage: str) -> List[Any]:
+    """按 RAG_CHAT_MIN_SCORE 过滤弱相关片段。
+
+    重排会把 score 覆盖为重排相关度，因此过滤必须放在重排之后。
+    门槛取 0.30 依据 2026-11-24 现场记录：真实可答问题的 5 条来源落在
+    0.489~0.742，而手册中根本不存在的提问 5 条来源落在 0.188~0.253，
+    0.30 能干净分开两者。过滤后为空表示没有可靠依据，调用方应据此让模型
+    说明无法回答，而不是把最低分候选当作来源。
+    """
+    kept = [r for r in results if r.score is not None and r.score >= settings.RAG_CHAT_MIN_SCORE]
+    if len(kept) != len(results):
+        logger.info(
+            "[retrieval_gate] %s: 丢弃 %d 条低于 %.2f 的片段，保留 %d 条",
+            stage, len(results) - len(kept), settings.RAG_CHAT_MIN_SCORE, len(kept),
+        )
+    return kept
+
+
 def _assess_retrieval_quality(results: List[Any], top_k: int) -> None:
     """评价检索质量，输出结构化日志供监控告警。"""
     if not results:
@@ -252,6 +270,10 @@ class RAGService:
         else:
             search_results = search_results[:top_k]
 
+        # 2b. Relevance gate: 重排分数才是对外的相关度口径，低于门槛的片段
+        # 既不能进上下文，也不能作为来源返回。
+        search_results = _filter_relevant(search_results, "single_hop")
+
         # 3. Format Context
         context = self._format_context(search_results)
         if history_str:
@@ -324,6 +346,10 @@ class RAGService:
             all_results = self.reranker.rerank(query_text, all_results)
         else:
             all_results = all_results[:top_k]
+
+        # 与单跳同一门槛。多跳的中间步骤上下文仍保留各子查询结果（供模型串联推理），
+        # 但最终检索结果与 source_documents 只认重排后达标的部分，低分片段不作为来源。
+        all_results = _filter_relevant(all_results, "multi_hop")
 
         final_context = accumulated_context + "\n\n最终检索结果:\n" + self._format_context(all_results)
 

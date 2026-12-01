@@ -118,6 +118,10 @@ class Settings(BaseSettings):
     TOP_K: int = 20
     # MCP 知识库结果低于该分数时视为无可靠匹配，避免把无关资料硬套进诊断。
     RAG_MIN_SCORE: float = 0.10
+    # 问答接口（/api/v1/chat/）的知识库来源下限。与 MCP 的 0.10 分开是因为两者
+    # 分数分布不同：2026-11-24 现场记录里真实可答问题最低 0.489，手册中不存在的
+    # 提问最高只有 0.253，0.30 能分开且不会误伤正常问答。
+    RAG_CHAT_MIN_SCORE: float = 0.30
     
     # Rerank Config
     ENABLE_RERANK: bool = True
