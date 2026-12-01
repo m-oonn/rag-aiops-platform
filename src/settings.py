@@ -189,6 +189,9 @@ class Settings(BaseSettings):
     INVESTIGATION_HYPOTHESIS_PROTECTION: bool = True
     INVESTIGATION_CONTRADICTION_TRIGGER: bool = True
     INVESTIGATION_PROTECTION_STEPS: int = Field(default=2, ge=0, le=8)
+    # 有限预期成立但模型漏写具体查询时，由引擎按该预期派生出唯一一条核查；
+    # 仍要过参数、范围、进度与重复采样全部闸门，不写入候选本身。
+    INVESTIGATION_DERIVED_PROTECTION_CHECK: bool = True
 
     # —— 多智能体协同（Supervisor / HITL / 并行观测）——
     # Supervisor 统一入口：注册 /supervisor/chat 端点，前端显示"统一入口"开关

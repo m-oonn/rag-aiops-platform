@@ -2047,6 +2047,7 @@ def mechanism_config(state=None):
         'hypothesis_protection': settings.INVESTIGATION_HYPOTHESIS_PROTECTION,
         'contradiction_trigger': settings.INVESTIGATION_CONTRADICTION_TRIGGER,
         'protection_steps': settings.INVESTIGATION_PROTECTION_STEPS,
+        'derived_protection_check': settings.INVESTIGATION_DERIVED_PROTECTION_CHECK,
     }
 
 
@@ -2106,10 +2107,69 @@ def _candidate_check_rejection(candidate, state, records, *, automatic=False):
     return ''
 
 
-def _candidate_check(candidate, state, records):
-    if _candidate_check_rejection(candidate, state, records):
+_DERIVED_CHECK_TOOLS = {
+    'dependency_probe': 'probe_dependency_probe',
+    'services': 'probe_service_status',
+    'processes': 'probe_process_snapshot',
+    'ports': 'probe_port_snapshot',
+}
+
+
+def _derived_arguments(condition):
+    """Map a finite prediction to the single query that would test it."""
+    name = condition.object_name.strip()
+    if condition.operation == 'dependency_probe':
+        return {'probe_dependency_probe': {'dependency': name}}
+    if condition.operation == 'services':
+        return {'probe_service_status': {'service': name}}
+    if condition.operation == 'processes':
+        return {'probe_process_snapshot': {'service': name, 'sort_by': 'memory'}}
+    if condition.operation == 'ports':
+        if not name.isdigit() or not 0 < int(name) <= 65535:
+            return None
+        return {'probe_port_snapshot': {'local_port': int(name), 'listening_only': True, 'limit': 256}}
+    return None
+
+
+def derived_candidate_check(candidate, state):
+    """Derive a bounded check from the candidate's own finite prediction.
+
+    A model may state a finite expectation yet omit the concrete query.  Such a
+    candidate can never be upheld or refuted, so it silently leaves the
+    protection window.  This derives only the query the prediction itself names;
+    the result still passes every argument, scope, progress and repetition guard,
+    and it is never written back to the candidate.
+    """
+    saved = state.get('investigation_config') or {}
+    if candidate.get('check') or not saved.get('derived_protection_check'):
         return None
-    check = candidate.get('check') or {}
+    condition = candidate.get('condition')
+    if not condition:
+        return None
+    try:
+        condition = ObservationCondition.model_validate(condition)
+    except (TypeError, ValueError):
+        return None
+    if not _legal_prediction(condition) or not condition.object_name.strip():
+        return None
+    arguments = _derived_arguments(condition)
+    if not arguments:
+        return None
+    return CandidateCheck(
+        next_check='核验 ' + condition_statement(condition),
+        next_tools=[_DERIVED_CHECK_TOOLS[condition.operation]],
+        discriminating_question=f'{condition.object_name} 的 {condition.field} 是否等于预期值',
+        expected_observation='现场取值与预期一致则支持该候选；不一致则反驳该候选',
+        next_arguments=arguments,
+    ).model_dump()
+
+
+def _candidate_check(candidate, state, records):
+    check = candidate.get('check') or derived_candidate_check(candidate, state)
+    if not check:
+        return None
+    if _candidate_check_rejection({**candidate, 'check': check}, state, records):
+        return None
     return CandidateCheck.model_validate(check).model_dump()
 
 
@@ -2289,12 +2349,19 @@ def _apply_investigation_mechanisms(state, decision, records, *, policy_selected
             if ident not in emitted:
                 candidate['status'] = 'dropped'
 
-    selected, selection_kind = None, ''
+    def first_checkable(items):
+        for item in items:
+            check = _candidate_check(item, state, records)
+            if check:
+                return item, check
+        return None, None
+
+    selected, selected_check, selection_kind = None, None, ''
     if not policy_selected and not identity_issues and config['contradiction_trigger'] and contradicted_leader:
-        selected = next((c for c in candidates.values()
+        selected, selected_check = first_checkable(
+            c for c in candidates.values()
             if c['id'] != contradicted_leader['id'] and c['status'] in {'active', 'protected'}
-            and c['relation'] != 'contradict' and c.get('condition_binding') == 'bound'
-            and _candidate_check(c, state, records)), None)
+            and c['relation'] != 'contradict' and c.get('condition_binding') == 'bound')
         selection_kind = 'contradiction_triggered'
         if selected is None:
             fallback = _uncovered_scope_followup(state, records)
@@ -2318,6 +2385,7 @@ def _apply_investigation_mechanisms(state, decision, records, *, policy_selected
                         condition=fallback['condition'], claim_type='observed_condition',
                         check=CandidateCheck.model_validate(fallback['check']),
                     ).model_dump(), status='active')
+                selected_check = fallback['check']
         if selected is None:
             decision.next_check, decision.next_tools, decision.next_question_id = '', [], ''
             decision.root_cause, decision.outcome = '', 'investigating'
@@ -2326,12 +2394,13 @@ def _apply_investigation_mechanisms(state, decision, records, *, policy_selected
                 evidence_ids=contradicted_leader['evidence_ids'],
                 condition=contradicted_leader['condition'], reason=decision.blocked_reason)
     if not policy_selected and not identity_issues and selected is None and not (config['contradiction_trigger'] and contradicted_leader):
-        selected = next((c for c in candidates.values() if c['status'] == 'protected'
-            and c.get('condition_binding') == 'bound' and _candidate_check(c, state, records)), None)
+        selected, selected_check = first_checkable(
+            c for c in candidates.values() if c['status'] == 'protected'
+            and c.get('condition_binding') == 'bound')
         selection_kind = 'protection_check_selected'
     if selected:
         record_event(selection_kind, selected, from_check=decision.next_check,
-            next_check=selected['check']['next_check'],
+            next_check=selected_check['next_check'],
             previous_leader_id=previous.get('leading_id', ''),
             evidence_ids=contradicted_leader['evidence_ids'] if contradicted_leader else [],
             condition=contradicted_leader['condition'] if contradicted_leader else None,
@@ -2341,7 +2410,7 @@ def _apply_investigation_mechanisms(state, decision, records, *, policy_selected
             retained.status, retained.verification = 'unresolved', 'unverified'
             retained.hypothesis_id = selected['id']
             decision.alternatives.append(retained)
-        for name, value in CandidateCheck.model_validate(selected['check']).model_dump().items():
+        for name, value in CandidateCheck.model_validate(selected_check).model_dump().items():
             setattr(decision, name, value)
         decision.next_question_id = ''
         decision.hypothesis = selected['explanation']

@@ -413,7 +413,8 @@ def _audit_behavior(snapshots, executed_steps, execution_records):
             selected = kind in {'protection_check_selected', 'contradiction_triggered'}
             executed = False
             if selected:
-                check = candidate.get('check') or {}
+                check = (candidate.get('check')
+                         or inv.derived_candidate_check(candidate, state) or {})
                 valid = (valid and event.get('next_check') == check.get('next_check')
                     and row['plan'] == [event.get('next_check')]
                     and row.get('next_tools') == check.get('next_tools')

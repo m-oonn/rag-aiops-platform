@@ -358,3 +358,62 @@ def test_identity_rejection_audits_atomic_preservation_not_partial_proposal(muta
     result = audit_behavior(snapshots, ['initial', 'intermediate'], [])
     assert result['status'] == ('failed' if mutation else 'passed'), result
     assert result['executed_changes'] == {'protection': 0, 'contradiction': 0}
+
+
+def derived_trace(derived=True, executed_ok=True):
+    from scripts.mechanism_behavior import behavior_snapshot
+    config = {'hypothesis_protection': True, 'contradiction_trigger': False,
+        'protection_steps': 2, 'derived_protection_check': derived}
+    state = {'input': 'entry unavailable', 'past_steps': [('initial', 'unknown')], 'raw_evidence': [],
+        'investigation_config': config,
+        'investigation_tools': [{'name': 'probe_dependency_probe'}, {'name': 'probe_service_status'}]}
+    primary_condition = inv.ObservationCondition(operation='dependency_probe', object_name='db',
+        field='tcp', expected='failed')
+    first = inv.InvestigationDecision(hypothesis='dependency_probe/db: tcp == "failed"',
+        hypothesis_condition=primary_condition,
+        next_check='核查下游连接', next_tools=['probe_dependency_probe'],
+        discriminating_question='下游是否不可达', expected_observation='TCP 成功会反驳连通失败预期',
+        next_arguments={'probe_dependency_probe': {'dependency': 'db'}},
+        alternatives=[inv.Alternative(explanation='services/entry: state == "stopped"', status='unresolved',
+            condition=inv.ObservationCondition(operation='services', object_name='entry',
+                field='state', expected='stopped'), claim_type='observed_condition', check=None)])
+    state.update(inv.decide_from_evidence(state, first, inv.evidence_index(state)))
+    snapshots = [behavior_snapshot(state, datetime.now(timezone.utc).isoformat())]
+    leading = state['investigation_memory']['hypothesis_tracking']['leading_id']
+    state['past_steps'].append(('intermediate', 'unknown'))
+    # Re-state the leader so only the check-less alternative is omitted this round.
+    second = inv.InvestigationDecision(hypothesis=first.hypothesis, hypothesis_id=leading,
+        hypothesis_condition=primary_condition, next_check='',
+        alternatives=[])
+    state.update(inv.decide_from_evidence(state, second, inv.evidence_index(state)))
+    snapshots.append(behavior_snapshot(state, datetime.now(timezone.utc).isoformat()))
+    plan = state['plan'][0] if state['plan'] else ''
+    executed = ['initial', 'intermediate', plan]
+    tool, arguments = (('probe_service_status', {'service': 'entry'})
+                       if plan.startswith('核验 services/')
+                       else ('probe_dependency_probe', {'dependency': 'db'}))
+    state['raw_evidence'].append((plan, json.dumps({'data_source': 'tool_execution',
+        'tool': tool, 'arguments': arguments,
+        'status': 'success' if executed_ok else 'failed'})))
+    values = {**state, 'diagnosis': {'mechanism_config': config,
+        'mechanisms': state['investigation_memory']['hypothesis_tracking']}}
+    return config, values, snapshots, executed
+
+
+@pytest.mark.parametrize('derived', [True, False])
+def test_derived_check_selection_is_audited_as_a_real_protection_change(derived):
+    config, values, snapshots, executed = derived_trace(derived)
+    behavior = audit_mechanisms(config, values, snapshots, executed_steps=executed,
+        execution_records=inv.execution_checks(values))['behavior']
+    assert behavior['status'] == 'passed', behavior
+    assert behavior['opportunities']['protection'] == (1 if derived else 0)
+    assert behavior['executed_changes']['protection'] == (1 if derived else 0)
+    assert behavior['mechanism_effectiveness_verified'] is False
+
+
+def test_derived_check_cannot_pass_audit_without_its_own_execution():
+    config, values, snapshots, executed = derived_trace(True, executed_ok=False)
+    behavior = audit_mechanisms(config, values, snapshots, executed_steps=executed,
+        execution_records=inv.execution_checks(values))['behavior']
+    assert behavior['status'] == 'failed'
+    assert behavior['executed_changes']['protection'] == 0

@@ -722,3 +722,79 @@ async def test_invalid_model_output_still_records_group_config(monkeypatch):
     result = await inv.InvestigationStrategy().decide(state)
     assert result['diagnosis']['kind'] == 'unlocated'
     assert result['diagnosis']['mechanism_config'] == state['investigation_config']
+
+
+def derived_initial(derived=True):
+    state = initial(True, False)
+    state['investigation_config'] = {**state['investigation_config'],
+        'derived_protection_check': derived}
+    return state
+
+
+def without_checks(answer):
+    answer = answer.model_copy(deep=True)
+    for alternative in answer.alternatives:
+        alternative.check = None
+    return answer
+
+
+def first_round_without_checks(state):
+    first = decide(state, without_checks(proposal()))
+    return {**state, 'investigation_memory': first['investigation_memory'],
+        'past_steps': [*state['past_steps'], ('首轮后续检查', '未确定')]}
+
+
+@pytest.mark.parametrize('derived', [True, False])
+def test_omitted_candidate_without_check_is_checked_only_when_derivation_is_on(derived):
+    state = first_round_without_checks(derived_initial(derived))
+    before = copy.deepcopy(state)
+    answer = proposal(include_alternative=False)
+    result = decide(state, answer)
+    tracking = result['investigation_memory']['hypothesis_tracking']
+    candidate = next(c for c in tracking['candidates'] if c['explanation'] == alternative().explanation)
+    derived_text = '核验 services/entry: state == "stopped"'
+    assert result['plan'] == ([derived_text] if derived else [answer.next_check])
+    assert candidate['status'] == ('protected' if derived else 'dropped')
+    assert candidate['check'] is None
+    events = [e for e in tracking['events'] if e['kind'] == 'protection_check_selected']
+    assert bool(events) is derived
+    if derived:
+        assert events[-1]['next_check'] == derived_text
+        # 派生检查只作用于本步计划，不写回候选，也不伪造进保留的备选。
+        assert result['investigation_memory']['alternatives'][0]['check'] is None
+    assert state == before
+    assert answer.alternatives == []
+
+
+def test_derived_check_is_not_used_when_the_candidate_already_has_one():
+    state = after_first(derived_initial(True))
+    result = decide(state, proposal(include_alternative=False))
+    tracking = result['investigation_memory']['hypothesis_tracking']
+    candidate = next(c for c in tracking['candidates'] if c['explanation'] == alternative().explanation)
+    assert result['plan'] == [check().next_check]
+    assert candidate['status'] == 'protected'
+    assert candidate['check'] == check().model_dump()
+
+
+def test_derived_check_still_obeys_the_business_scope_boundary():
+    state = derived_initial(True)
+    state['target_resolution'] = {'status': 'resolved', 'target_id': settings.PROBE_TARGET_ID,
+        'allowed_services': ['entry']}
+    state['investigation_tools'] = [{'name': 'probe_dependency_probe'}, {'name': 'probe_service_status'}]
+    first = decide(state, inv.InvestigationDecision(hypothesis='dependency_probe/db: tcp == "failed"',
+        hypothesis_condition=inv.ObservationCondition(operation='dependency_probe', object_name='db',
+            field='tcp', expected='failed'),
+        next_check='继续核查下游', next_tools=['probe_dependency_probe'],
+        discriminating_question='下游是否不可达', expected_observation='TCP 成功会反驳连通失败预期',
+        alternatives=[inv.Alternative(explanation='services/other: state == "stopped"', status='unresolved',
+            condition=inv.ObservationCondition(operation='services', object_name='other',
+                field='state', expected='stopped'), claim_type='observed_condition')]))
+    state = {**state, 'investigation_memory': first['investigation_memory'],
+        'past_steps': [*state['past_steps'], ('首轮后续检查', '未确定')]}
+    answer = proposal(include_alternative=False)
+    result = decide(state, answer)
+    tracking = result['investigation_memory']['hypothesis_tracking']
+    candidate = next(c for c in tracking['candidates'] if c['explanation'] == 'services/other: state == "stopped"')
+    assert result['plan'] == [answer.next_check]
+    assert candidate['status'] != 'protected'
+    assert not any(e['kind'] == 'protection_check_selected' for e in tracking['events'])
