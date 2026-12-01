@@ -240,6 +240,14 @@ docker 引擎已启动、演示栈 7 个服务在线的本机上完成，用 pla
 于是记成「点单元格跳到空白页」；实际点标题链接是对的，能正确加载
 `/aiops?run=web-7399f0fd-...` 并渲染完整报告。这里只剩「热区偏小」这个可用性问题。
 
+### U6 登录失败提示是英文原文
+
+`/login` 输入错误口令后，密码框下方直接显示红字 `Incorrect email or password`，
+与全站其余中文文案不一致。来源是后端 `src/api/routers/auth.py:79`
+`raise HTTPException(401, detail="Incorrect email or password")`，
+前端把这个 `detail` 原样展示，没有做本地化。
+同一处的 `Inactive user`（`auth.py:81`）也有同样问题。
+
 ## 五、环境类
 
 ### E1 宿主机内存 94% 已用
@@ -267,6 +275,7 @@ docker 引擎已启动、演示栈 7 个服务在线的本机上完成，用 pla
 | U1 | 界面 | **是** | `action` 文案带上对象即可 |
 | U2 / U3 / U4 | 界面 | 是 | 加载态短路、空态分流、字段对齐，都是小改 |
 | U5 | 界面 | 否 | 仅热区偏小 |
+| U6 | 界面 | **是** | 后端返回中文 detail，或前端按 code 本地化 |
 | E1 | 环境 | 否 | 需要清理宿主机内存或给容器限额 |
 
 ## 七、本轮的验证边界
@@ -304,3 +313,5 @@ docker 引擎已启动、演示栈 7 个服务在线的本机上完成，用 pla
 | `ui-18-mobile-dashboard.png` | 移动端 390×844 工作台 |
 | `ui-19-mobile-chat.png` | 移动端知识问答 |
 | `ui-20-mobile-report.png` | 移动端诊断报告 |
+| `ui-21-login.png` | 登录页 |
+| `ui-21-login-error.png` | 登录失败提示（U6） |
