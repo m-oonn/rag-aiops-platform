@@ -15,6 +15,7 @@ from slowapi.errors import RateLimitExceeded
 from slowapi.middleware import SlowAPIMiddleware
 from src.settings import settings
 from src.api.routers import loadfile, query, health, auth, knowledge_base, chat, evaluation, assistant, agent, monitor, storage, aiops
+from src.api.routing import add_slash_aliases
 from src.database.sql_session import engine, Base
 from src.utils.logger import logger
 from src.utils.tracing import set_trace_id, reset_trace_id
@@ -279,6 +280,10 @@ def create_app() -> FastAPI:
     app.include_router(aiops.router, prefix=settings.API_PREFIX + "/aiops", tags=["AIOps Agent"])
     app.include_router(evaluation.router, prefix=settings.API_PREFIX + "/evaluations", tags=["Evaluation"])
     app.include_router(loadfile.router, prefix=settings.API_PREFIX + "/upload", tags=["File Management"]) # Legacy
+
+    # 集合路由的另一种斜杠形态直接命中，避免 307 跳转丢掉 Authorization 头。
+    # 必须在上面的 include_router 之后调用：真正带斜杠的那一段来自 prefix。
+    add_slash_aliases(app)
 
     # RAG MCP Server: 使用独立进程模式（同 monitor/cls server），不在此挂载
     # 独立进程: python mcp_servers/rag_server.py (端口 8105)

@@ -166,15 +166,47 @@ async def _check_redis() -> dict:
 
 
 async def _check_milvus() -> dict:
-    """检测 Milvus 是否可达。"""
+    """检测 Milvus 是否「可查询」，而不只是端口通。
+
+    2026-12-01 现场教训：`connections.connect` 成功、`/healthz` 返回 200，
+    但 collection 卡在 Loading，`Collection.load()` 一直超时，后端实际已降级到
+    本地向量库——此时报 `ok` 是假绿。这里改为按能力判：能连上但 collection
+    无法加载时返回 `degraded` 并说明后果。
+
+    用独立 alias 连接，避免打断业务侧 `default` 连接（`MilvusClient` 单例复用）。
+    """
+    alias = "healthcheck"
+
     def _sync():
-        from pymilvus import connections
-        connections.connect(host=settings.MILVUS_HOST, port=settings.MILVUS_PORT, timeout=3)
-        connections.disconnect("default")
+        from pymilvus import Collection, connections, utility
+        connections.connect(alias=alias, host=settings.MILVUS_HOST,
+                            port=settings.MILVUS_PORT, timeout=3)
+        try:
+            name = settings.MILVUS_COLLECTION_NAME
+            if not utility.has_collection(name, using=alias):
+                return {"status": "ok", "error": None,
+                        "detail": "collection 尚未创建（空知识库）"}
+            state = str(utility.load_state(name, using=alias)).lower()
+            if "loaded" in state and "loading" not in state:
+                return {"status": "ok", "error": None, "detail": f"collection {state}"}
+            # 尝试加载一次，成功说明只是尚未触发加载，而不是状态损坏。
+            try:
+                Collection(name, using=alias).load(timeout=5)
+            except Exception:
+                return {
+                    "status": "degraded",
+                    "error": f"collection 处于 {state} 且无法加载；检索已降级到本地向量库",
+                    "detail": state,
+                }
+            return {"status": "ok", "error": None, "detail": "已按需加载 collection"}
+        finally:
+            try:
+                connections.disconnect(alias)
+            except Exception:
+                pass
     try:
         loop = asyncio.get_event_loop()
-        await asyncio.wait_for(loop.run_in_executor(None, _sync), timeout=3)
-        return {"status": "ok", "error": None}
+        return await asyncio.wait_for(loop.run_in_executor(None, _sync), timeout=12)
     except Exception as e:
         return {"status": "unavailable", "error": str(e)[:80]}
 
@@ -268,7 +300,21 @@ async def check_dependencies(current_user: User = Depends(get_current_user)):
     results = await asyncio.gather(*checks)
     services = dict(zip(names, results))
     overall = "ok" if all(s["status"] == "ok" for s in services.values()) else "degraded"
-    payload = {"services": services, "overall": overall}
+    # 能力声明与依赖状态分开：依赖回答「连得上吗」，能力回答「这个功能能用吗」。
+    # 2026-12-01 现场问题：受控终端 `TERMCP_ENABLED=False` 时前端仍让用户勾选、
+    # 确认，提交后才收到 503「受控终端诊断尚未启用」。把开关状态提前声明出去，
+    # 页面就能在点击之前说明原因，而不是让用户走完三步再被拒。
+    capabilities = {
+        "terminal": {
+            "enabled": bool(settings.TERMCP_ENABLED),
+            "reason": "" if settings.TERMCP_ENABLED else "受控终端未启用（TERMCP_ENABLED=false）",
+        },
+        "probe": {
+            "enabled": bool(settings.PROBE_ENABLED),
+            "reason": "" if settings.PROBE_ENABLED else "主机采集未启用（PROBE_ENABLED=false）",
+        },
+    }
+    payload = {"services": services, "overall": overall, "capabilities": capabilities}
     _DEPS_CACHE["at"] = now
     _DEPS_CACHE["payload"] = payload
     return payload

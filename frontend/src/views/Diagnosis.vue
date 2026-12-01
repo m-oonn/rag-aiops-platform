@@ -104,8 +104,23 @@ const dependenciesRows = computed(() =>
       value: value.status,
     })),
 );
+// 受控终端是否可用由后端能力声明决定。开关关闭时后端会在提交后回 503，
+// 与其让用户勾选、确认、再被打回，不如在勾选前就把原因摆出来。
+// 字段缺失（旧后端）时按「可用」处理，避免因为读不到声明就误禁用。
+const terminalCapability = computed(
+  () => dependencies.value.capabilities?.terminal || { enabled: true, reason: "" },
+);
+const terminalAvailable = computed(() => terminalCapability.value.enabled === true);
+const terminalUnavailableReason = computed(
+  () => terminalCapability.value.reason || "受控终端未启用",
+);
 async function loadDependencies() {
   dependencies.value = await request("/health/dependencies");
+  // 能力关闭时清掉勾选与草稿里的意图，否则恢复草稿后会带着一个不可能成功的开关。
+  if (!terminalAvailable.value && terminalEnabled.value) {
+    terminalEnabled.value = false;
+    warning.value = terminalUnavailableReason.value;
+  }
 }
 const {
   loading: sourceLoading,
@@ -221,6 +236,11 @@ async function start() {
   startBusy.value = true;
   let confirmed = true;
   try {
+    if (terminalEnabled.value && !terminalAvailable.value) {
+      // 后端已经声明该能力关闭。早说清楚，别让用户走完确认再收 503。
+      warning.value = terminalUnavailableReason.value;
+      return;
+    }
     if (terminalEnabled.value) confirmed = await confirmAction("启用受控终端", "终端命令需要单独审批，未审批不会执行。", "开始诊断", false, "aiops-confirm");
   } finally { if (attempt === startAttempt) startBusy.value = false; }
   if (!confirmed || version !== loadVersion.value || inputLocked.value) return;
@@ -597,8 +617,8 @@ onUnmounted(() => { stopRefresh(); loadVersion.value += 1; abortController.value
             placeholder="例如：支付接口从 09:00 开始间歇返回 503" :disabled="inputLocked" required />
         </label>
         <div class="form-settings">
-          <label class="check-label terminal-control"><input v-model="terminalEnabled" type="checkbox" :disabled="inputLocked" aria-describedby="terminal-scope" />启用受控终端</label>
-          <p id="terminal-scope" class="muted">命令执行前需单独审批。</p>
+          <label class="check-label terminal-control"><input v-model="terminalEnabled" type="checkbox" :disabled="inputLocked || !terminalAvailable" aria-describedby="terminal-scope" />启用受控终端</label>
+          <p id="terminal-scope" class="muted">{{ terminalAvailable ? '命令执行前需单独审批。' : terminalUnavailableReason }}</p>
         </div>
         <div v-if="warning" class="inline-feedback" role="alert">{{ warning }}</div>
         <p v-else-if="runStatusValue === 'disconnected'" role="status">{{ statusText }} <RouterLink to="/aiops/history">查看最近诊断</RouterLink></p>

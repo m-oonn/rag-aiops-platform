@@ -44,6 +44,14 @@ async function load() {
     form.llm_model = result[3].value.default_model || "";
 }
 const { loading, error: loadError, refresh } = useLoad(load);
+function assistantLabel(message) {
+  // 气泡署名必须跟着「这条消息所属会话」的助手走，不能读当前表单值：
+  // 表单会随下拉切换而变，读表单会让所有历史消息一起改名（2026-12-01 现场问题）。
+  const sessionAssistant = current.value?.assistant_id ?? null;
+  const id = sessionAssistant ?? message?.assistant_id ?? null;
+  if (!id) return "默认助手";
+  return assistants.value.find((row) => row.id === Number(id))?.name || "助手";
+}
 async function select(id) {
   if (busy.value) return;
   selectedId.value = id;
@@ -272,8 +280,7 @@ watch(() => messages.value.length, scrollBottom);
             <div class="message-content">{{ message.query }}</div>
             <div class="message-label assistant-label">
               <Icon name="spark" :size="15" />{{
-                assistants.find((a) => a.id === Number(form.assistant_id))
-                  ?.name || "助手"
+                assistantLabel(message)
               }}
             </div>
             <div v-if="message.pending" class="feedback">

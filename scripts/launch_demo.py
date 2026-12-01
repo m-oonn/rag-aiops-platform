@@ -63,6 +63,13 @@ SERVICES = [
     ("api", "FastAPI 后端", 8200,
      [str(PYTHON), "-m", "uvicorn", "src.main:app", "--host", "127.0.0.1", "--port", "8200"],
      "http://127.0.0.1:8200/docs", True),
+    # 端口 0 = 不监听端口的进程型服务（用 PID 判活）。2026-12-01 现场问题：
+    # 少了它知识库上传会永久停在「待处理 0%」，因为投递成功但没人消费。
+    # Windows 上 Celery 默认 prefork 池无法工作，必须 --pool=solo。
+    ("worker", "Celery Worker", 0,
+     [str(PYTHON), "-m", "celery", "-A", "src.worker.celery_app", "worker",
+      "--loglevel=info", "--pool=solo"],
+     "", True),
     ("frontend", "Vue 前端", 5273,
      ["npm.cmd", "run", "dev"],
      "http://127.0.0.1:5273/", False),
@@ -115,10 +122,20 @@ def mcp_ready(port: int) -> bool:
         return False
 
 
-def wait_ready(url: str, seconds: float, is_mcp: bool = False, port: int = 0) -> bool:
+def wait_ready(url: str, seconds: float, is_mcp: bool = False, port: int = 0,
+               pid: int = 0) -> bool:
     deadline = time.time() + seconds
     while time.time() < deadline:
-        if mcp_ready(port) if is_mcp else http_ok(url):
+        if not port and pid:
+            # 不监听端口的进程型服务（如 Celery Worker）：进程活着即可，
+            # 真正的消费能力由 /health/queues 的 workers 计数体现。
+            if _pid_alive(pid):
+                return True
+        elif port and is_mcp:
+            if mcp_ready(port):
+                return True
+        elif http_ok(url):
+            # 未指定 port/pid 的调用方（如 Probe 网关 /health）直接按 URL 判。
             return True
         time.sleep(1.0)
     return False
@@ -189,10 +206,22 @@ def ensure_probe(args) -> dict[str, str] | None:
         raise RuntimeError("Windows Probe 服务未安装；请先按 docs/windows-probe.md 完成一次性安装")
     compose_env = os.environ.copy()
     compose_env.update(env_values)
-    result = probe_compose("up", compose_env)
-    if result.returncode != 0:
-        output = (result.stderr or result.stdout or "").replace(token, "[redacted]").strip()
-        raise RuntimeError(f"Probe 网关启动失败: {output[-1200:]}")
+    gateway_health = f"http://127.0.0.1:{PROBE_GATEWAY_PORT}/health"
+    if http_ok(gateway_health):
+        # 网关容器已经在跑就直接复用。原来无条件走 compose up，于是「引擎在、
+        # 但当前进程无权访问命名管道」时会误报「Probe 网关启动失败」——现场
+        # 2026-12-01 就是这种情形（容器一直在，docker 子进程却被拒）。
+        print(f"{C_INFO} Windows Probe: 网关已在运行，复用现有容器")
+    else:
+        result = probe_compose("up", compose_env)
+        if result.returncode != 0:
+            output = (result.stderr or result.stdout or "").replace(token, "[redacted]").strip()
+            state, detail = docker_probe()
+            if state in {"denied", "missing"}:
+                raise RuntimeError(
+                    f"Probe 网关启动失败：{detail}。可先手动执行 "
+                    f"docker compose --profile termcp up -d probe-gateway 后重试")
+            raise RuntimeError(f"Probe 网关启动失败: {output[-1200:]}")
 
     if "RUNNING" in (query.stdout or "").upper():
         subprocess.run(["sc.exe", "stop", "RagAIOpsProbe"], capture_output=True,
@@ -223,14 +252,51 @@ def ensure_probe(args) -> dict[str, str] | None:
 # Docker 基础服务层（Redis/MQ/Milvus + Prometheus/ES）
 # ══════════════════════════════════════════════════════════════
 
-def docker_ok() -> bool:
-    """Docker 引擎是否可用（只探测，不代启 Docker Desktop）。"""
+def docker_probe() -> tuple[str, str]:
+    """探测 Docker 引擎，区分「未安装/未启动」与「有权限问题」。
+
+    直接判断 `docker info` 的退出码会把「命名管道被拒绝」误报成「引擎未运行」：
+    在受限沙箱或低完整性进程里，`docker.exe` 本身能跑，但连不上
+    \\\\.\\pipe\\dockerDesktopLinuxEngine，退出码同样是 1。这里按输出差异分类，
+    只有确实没有引擎时才说没启动。
+    """
     try:
         out = subprocess.run(["docker", "info"], capture_output=True, text=True,
-                             timeout=15, errors="replace")
-        return out.returncode == 0
-    except Exception:
-        return False
+                             timeout=20, errors="replace")
+    except FileNotFoundError:
+        return "missing", "找不到 docker 命令"
+    except subprocess.TimeoutExpired:
+        return "down", "docker info 超时"
+    except Exception as exc:  # noqa: BLE001 - 探测失败原因要原样带给用户
+        return "down", f"{type(exc).__name__}: {exc}"
+    if out.returncode == 0:
+        return "ok", ""
+    text = f"{out.stderr or ''}\n{out.stdout or ''}".lower()
+    if "permission denied" in text or "access is denied" in text:
+        return "denied", "当前进程没有访问 Docker 命名管道的权限"
+    if "cannot connect" in text or "is the docker daemon running" in text or "pipe" in text:
+        return "down", "Docker 引擎没有响应"
+    return "down", (out.stderr or out.stdout or "").strip().splitlines()[:1] or ["docker info 失败"]
+
+
+def docker_ok() -> bool:
+    """Docker 引擎是否可用（只探测，不代启 Docker Desktop）。"""
+    return docker_probe()[0] == "ok"
+
+
+def _report_docker(state: str, detail: str) -> None:
+    """把探测结果翻译成可操作提示，避免「引擎未运行」这种错误归因。"""
+    if state == "denied":
+        print(f"{C_BAD} 检测到 Docker 引擎，但当前进程无权访问它的命名管道（{detail}）。")
+        print("        这是权限问题，不是引擎没启动：请在 Docker Desktop 里确认当前账户在")
+        print("        docker-users 组，或用与 Docker Desktop 相同权限级别的终端重试。")
+    elif state == "missing":
+        print(f"{C_BAD} 未找到 docker 命令（{detail}）。")
+        print("        请安装 Docker Desktop，或选 [2] 只启动应用层。")
+    else:
+        print(f"{C_BAD} Docker 引擎未运行（{detail}）。")
+        print("        请先启动 Docker Desktop（开始菜单搜索 Docker Desktop），")
+        print("        等鲸鱼图标稳定后重试；或选 [2] 只启动应用层（知识库/变更源会标注缺席）。")
 
 
 def _compose(path: Path, args: list[str]) -> int:
@@ -270,10 +336,9 @@ def wait_infra(seconds: int = 150) -> list[str]:
 
 def infra_up(wait: bool = True, timeout: int = 150) -> bool:
     """启动 Docker 两套栈；wait=True 时等到端口就绪。返回是否全部就绪。"""
-    if not docker_ok():
-        print(f"{C_BAD} Docker 引擎未运行。")
-        print("        请先启动 Docker Desktop（开始菜单搜索 Docker Desktop），")
-        print("        等鲸鱼图标稳定后重试；或选 [2] 只启动应用层（知识库/变更源会标注缺席）。")
+    state, detail = docker_probe()
+    if state != "ok":
+        _report_docker(state, detail)
         return False
     print(f"{C_INFO} 启动基础栈: Redis / RabbitMQ / Milvus ...")
     rc1 = _compose(COMPOSE_BASE, ["up", "-d", "redis", "rabbitmq", "milvus-standalone"])
@@ -310,8 +375,9 @@ def infra_down() -> int:
 def infra_status() -> int:
     """只读：基础服务端口探测 + compose ps 摘要。"""
     print("  —— Docker 基础服务 ——")
-    if not docker_ok():
-        print(f"{C_BAD} Docker 引擎未运行")
+    state, detail = docker_probe()
+    if state != "ok":
+        _report_docker(state, detail)
         return 1
     for name, port in INFRA_PROBES:
         mark = C_OK if port_in_use(port) else C_BAD
@@ -411,10 +477,13 @@ def start(args) -> int:
                 print(f"{C_INFO} {name}: 已跳过（依赖未装）")
                 continue
 
-        if port_in_use(port):
+        if port and port_in_use(port):
             print(f"{C_BAD} {name}: 端口 {port} 已被占用（可能上次没关干净）")
             print(f"        可执行: python scripts/launch_demo.py stop")
             failures.append(name)
+            continue
+        if not port and key in (pids or {}) and _pid_alive(pids[key].get("pid", 0)):
+            print(f"{C_INFO} {name}: 已在运行（PID {pids[key]['pid']}）")
             continue
 
         print(f"{C_INFO} {name}: 启动中 ...", end="", flush=True)
@@ -437,10 +506,10 @@ def start(args) -> int:
             failures.append(name)
             continue
 
-        # 等待就绪（四个 MCP 服务都用协议握手探测，其余用 HTTP）
+        # 等待就绪（四个 MCP 服务都用协议握手探测，其余用 HTTP；无端口的进程型服务按 PID）
         is_mcp = key in ("monitor", "cls", "rag", "change")
         ready = wait_ready(url, args.timeout if required else min(args.timeout, 25),
-                           is_mcp=is_mcp, port=port)
+                           is_mcp=is_mcp, port=port, pid=proc.pid)
         if ready:
             print(f"\r{C_OK} {name}: 已就绪  ({url.replace('/docs','').replace('/mcp','')})")
             pids[key] = {"pid": proc.pid, "port": port, "name": name}
@@ -515,13 +584,26 @@ def _listener_pid(port: int) -> int | None:
 
 
 def _kill_port(port: int) -> bool:
-    """按端口终止监听进程（含子进程树）。返回是否执行了终止。"""
+    """按端口终止监听进程（含子进程树）。返回端口是否真的释放了。
+
+    2026-12-01 现场问题：旧实现只要找到 PID 就返回 True，taskkill 失败
+    （权限不足、进程已被别的会话托管）也照样打印「已停止」，于是 stop
+    之后 start 仍报「端口已被占用」。终止结果必须用端口是否释放来验证。
+    """
     pid = _listener_pid(port)
     if pid is None:
-        return False
-    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                   capture_output=True, text=True, errors="replace")
-    return True
+        return not port_in_use(port)
+    out = subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                         capture_output=True, text=True, errors="replace")
+    deadline = time.time() + 5.0
+    while time.time() < deadline:
+        if not port_in_use(port):
+            return True
+        time.sleep(0.2)
+    detail = (out.stderr or out.stdout or "").strip()
+    if detail:
+        print(f"{C_INFO} 端口 {port} 未能释放: {detail[-300:]}")
+    return False
 
 
 def stop(_args) -> int:
@@ -531,10 +613,14 @@ def stop(_args) -> int:
     stopped = 0
     # 以端口为准（进程树里的孙进程也能清干净），PID 记录作兜底
     for key, name, port, cmd, url, required in SERVICES:
-        if port_in_use(port):
+        if port and port_in_use(port):
             if _kill_port(port):
                 print(f"{C_OK} {name}: 已停止（端口 {port}）")
                 stopped += 1
+            else:
+                print(f"{C_BAD} {name}: 端口 {port} 仍被占用，未能停止")
+        elif not port:
+            continue
         else:
             print(f"{C_INFO} {name}: 未在运行")
     # 兜底：PID 记录里还有存活的（非端口监听类）
@@ -569,12 +655,21 @@ def status(args=None) -> int:
     pids = load_pids()
     n_run = 0
     for key, name, port, cmd, url, required in SERVICES:
-        if port_in_use(port):
-            pid = _listener_pid(port)
-            print(f"{C_OK} {name}: 运行中（端口 {port}，PID {pid}）")
+        if port:
+            if port_in_use(port):
+                pid = _listener_pid(port)
+                print(f"{C_OK} {name}: 运行中（端口 {port}，PID {pid}）")
+                n_run += 1
+            else:
+                print(f"{C_BAD} {name}: 未运行")
+            continue
+        # 不监听端口的进程型服务：只能按 PID 判活
+        pid = (pids.get(key) or {}).get("pid") or 0
+        if pid and _pid_alive(pid):
+            print(f"{C_OK} {name}: 运行中（PID {pid}）")
             n_run += 1
         else:
-            print(f"{C_BAD} {name}: 未运行")
+            print(f"{C_BAD} {name}: 未运行（上传文档会停在待处理）")
     if probe_config_path().is_file():
         if http_ok(f"http://127.0.0.1:{PROBE_GATEWAY_PORT}/health"):
             print(f"{C_OK} Windows Probe: 网关和采集服务在线（端口 {PROBE_GATEWAY_PORT}）")

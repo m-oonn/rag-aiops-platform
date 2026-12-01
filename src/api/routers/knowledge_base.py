@@ -4,6 +4,7 @@ from typing import List, Optional, Any, Dict
 import shutil
 import os
 import re
+import time
 from datetime import datetime
 from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field, field_validator
@@ -39,6 +40,37 @@ def _try_celery_delay(doc_id: int):
         return future.result(timeout=5)
     finally:
         pool.shutdown(wait=False)
+
+
+_WORKER_PROBE = {"at": 0.0, "online": None}
+_WORKER_PROBE_TTL_SECONDS = 10.0
+
+
+def _worker_online() -> bool:
+    """队列有没有消费者。
+
+    2026-12-01 现场问题：broker 可达但没有 Worker 时，`delay()` 依然成功入队，
+    于是文档永久停在"待处理 0%"且没有任何错误。投递成功只说明消息进了队列，
+    不说明会有人消费——这里先用 Celery 的 ping 判断在线 Worker，没有就交给
+    后台线程同步处理，避免"看起来派发成功、实际永不执行"。
+
+    结果按 TTL 缓存：每次上传都 ping 一次会让接口多等约 1 秒。
+    """
+    now = time.monotonic()
+    cached = _WORKER_PROBE["online"]
+    if cached is not None and now - _WORKER_PROBE["at"] < _WORKER_PROBE_TTL_SECONDS:
+        return cached
+    try:
+        from src.worker.celery_app import celery_app
+        online = bool(celery_app.control.ping(timeout=1.0))
+    except Exception as exc:  # broker 不可达时走原有异常降级分支
+        logger.warning(f"无法确认 Celery Worker 是否在线：{exc}")
+        raise
+    _WORKER_PROBE["at"] = now
+    _WORKER_PROBE["online"] = online
+    if not online:
+        logger.warning("Celery 队列没有在线 Worker，改为后台线程处理，避免任务永久堆积")
+    return online
 
 # --- Pydantic Models ---
 
@@ -131,6 +163,12 @@ def _is_local_document(doc, db):
 def _dispatch_document(doc, db, background_tasks):
     if _is_local_document(doc, db):
         # 不派给可能尚未加载本地模式代码的在线 worker。
+        doc.celery_task_id = None
+        db.commit()
+        background_tasks.add_task(process_document, doc.id)
+        return None
+    if not _worker_online():
+        # 消息投递成功不等于会有人消费：没有 Worker 时同步落到后台线程。
         doc.celery_task_id = None
         db.commit()
         background_tasks.add_task(process_document, doc.id)

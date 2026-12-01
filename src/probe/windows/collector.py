@@ -1,12 +1,14 @@
 """Fixed, read-only Windows observation operations."""
 from __future__ import annotations
 
+import csv
 import fnmatch
 import glob
 import hashlib
 import os
 import platform
 import socket
+import subprocess
 import time
 import json
 from datetime import datetime, timedelta, timezone
@@ -31,6 +33,45 @@ def _safe_dt(value: Any) -> str | None:
             value = value.astimezone()
         return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
     return None
+
+
+def _parse_size(text: str) -> int | None:
+    """把 tasklist 的 "12,345 K" 变成字节数；解析不了就返回 None，不猜 0。"""
+    raw = (text or "").strip().replace(",", "").replace("\u00a0", "")
+    if not raw or not raw.split()[0].isdigit():
+        return None
+    unit = raw.split()[-1].upper()
+    scale = {"K": 1024, "M": 1024 ** 2, "G": 1024 ** 3}.get(unit, 1)
+    return int(raw.split()[0]) * scale
+
+
+def _tasklist_rows() -> dict[int, tuple[str, int | None]]:
+    """一次枚举全部进程的 PID/名称/工作集。
+
+    `psutil.Process(pid).memory_info()` 在低权限服务账户下每个进程约 5 ms，
+    330 个进程累计 1.6 s，是 probe_process_snapshot 秒级耗时的来源。tasklist
+    由系统一次返回同样信息，实测约 0.5 s 且与进程数关系不大。失败时返回空字典，
+    调用方回落到逐进程读取，行为与旧版一致。
+    """
+    if os.name != "nt":
+        return {}
+    try:
+        completed = subprocess.run(["tasklist", "/fo", "csv", "/nh"], capture_output=True,
+                                   text=True, timeout=20, errors="replace")
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if completed.returncode != 0:
+        return {}
+    rows: dict[int, tuple[str, int | None]] = {}
+    for record in csv.reader(completed.stdout.splitlines()):
+        if len(record) < 5:
+            continue
+        try:
+            pid = int(record[1])
+        except (TypeError, ValueError):
+            continue
+        rows[pid] = (record[0], _parse_size(record[4]))
+    return rows
 
 
 class WindowsCollector:
@@ -143,10 +184,13 @@ class WindowsCollector:
                 'coverage': 'container_main_process_only'})
         allowed = set(self.config.service(name).process_names) if name else None
         identity = self.config.service(name).process_args if name else ()
+        # 一次 tasklist 拿全量 PID/名称/工作集；逐进程 memory_info() 在低权限服务账户下
+        # 每个约 5 ms，330 个进程要 1.6 s，是 process 快照秒级耗时的主因。
+        bulk = _tasklist_rows()
         rows = []
         sampled = []
         inspected = skipped = 0
-        for proc in psutil.process_iter(["pid", "name", "memory_info"]):
+        for proc in psutil.process_iter(["pid", "name"]):
             inspected += 1
             try:
                 pname = proc.info.get("name") or ""
@@ -160,36 +204,73 @@ class WindowsCollector:
                     if not any(tuple(argv[i:i + len(identity)]) == identity
                                for i in range(len(argv) - len(identity) + 1)):
                         continue
-                mem = proc.info.get("memory_info")
-                row = {"pid": proc.info.get("pid"), "name": pname, "cpu_percent": None,
-                       "memory_bytes": getattr(mem, "rss", None)}
+                pid = proc.info.get("pid")
+                memory_bytes = bulk.get(pid, (None, None))[1]
+                if memory_bytes is None:
+                    # 批量来源缺该进程（刚启动或 tasklist 不可用）时，才退回逐进程读取。
+                    try:
+                        info = proc.memory_info()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        memory_bytes = None
+                    else:
+                        memory_bytes = getattr(info, "rss", None)
+                row = {"pid": pid, "name": pname, "cpu_percent": None,
+                       "memory_bytes": memory_bytes}
                 if os.name == 'nt' and row['pid'] == 0:
                     row['cpu_role'] = 'idle_time_not_workload'
                 rows.append(row)
-                try:
-                    # Each worker is fresh; the first nonblocking CPU read is not a measurement.
-                    proc.cpu_percent(interval=None)
-                    sampled.append((proc, row))
-                except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
-                    row['cpu_error'] = type(exc).__name__
+                sampled.append((proc, row))
             except (psutil.NoSuchProcess, psutil.AccessDenied):
                 skipped += 1
-        if sampled:
-            time.sleep(0.1)
+        # 逐进程 CPU 没有批量接口（Windows 只能 OpenProcess 后读 GetProcessTimes，
+        # 而 ctypes 在冻结运行时缺 libffi 不可用），因此只在调用方明确按 CPU 排序时才付
+        # 这个代价；按内存排序时如实标记 cpu_sampled=false，不把未采样记成不可用。
+        # 采样时把两次读取放进同一个 oneshot 上下文，每进程只开一次句柄：低权限服务
+        # 账户下 OpenProcess 本身约 5 ms，两次读取各开一次会把 CPU 快照拖到 3 秒以上。
+        if sort_by == 'cpu':
+            contexts = []
             for proc, row in sampled:
+                opener = getattr(proc, 'oneshot', None)
+                holder = opener() if callable(opener) else None
+                if holder is not None:
+                    try:
+                        holder.__enter__()
+                    except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
+                        row['cpu_error'] = type(exc).__name__
+                        continue
+                contexts.append((proc, row, holder))
                 try:
-                    row['cpu_percent'] = proc.cpu_percent(interval=None)
+                    # 首次非阻塞读只是基线，不是测量值。
+                    proc.cpu_percent(interval=None)
                 except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
                     row['cpu_error'] = type(exc).__name__
+            try:
+                time.sleep(0.1)
+                for proc, row, _holder in contexts:
+                    if 'cpu_error' in row:
+                        continue
+                    try:
+                        row['cpu_percent'] = proc.cpu_percent(interval=None)
+                    except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
+                        row['cpu_error'] = type(exc).__name__
+            finally:
+                for _proc, _row, holder in contexts:
+                    if holder is None:
+                        continue
+                    try:
+                        holder.__exit__(None, None, None)
+                    except Exception:  # noqa: BLE001 - 关闭句柄失败不影响已采到的读数
+                        pass
         key = 'memory_bytes' if sort_by == 'memory' else 'cpu_percent'
         rows.sort(key=lambda row: (row[key] is not None, row[key] or 0), reverse=True)
         return self._evidence("processes", {"service": name, "processes": rows[:MAX_PROCESS_ROWS],
             'sort_by': sort_by, 'selection': 'top_accessible_processes',
             'inspected_count': inspected, 'matched_count': len(rows), 'skipped_count': skipped,
             'memory_unavailable_count': sum(row['memory_bytes'] is None for row in rows),
-            'cpu_unavailable_count': sum(row['cpu_percent'] is None for row in rows),
+            'cpu_unavailable_count': sum('cpu_error' in row for row in rows),
+            'cpu_sampled': sort_by == 'cpu',
             'memory_basis': 'working_set_rss_bytes_not_unique_or_total_host_memory',
-            "cpu_sample_interval_seconds": 0.1 if sampled else None,
+            "cpu_sample_interval_seconds": 0.1 if sort_by == 'cpu' else None,
             "cpu_percent_basis": "100_per_logical_core"}, truncated=len(rows) > MAX_PROCESS_ROWS)
 
     def ports(self, *, limit: int = MAX_PORT_ROWS, local_port: int | None = None,

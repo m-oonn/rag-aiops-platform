@@ -32,7 +32,7 @@ docker 引擎已启动、演示栈 7 个服务在线的本机上完成，用 pla
 
 ## 二、性能类
 
-### P1（重要）`probe_process_snapshot` 单次 5.1 秒，根因是采集子进程冷启动
+### P1（重要）`probe_process_snapshot` 单次 5.1 秒
 
 诊断里 10 次工具调用的耗时：
 
@@ -46,26 +46,72 @@ docker 引擎已启动、演示栈 7 个服务在线的本机上完成，用 pla
 | `probe_port_snapshot` (8369) | 1020 ms |
 | `probe_list_evidence` | 64 ms |
 
-先排除「psutil 枚举慢」这个直觉：本机实测 `psutil.process_iter(["pid","name","memory_info"])`
-走完 44 个进程只要 **5.6 ms**，再补一轮 `cpu_percent(interval=None)` 预热 **4.3 ms**。
+> 归因在 2026-12-01 当天被实测推翻并更正了两次，下面保留完整链路，因为
+> 前两次结论都是错的、且都「看起来很有道理」。最终结论见本节末尾的**根因**。
 
-真正的时间花在 `src/probe/windows/worker.py:16-51` 的 `collect_isolated()`：
-每次采集都用 `asyncio.create_subprocess_exec` 新起一个 Python 子进程跑
-`-m src.probe.windows.worker`（`worker.py:25-30`，`creationflags=0x08000000`）。
-本机实测该 venv 的冷启动开销：裸 `python -c "pass"` **37 ms**，
-`python -c "import psutil"` **119 ms**。子进程冷启动 + 模块导入 + 采集 + JSON 序列化
-（外加 `collector.py:178` 的 `time.sleep(0.1)` 与 CPU 二次采样）合起来构成这 5 秒。
+**第一版归因（错）**：以为是 psutil 枚举慢。本机 `psutil.process_iter(["pid","name","memory_info"])`
+走完 44 个进程只要 5.6 ms，直接否掉。
 
-**结论**：这是「一次性采集进程」隔离设计的固定代价，不是 psutil 的调用开销。
-要优化只有两条路——把进程快照改成常驻采集器，或接受隔离成本、把 5 秒写进
-单场耗时预算。两条都涉及隔离模型，不在本轮擅自改动范围内。
+**第二版归因（错）**：以为是一次性子进程的冷启动代价——`collect_isolated()`
+每次都用 `asyncio.create_subprocess_exec` 起一个新 Python 跑
+`-m src.probe.windows.worker`，而 venv 里裸 `python -c "pass"` 37 ms、
+`import psutil` 119 ms，看起来「冷启动 + 导入 + 采集」能凑出几秒。
+**但这个推断从未被单独验证过。** 实测 `collect_isolated` 本身：
+`processes` 302/269/283 ms、`inventory` 223/283/262 ms、`ports` 158 ms；
+进程内直接调 `WindowsCollector.collect()`：`processes` 111 ms、`ports` 6 ms。
+**离 5 秒差一个数量级，第二版归因就此作废。**
+
+**真根因**：采集跑在 `NT AUTHORITY\LocalService` 账户下，而 `psutil.Process(pid).memory_info()`
+（内部 `OpenProcess` + `GetProcessMemoryInfo`）在这个低权限账户上对每个进程固定要
+**约 5 ms**，机器上 330 个进程累计 **1.6 秒**；随后无条件再做一轮 CPU 采样
+（`cpu_percent` 同样是每次 `OpenProcess`，约 5 ms/pid）再叠 **1.6 秒**，加上枚举与
+序列化凑成 5 秒。证据是往部署版 collector 注入探针后按服务账户实测：
+
+| 观测项 | 结果 |
+| --- | --- |
+| `pids()` / `iter(["pid","name"])` | 0.1 ms / 2.3 ms（**快**） |
+| `iter(["pid","name","memory_info"])` | **1608.8 ms** / 326 个 |
+| `iter(["pid","name"]) + cpu_percent` | **1632.4 ms** / 326 个 |
+| 逐进程 `memory_info` | **4.85 ms/pid**（p50 4.9、p90 5.78、max 9.85） |
+| 逐进程 `cpu_percent` | **4.96 ms/pid** |
+| `status_counts` | `{"gone": 1, "ok": 330}` —— **没有 AccessDenied** |
+| `tasklist /fo csv /nh` | 492.8 ms，330 行 |
+
+同一份代码、同一个冻结运行时，用当前登录账户（High 完整性）跑只要
+`processes 111 ms`。**所以不是「慢代码」，是「低权限账户下每次 `OpenProcess` 都贵一个数量级」。**
+
+`ctypes` 直调 `NtQuerySystemInformation` 一次拿全量的绕法也堵死了：冻结运行时
+`import ctypes` 报 `ImportError: DLL load failed while importing _ctypes`（缺 libffi），
+而 `python313.zip` 里没有 `src`/`probe` 模块、`site-packages` 只有 psutil/websockets/win32。
+
+**修法**（`src/probe/windows/collector.py`）：
+1. 内存改用批量来源 `tasklist /fo csv /nh`（一次进程调用拿全部 PID + 工作集，492 ms），
+   只有批量缺这个 PID 时才回落 `proc.memory_info()`；解析失败按「未知」处理，不猜 0。
+2. **CPU 采样只在 `sort_by == 'cpu'` 时才做**，按内存排序直接跳过那 0.1 秒等待与整轮
+   `cpu_percent`；未采样时 payload 如实写 `cpu_sampled=false`、`cpu_sample_interval_seconds=null`，
+   而不是把「没采」记成「不可用」。
+3. 采样时把两次读取放进同一个 `proc.oneshot()` 上下文，每个进程只开一次句柄。
+
+**效果**（部署到 `C:\ProgramData\RagAIOpsProbe\runtime-ee3ba8ec1956` 后经网关实测）：
+
+| 场景 | 改造前 | 改造后 |
+| --- | --- | --- |
+| `probe_process_snapshot {"sort_by":"memory"}` | 4889 ms | **499 ms** |
+| `probe_process_snapshot {"sort_by":"cpu"}` | 4923 ms | **2226 ms** |
+| `probe_resource_snapshot` | 1176 ms | **123 ms** |
+
+按 CPU 排序仍要 2.2 秒，因为逐进程 CPU 没有批量接口（每次都要 `OpenProcess`），
+这是低权限账户下的硬成本；诊断主链路默认按内存排序，走的是 0.5 秒那条路。
 
 ### P2 其余诊断工具普遍 1–2.6 秒
 
 `probe_inventory` 1.2 s、`probe_resource_snapshot` 1.18 s、两个
-`probe_port_snapshot` 各约 1.1 s、`retrieve_experience` 2.6 s。它们与 P1 同源
-（同一个 worker 子进程机制），所以「一次诊断 86 秒里有近 10 秒是采集固定开销」。
-`probe_list_evidence` 只用 64 ms，说明不是所有工具都走这条重路径。
+`probe_port_snapshot` 各约 1.1 s、`retrieve_experience` 2.6 s。**这一批与 P1 不同源**：
+它们的慢确实来自「每次采集起一个子进程」——冻结运行时启动 + 导入 `src.probe.windows.collector`
+约 720 ms（`python -X importtime` 里 `urllib.request` 238 ms、`http.client` 134 ms、
+`config` 137 ms）。把采集进程改成常驻复用后，网关实测 `probe_inventory`
+从 1021–1216 ms 降到 **72/5/31 ms**、`probe_port_snapshot` 降到 **25/8 ms**；
+`probe_resource_snapshot` 降到 123 ms。`probe_list_evidence` 本来只用 64 ms，不受影响。
 
 ### P3（正面基线）前端与接口都不慢
 
@@ -260,34 +306,58 @@ docker 引擎已启动、演示栈 7 个服务在线的本机上完成，用 pla
 内存压力与 F3 的 Milvus querynode 反复 task stale **可能同源，但我没有证实因果**，
 所以只并列陈述，不做结论。
 
-## 六、处置建议
+## 六、处置建议与修复状态
 
-| 编号 | 类别 | 是否建议本轮修 | 理由 |
+2026-12-01 当天按「先定根因、再系统化改」的方式把下面这些全部改完了，
+状态列是改动后的真实情况，不是计划。
+
+| 编号 | 类别 | 状态 | 改了什么 |
 | --- | --- | --- | --- |
-| P1 / P2 | 性能 | 否 | 优化要动采集隔离模型，属架构决策 |
-| P4 | 性能 | **是** | 一行 `interval` 就能修，与 `Tasks.vue` 同型 |
-| F1 | 功能 | **是** | 补 worker 到 `SERVICES`，并给 `_dispatch_document` 加投递后兜底 |
-| F2 | 功能 | 部分 | 功能本身是关闭的，只改勾选时的提示文案 |
-| F3 | 功能 | **是（代码层）** | 健康检查应验证 collection 可加载，否则假绿 |
-| F4 | 功能 | **是** | 未配工具走正常分支 + 文案本地化 |
-| F5 | 接口 | 否 | 前端不受影响，属调用方约定问题 |
-| F6 | 功能 | 是 | 修 `docker_ok()` 判定 |
-| U1 | 界面 | **是** | `action` 文案带上对象即可 |
-| U2 / U3 / U4 | 界面 | 是 | 加载态短路、空态分流、字段对齐，都是小改 |
-| U5 | 界面 | 否 | 仅热区偏小 |
-| U6 | 界面 | **是** | 后端返回中文 detail，或前端按 code 本地化 |
-| E1 | 环境 | 否 | 需要清理宿主机内存或给容器限额 |
+| P1 | 性能 | **已修** | 内存改走 `tasklist` 批量来源；CPU 采样只在按 CPU 排序时做，并合并进一次 `oneshot`。网关实测 4889 → **499 ms** |
+| P2 | 性能 | **已修** | 采集子进程改常驻复用（`worker.py` 新增 `--serve` 模式与进程池）。`probe_inventory` 1021–1216 → **5–72 ms**，`probe_port_snapshot` → **8–25 ms** |
+| P4 | 性能 | **已修** | `Evaluation.vue` 的 `useLoad` 补 `{ interval: 15000 }`，与 `Tasks.vue` 同型 |
+| F1 | 功能 | **已修** | `launch_demo.py` 的 `SERVICES` 补 worker（端口 0 = 按 PID 判活，`--pool=solo`）；`_dispatch_document` 在无在线 Worker 时改走后台线程，不再永久堆积 |
+| F2 | 功能 | **已修** | `/health/dependencies` 新增 `capabilities`（含 `terminal.enabled` 与原因），诊断页据此禁用勾选并显示「受控终端未启用（TERMCP_ENABLED=false）」 |
+| F3 | 功能 | **已修** | `_check_milvus()` 改为验证 collection 真能 load（独立 alias，不干扰业务连接），不可加载返回 `degraded` 并说明已降级到本地向量库 |
+| F4 | 功能 | **已修** | 新增 `degradationText()` 把 `llm_fallback`/`tools_unavailable`/`tools_partial` 译成中文，未知码原样透出 |
+| F5 | 接口 | **已修** | 新增 `src/api/routing.py::add_slash_aliases`，按「路径 + 方法」成对补齐另一种斜杠形态（`include_in_schema=False`），带/不带斜杠都 200 且保留 `Authorization` |
+| F6 | 功能 | **已修** | `docker_probe()` 区分 `ok`/`denied`/`down`/`missing`；权限不足时明确说「无权访问命名管道」，不再谎报「引擎未运行」 |
+| U1 | 界面 | **已修** | 五个共用文案的原因码改为 `针对{target}：…`，`target` 优先用登记对象名，回落 scope 描述。页面实测两条建议已分别写「本机端口 8370」「本机端口 8369」 |
+| U2 | 界面 | **已修** | `/platform` 新增 `loading && !health && !dependencies && !queues` 分支，加载中不再显示「未知」 |
+| U3 | 界面 | **已修** | 空态按有无搜索词分流：「还没有知识库」vs「没有匹配的知识库」，「清除搜索」只在前者之外的场景出现 |
+| U4 | 界面 | **已修** | `Chat.vue` 新增 `assistantLabel(message)`，气泡读消息所属会话的助手，不再跟随表单当前值 |
+| U5 | 界面 | 未改 | 仅热区偏小，非阻断；整格可点需要改表格组件，收益不足 |
+| U6 | 界面 | **已修** | `auth.py` 的 `Incorrect email or password` → 「用户名或密码不正确」，`Inactive user` → 「账号已停用」 |
+| E1 | 环境 | 未改 | 宿主机内存 94%，属机器状态，需清理或给容器限额 |
+
+配套的零成本回归：`tests/test_capability_health.py`（10 项，F1/F3/F6 + capabilities）、
+`tests/test_route_slash_aliases.py`（5 项，F5，含「同一路径 GET 与 POST 各自补别名」）、
+`tests/test_ui_state_copy.py`（6 项，U1–U4/U6）、
+`tests/test_windows_probe_collector.py` 新增 4 项（P1/P2 的批量取数与 CPU 采样门控）。
 
 ## 七、本轮的验证边界
 
 - 只用了普通用户 `acpverify`（`role=user`），所以**管理员专属页面与接口未验证**
   （`/users`、`/api/v1/monitor/watch/*`）。这是设计上的正确拦截，不算缺陷。
 - 评测只跑了一次 10 样本任务，**样本量不足以下「评测质量稳定」的结论**。
-- 诊断只跑了 1 次真实场（86 秒），**没有做多场稳定性统计**；P1 的 5.1 秒是单次观测值
-  加本机子进程冷启动实测，不是分布。
+- 诊断跑了 2 次真实场（86 秒 / 68 秒），**没有做多场稳定性统计**。
 - 四组对照实验仍未启动：需要用户对「历史 ReadTimeout 例外」与「新一轮 smoke review」
   书面授权，属付费前置门。
 - 截图证据在 `docs/assets/ui-walkthrough-20261201/`，共 20 张，与下文小节一一对应。
+- **探针修复只部署在本机 runtime**（`C:\ProgramData\RagAIOpsProbe\runtime-ee3ba8ec1956`），
+  仓库里的 `collector.py`/`worker.py` 是同一份实现，但其他机器需要重新
+  `windows_probe.py install/upgrade` 才会生效；本机 `upgrade` 因当前账户权限不足
+  （`OpenService 拒绝访问`）走的是手工覆盖 + 重启服务。
+- **部署目录里的探针代码本身是旧版**：`app/src/probe/windows/collector.py` 时间戳
+  2026-11-13、21313 字节，比仓库版（2026-12-01、30105 字节）少了 Docker 只读采集
+  （`docker_readonly.state`）、Spring 只读采集（`spring_readonly`）、
+  `text_logs(contains=...)`、`static_resources`/`expected_static_mounts`、
+  `dependency_details` 等能力；`config.py` 也是 11-03 的旧版（9290 vs 15430 字节）。
+  本轮的 5 秒修复是**在旧版上手工打补丁**验证的，原文件备份在
+  `app/src/probe/windows/collector.py.orig-acp`。要在本机拿到与仓库一致的完整能力，
+  需要以管理员身份跑一次 `python scripts/windows_probe.py upgrade`，本轮未做。
+
+
 
 ## 附：截图索引
 
@@ -315,3 +385,4 @@ docker 引擎已启动、演示栈 7 个服务在线的本机上完成，用 pla
 | `ui-20-mobile-report.png` | 移动端诊断报告 |
 | `ui-21-login.png` | 登录页 |
 | `ui-21-login-error.png` | 登录失败提示（U6） |
+| `ui-22-chat-fixed.png` | 修复后 `/chat` 助手署名不再随下拉变化（U4） |

@@ -27,7 +27,7 @@ from src.probe.protocol import PROTOCOL_VERSION, RequestIdTracker, hello
 from src.probe.windows.collector import WindowsCollector
 from src.probe.windows.config import DEFAULT_CONFIG_DIR, ProbeConfigError, load_config
 from src.probe.windows.service import ProbeService
-from src.probe.windows.worker import collect_isolated
+from src.probe.windows.worker import close_collector, collect_isolated
 
 logger = logging.getLogger(__name__)
 
@@ -223,54 +223,58 @@ async def run_probe(should_stop: Callable[[], bool] | None = None) -> None:
     if cfg.gateway_url.startswith("wss://"):
         ssl_context = ssl.create_default_context(cafile=str(cfg.tls_ca_file) if cfg.tls_ca_file else None)
     delay = 1
-    while not should_stop():
-        try:
-            async with websockets.connect(cfg.gateway_url, additional_headers={"Authorization": f"Bearer {token}"}, ssl=ssl_context, open_timeout=5, close_timeout=2) as ws:
-                await ws.send(json.dumps(hello(target_id=cfg.target_id, hostname=socket.gethostname())))
-                ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
-                if (not isinstance(ack, dict) or ack.get("type") != "hello.ack"
-                        or ack.get("protocol") != PROTOCOL_VERSION or ack.get("target_id") != cfg.target_id):
-                    raise ValueError("invalid Probe gateway acknowledgement")
-                delay = 1
-                request_ids = RequestIdTracker()
-                next_baseline = 0.0
-                while not should_stop():
-                    now = asyncio.get_running_loop().time()
-                    if now >= next_baseline:
+    try:
+        while not should_stop():
+            try:
+                async with websockets.connect(cfg.gateway_url, additional_headers={"Authorization": f"Bearer {token}"}, ssl=ssl_context, open_timeout=5, close_timeout=2) as ws:
+                    await ws.send(json.dumps(hello(target_id=cfg.target_id, hostname=socket.gethostname())))
+                    ack = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
+                    if (not isinstance(ack, dict) or ack.get("type") != "hello.ack"
+                            or ack.get("protocol") != PROTOCOL_VERSION or ack.get("target_id") != cfg.target_id):
+                        raise ValueError("invalid Probe gateway acknowledgement")
+                    delay = 1
+                    request_ids = RequestIdTracker()
+                    next_baseline = 0.0
+                    while not should_stop():
+                        now = asyncio.get_running_loop().time()
+                        if now >= next_baseline:
+                            try:
+                                baseline = await collect_isolated(config_path(), "baseline", {}, should_stop)
+                            except Exception as exc:
+                                if should_stop():
+                                    return
+                                logger.warning("Probe baseline collection failed (%s)", type(exc).__name__)
+                            else:
+                                await ws.send(json.dumps({"type": "event", "method": "baseline.report", "params": baseline}))
+                            next_baseline = asyncio.get_running_loop().time() + cfg.baseline_interval_seconds
+                        timeout = max(0.1, min(5.0, next_baseline - now))
                         try:
-                            baseline = await collect_isolated(config_path(), "baseline", {}, should_stop)
-                        except Exception as exc:
+                            message = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
+                        except asyncio.TimeoutError:
                             if should_stop():
                                 return
-                            logger.warning("Probe baseline collection failed (%s)", type(exc).__name__)
-                        else:
-                            await ws.send(json.dumps({"type": "event", "method": "baseline.report", "params": baseline}))
-                        next_baseline = asyncio.get_running_loop().time() + cfg.baseline_interval_seconds
-                    timeout = max(0.1, min(5.0, next_baseline - now))
-                    try:
-                        message = json.loads(await asyncio.wait_for(ws.recv(), timeout=timeout))
-                    except asyncio.TimeoutError:
-                        if should_stop():
-                            return
-                        continue
-                    if not isinstance(message, dict) or "id" not in message:
-                        continue
-                    try:
-                        request_id, operation, params = __import__("src.probe.protocol", fromlist=["validate_request"]).validate_request(message)
-                        if not request_ids.remember(request_id):
-                            await ws.send(json.dumps({"id": request_id, "error": {
-                                "code": "duplicate_request_id",
-                                "message": "request id has already been processed",
-                            }}))
                             continue
-                        result = await collect_isolated(config_path(), operation, params, should_stop)
-                        await ws.send(json.dumps({"id": request_id, "result": result}, ensure_ascii=False, default=str))
-                    except Exception as exc:
-                        await ws.send(json.dumps({"id": message.get("id"), "error": {"code": "collector_error", "message": str(exc)[:200]}}))
-        except Exception:
-            if await _sleep_with_stop(delay, should_stop):
-                return
-            delay = min(delay * 2, 60)
+                        if not isinstance(message, dict) or "id" not in message:
+                            continue
+                        try:
+                            request_id, operation, params = __import__("src.probe.protocol", fromlist=["validate_request"]).validate_request(message)
+                            if not request_ids.remember(request_id):
+                                await ws.send(json.dumps({"id": request_id, "error": {
+                                    "code": "duplicate_request_id",
+                                    "message": "request id has already been processed",
+                                }}))
+                                continue
+                            result = await collect_isolated(config_path(), operation, params, should_stop)
+                            await ws.send(json.dumps({"id": request_id, "result": result}, ensure_ascii=False, default=str))
+                        except Exception as exc:
+                            await ws.send(json.dumps({"id": message.get("id"), "error": {"code": "collector_error", "message": str(exc)[:200]}}))
+            except Exception:
+                if await _sleep_with_stop(delay, should_stop):
+                    return
+                delay = min(delay * 2, 60)
+    finally:
+        # Leave no warmed collector process behind when the gateway link ends.
+        await close_collector()
 
 
 def main(argv: list[str] | None = None) -> int:

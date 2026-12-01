@@ -141,8 +141,8 @@ async function remove(row) {
       :error="error"
       :empty="!filtered.length && !loading"
       @retry="refresh()"
-      ><span>没有匹配的知识库</span
-      ><button class="text-button" @click="filter = ''">
+      ><span>{{ filter ? '没有匹配的知识库' : '还没有知识库' }}</span
+      ><button v-if="filter" class="text-button" @click="filter = ''">
         清除搜索
       </button></Feedback
     ><DataTable v-if="filtered.length" :rows="filtered" :columns="columns"

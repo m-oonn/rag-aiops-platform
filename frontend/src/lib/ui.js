@@ -109,6 +109,16 @@ export const runStatus = (value) =>
 export const evalStatus = (value) =>
   ({ 0: "待处理", 1: "执行中", 2: "已完成", 3: "失败", 4: "待评测" })[value] ||
   "未知";
+// 智能体执行降级原因。后端返回的是机器码（llm_fallback / tools_unavailable /
+// tools_partial），直接渲染等于把枚举抛给用户看（2026-12-01 现场问题）。
+export const degradationText = (value) =>
+  ({
+    llm_fallback: "模型服务暂不可用，本次回答未经过工具调用。",
+    tools_unavailable: "该智能体还没有配置任何工具，本次只用模型自身知识作答。",
+    tools_partial: "部分工具调用失败，回答可能不完整。",
+  })[value] ||
+  value ||
+  "";
 export const tone = (value) =>
   ["ok", "completed", "SUCCESS", 2, "supported", "confirmed_cause"].includes(
     value,

@@ -2,6 +2,24 @@
 import json
 
 
+def _describe_scope(scope):
+    """把 finding 的作用域说成人能读懂的对象名。
+
+    现场问题（2026-12-01）：诊断报告里两条建议正文一模一样，只有折叠后的
+    scope 不同（端口 8370 与 8369），看起来像重复条目。根因是五个原因码共用
+    同一句不带对象的 `action` 文案。建议文本必须点名对象，否则用户没法照着做。
+    """
+    if not scope:
+        return '该对象'
+    if set(scope) == {'dependency'}:
+        return f'依赖 {scope["dependency"]}'
+    if set(scope) == {'service'}:
+        return f'服务 {scope["service"]}'
+    if set(scope) == {'local_port'}:
+        return f'本机端口 {scope["local_port"]}'
+    return '该对象'
+
+
 def _configured_object(scope, resolution, records, target_id):
     if (resolution or {}).get('status') != 'resolved':
         return json.dumps(scope, sort_keys=True)
@@ -65,7 +83,14 @@ def manual_recommendations(findings, *, resolution=None, records=None):
             verification = '处理后重新请求同一接口，核对HTTP状态、响应内容及应用日志；涉及依赖时同时独立探测依赖。'
         elif code in {'dependency_tcp_failed', 'service_not_running', 'configured_process_not_observed',
                       'port_not_listening', 'expected_port_not_listening'}:
-            action = '结合本轮连接、监听、进程及允许日志的结果，确认预期服务应运行后，由人按既有启动方式恢复服务或修正已确认的配置。'
+            # 每条建议必须点名对象，否则同一原因的多个对象在报告里长得一模一样。
+            # 用「业务对象」而不是原始 scope 命名：既能让端口/依赖/服务三种 scope
+            # 指向同一个服务时仍合成一条（保持原有合并口径），又不至于让两条
+            # 不同端口的建议正文完全重复。
+            obj = _configured_object(finding['scope'], resolution, records, finding.get('target_id'))
+            target = f'服务 {obj[1]}' if isinstance(obj, tuple) else _describe_scope(finding['scope'])
+            action = (f'针对{target}：结合本轮连接、监听、进程及允许日志的结果，'
+                      '确认预期服务应运行后，由人按既有启动方式恢复服务或修正已确认的配置。')
             prerequisite = '使用本轮已取得的对象映射和现场结果；操作前复核状态是否变化并保存日志。缺少的映射仍须核实；连接失败或未发现进程不能说明退出原因。'
             verification = '处理后重新检查同一对象的进程与监听，复测连接及健康接口，再检查入口业务是否恢复。'
         elif code == 'port_owner_mismatch':

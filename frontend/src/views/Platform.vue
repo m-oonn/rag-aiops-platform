@@ -81,7 +81,10 @@ function setTab(value) {
         <Icon name="refresh" :size="16" />刷新
       </button></PageHeader
     ><Feedback
-      v-if="error && !health && !dependencies && !queues"
+      v-if="loading && !health && !dependencies && !queues"
+      :loading="true"
+    /><Feedback
+      v-else-if="error && !health && !dependencies && !queues"
       :error="error"
       @retry="refresh()"
     /><template v-else

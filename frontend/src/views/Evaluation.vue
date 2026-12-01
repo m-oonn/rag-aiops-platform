@@ -71,6 +71,8 @@ watch(createOpen, (open) => {
   }
 });
 
+// 评测是后台任务，创建后要等执行完才有结果。这里必须轮询，否则用户看到的是
+// 一张永远停在「0 / 10」的表格，只能自己刷新才知道跑完了（2026-12-01 现场问题）。
 const { loading, error, refresh } = useLoad(async () => {
   const result = await Promise.allSettled([
     request("/evaluations/tasks"),
@@ -79,7 +81,7 @@ const { loading, error, refresh } = useLoad(async () => {
   if (result[0].status === "rejected") throw result[0].reason;
   rows.value = result[0].value;
   kbs.value = result[1].status === "fulfilled" ? result[1].value : [];
-});
+}, { interval: 15000 });
 
 function newTask() {
   task.value = null;

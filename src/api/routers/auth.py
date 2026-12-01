@@ -76,9 +76,9 @@ def login_access_token(
 ) -> Any:
     user = db.query(User).filter(User.username == form_data.username).first()
     if not user or not verify_password(form_data.password, user.password_hash):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect email or password")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用户名或密码不正确")
     elif not user.is_active:
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Inactive user")
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="账号已停用")
     
     # 首个管理员的引导口：把用户名写进 ADMIN_USERNAMES，登录即提为 admin。
     # 配置驱动、幂等，不依赖"默认管理员账号"，避免默认口令留在部署里。

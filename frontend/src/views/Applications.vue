@@ -2,7 +2,7 @@
 import { computed, reactive, ref } from "vue";
 import { request } from "../lib/api";
 import { applicationBody, assistantConfig } from "../lib/applications";
-import { confirmAction, fail, notify, useLoad, dateTime } from "../lib/ui";
+import { confirmAction, fail, notify, useLoad, dateTime, degradationText } from "../lib/ui";
 import PageHeader from "../components/PageHeader.vue";
 import Feedback from "../components/Feedback.vue";
 import DataTable from "../components/DataTable.vue";
@@ -630,7 +630,7 @@ async function restoreVersion(version) {
             ><code>{{ JSON.stringify(tool.args) }}</code>
           </div>
           <div v-if="result.degradation" class="inline-feedback">
-            {{ result.degradation }}
+            {{ degradationText(result.degradation) }}
           </div>
         </section></template
       ><template v-else

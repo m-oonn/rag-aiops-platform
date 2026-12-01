@@ -233,13 +233,14 @@ def test_configured_process_identity_excludes_other_python_and_counts_denied(tmp
         'process_names = ["python.exe"]\nprocess_args = ["--mode-file", "downstream.mode"]'), encoding='utf-8')
     cfg = load_config(path)
     def process(pid, args):
-        return SimpleNamespace(info={'pid': pid, 'name': 'python.exe',
-            'memory_info': SimpleNamespace(rss=100)}, cmdline=Mock(return_value=args),
-            cpu_percent=Mock(return_value=1))
+        return SimpleNamespace(info={'pid': pid, 'name': 'python.exe'},
+            cmdline=Mock(return_value=args), cpu_percent=Mock(return_value=1),
+            memory_info=Mock(return_value=SimpleNamespace(rss=100)))
     right = process(11, ['python.exe', 'app.py', '--mode-file', 'downstream.mode'])
     wrong = process(12, ['python.exe', 'app.py', '--mode-file', 'app.mode', 'downstream.mode'])
     denied = process(13, [])
     denied.cmdline.side_effect = module.psutil.AccessDenied(13)
+    monkeypatch.setattr(module, '_tasklist_rows', lambda: {})
     monkeypatch.setattr(module.psutil, 'process_iter', lambda attrs: iter([right, wrong, denied]))
     monkeypatch.setattr(module.time, 'sleep', lambda _: None)
     result = WindowsCollector(cfg).processes('orders')
@@ -254,21 +255,44 @@ def test_process_cpu_is_sampled_twice_with_one_shared_interval(tmp_path, monkeyp
     from src.probe.windows import collector as module
     cfg, _ = _config(tmp_path)
     samples = []
-    first = SimpleNamespace(info={'pid': 101, 'name': 'orders.exe', 'cpu_percent': 0,
-                                  'memory_info': SimpleNamespace(rss=8192)})
-    second = SimpleNamespace(info={'pid': 102, 'name': 'orders.exe', 'cpu_percent': 0,
-                                   'memory_info': SimpleNamespace(rss=4096)})
+    first = SimpleNamespace(info={'pid': 101, 'name': 'orders.exe'},
+                            memory_info=Mock(return_value=SimpleNamespace(rss=8192)))
+    second = SimpleNamespace(info={'pid': 102, 'name': 'orders.exe'},
+                             memory_info=Mock(return_value=SimpleNamespace(rss=4096)))
     first.cpu_percent = Mock(side_effect=[0, 37.5])
     second.cpu_percent = Mock(side_effect=[0, 12.5])
+    monkeypatch.setattr(module, '_tasklist_rows', lambda: {})
     monkeypatch.setattr(module.psutil, 'process_iter', lambda attrs: iter([first, second]))
     def sample_wait(seconds):
         assert first.cpu_percent.call_count == second.cpu_percent.call_count == 1
         samples.append(seconds)
     monkeypatch.setattr(module.time, 'sleep', sample_wait)
-    result = WindowsCollector(cfg).processes('orders')['payload']
+    result = WindowsCollector(cfg).processes('orders', sort_by='cpu')['payload']
     assert [row['cpu_percent'] for row in result['processes']] == [37.5, 12.5]
     assert samples == [0.1]
     assert result['cpu_sample_interval_seconds'] == 0.1
+    assert result['cpu_sampled'] is True
+
+
+def test_memory_sorted_snapshot_skips_the_cpu_round_trip(tmp_path, monkeypatch):
+    """按内存排序时不该付第二次 CPU 采样的代价：那是一次额外的 0.1s 等待加
+    每进程一次 OpenProcess，在低权限服务账户下每进程约 5ms。"""
+    from types import SimpleNamespace
+    from src.probe.windows import collector as module
+    cfg, _ = _config(tmp_path)
+    process = SimpleNamespace(info={'pid': 101, 'name': 'orders.exe'},
+                              cpu_percent=Mock(side_effect=AssertionError('cpu sampled')),
+                              memory_info=Mock(return_value=SimpleNamespace(rss=4096)))
+    monkeypatch.setattr(module, '_tasklist_rows', lambda: {101: ('orders.exe', 4096)})
+    monkeypatch.setattr(module.psutil, 'process_iter', lambda attrs: iter([process]))
+    monkeypatch.setattr(module.time, 'sleep', lambda _: pytest.fail('memory sort must not wait'))
+    payload = WindowsCollector(cfg).processes('orders')['payload']
+    assert payload['cpu_sampled'] is False
+    assert payload['cpu_sample_interval_seconds'] is None
+    assert payload['processes'][0]['cpu_percent'] is None
+    assert payload['processes'][0]['memory_bytes'] == 4096
+    # 批量来源已给出内存，就不该再逐进程 OpenProcess 读一次。
+    assert process.memory_info.call_count == 0
 
 
 @pytest.mark.parametrize('fail_on_first_read', [True, False])
@@ -276,13 +300,14 @@ def test_process_cpu_permission_failure_is_not_reported_as_zero(tmp_path, monkey
     from types import SimpleNamespace
     from src.probe.windows import collector as module
     cfg, _ = _config(tmp_path)
-    process = SimpleNamespace(info={'pid': 101, 'name': 'orders.exe', 'cpu_percent': 0,
-                                    'memory_info': SimpleNamespace(rss=4096)},
+    process = SimpleNamespace(info={'pid': 101, 'name': 'orders.exe'},
+                              memory_info=Mock(return_value=SimpleNamespace(rss=4096)),
                               cpu_percent=Mock(side_effect=module.psutil.AccessDenied(101)
                                   if fail_on_first_read else [0, module.psutil.AccessDenied(101)]))
+    monkeypatch.setattr(module, '_tasklist_rows', lambda: {})
     monkeypatch.setattr(module.psutil, 'process_iter', lambda attrs: iter([process]))
     monkeypatch.setattr(module.time, 'sleep', lambda _: None)
-    result = WindowsCollector(cfg).processes('orders')['payload']['processes'][0]
+    result = WindowsCollector(cfg).processes('orders', sort_by='cpu')['payload']['processes'][0]
     assert result['cpu_percent'] is None
     assert result['cpu_error'] == 'AccessDenied'
 
@@ -298,9 +323,10 @@ def test_process_snapshot_selects_heavy_process_beyond_output_cap(tmp_path, monk
     from types import SimpleNamespace
     from src.probe.windows import collector as module
     cfg, _ = _config(tmp_path)
-    processes = [SimpleNamespace(info={'pid': pid, 'name': 'orders.exe',
-        'memory_info': SimpleNamespace(rss=pid * 1024)},
+    processes = [SimpleNamespace(info={'pid': pid, 'name': 'orders.exe'},
+        memory_info=Mock(return_value=SimpleNamespace(rss=pid * 1024)),
         cpu_percent=Mock(side_effect=[0, float(pid)])) for pid in range(1, 301)]
+    monkeypatch.setattr(module, '_tasklist_rows', lambda: {})
     monkeypatch.setattr(module.psutil, 'process_iter', lambda attrs: iter(processes))
     monkeypatch.setattr(module.time, 'sleep', lambda _: None)
     result = WindowsCollector(cfg).collect('processes', {'sort_by': sort_by})
@@ -312,15 +338,55 @@ def test_process_snapshot_selects_heavy_process_beyond_output_cap(tmp_path, monk
     assert result['truncated'] is True
 
 
+def test_process_snapshot_prefers_the_bulk_source_over_per_process_reads(tmp_path, monkeypatch):
+    """批量来源给出内存时不再逐进程 OpenProcess，这是 5 秒降到亚秒的关键。"""
+    from types import SimpleNamespace
+    from src.probe.windows import collector as module
+    cfg, _ = _config(tmp_path)
+    process = SimpleNamespace(info={'pid': 42, 'name': 'orders.exe'},
+                              memory_info=Mock(side_effect=AssertionError('per-process read')))
+    monkeypatch.setattr(module, '_tasklist_rows', lambda: {42: ('orders.exe', 7_340_032)})
+    monkeypatch.setattr(module.psutil, 'process_iter', lambda attrs: iter([process]))
+    payload = WindowsCollector(cfg).processes('orders')['payload']
+    assert payload['processes'][0]['memory_bytes'] == 7_340_032
+    assert payload['memory_unavailable_count'] == 0
+    assert process.memory_info.call_count == 0
+
+
+def test_tasklist_rows_parses_working_set_and_ignores_broken_output(monkeypatch):
+    from types import SimpleNamespace
+    from src.probe.windows import collector as module
+    monkeypatch.setattr(module.subprocess, 'run', lambda *a, **k: SimpleNamespace(
+        returncode=0, stdout='\n"orders.exe","101","Console","1","7,340 K"\n'
+                              '"other.exe","202","Services","0","N/A"\n', stderr=''))
+    assert module._tasklist_rows() == {101: ('orders.exe', 7_340 * 1024),
+                                       202: ('other.exe', None)}
+
+
+def test_tasklist_rows_returns_empty_when_the_command_fails(monkeypatch):
+    from types import SimpleNamespace
+    from src.probe.windows import collector as module
+    monkeypatch.setattr(module.subprocess, 'run', lambda *a, **k: SimpleNamespace(
+        returncode=1, stdout='', stderr='拒绝访问。'))
+    assert module._tasklist_rows() == {}
+
+    def boom(*args, **kwargs):
+        raise OSError('tasklist missing')
+    monkeypatch.setattr(module.subprocess, 'run', boom)
+    assert module._tasklist_rows() == {}
+
+
 def test_process_snapshot_exact_cap_is_not_truncated_and_empty_filter_is_not_global(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from src.probe.windows import collector as module
     cfg, _ = _config(tmp_path)
-    processes = [SimpleNamespace(info={'pid': pid, 'name': 'other.exe',
-        'memory_info': None}, cpu_percent=Mock(side_effect=module.psutil.AccessDenied(pid)))
+    processes = [SimpleNamespace(info={'pid': pid, 'name': 'other.exe'},
+        memory_info=Mock(side_effect=module.psutil.AccessDenied(pid)),
+        cpu_percent=Mock(side_effect=module.psutil.AccessDenied(pid)))
         for pid in range(256)]
+    monkeypatch.setattr(module, '_tasklist_rows', lambda: {})
     monkeypatch.setattr(module.psutil, 'process_iter', lambda attrs: iter(processes))
-    result = WindowsCollector(cfg).processes()
+    result = WindowsCollector(cfg).processes(sort_by='cpu')
     assert not result.get('truncated', False)
     assert result['payload']['memory_unavailable_count'] == 256
     assert result['payload']['cpu_unavailable_count'] == 256
