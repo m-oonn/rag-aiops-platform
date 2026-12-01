@@ -103,6 +103,26 @@ docker 引擎已启动、演示栈 7 个服务在线的本机上完成，用 pla
 按 CPU 排序仍要 2.2 秒，因为逐进程 CPU 没有批量接口（每次都要 `OpenProcess`），
 这是低权限账户下的硬成本；诊断主链路默认按内存排序，走的是 0.5 秒那条路。
 
+**真实页面复验（同一天第 3 场诊断，改造部署后）**，从该场 checkpoint 的
+`investigation_memory.report.bundle.checks` 读出的逐次耗时：
+
+| 工具 | 参数 | 耗时 |
+| --- | --- | --- |
+| `probe_process_snapshot` | `sort_by=memory` | **549.8 ms**（改造前 5030.7 ms） |
+| `probe_process_snapshot` | `sort_by=cpu` | 2483.7 ms |
+| `probe_resource_snapshot` | — | 152.1 ms |
+| `probe_port_snapshot` | `8370` | 70.1 ms |
+| `probe_port_snapshot` | `8369` | 55.9 ms |
+| `probe_service_status` | `eventlog` | 47.2 ms |
+| `probe_inventory` | — | 54.4 ms |
+| `probe_event_log` | `eventlog` | 61.9 / 52.9 ms |
+
+整场诊断 101 秒（改造前 86 秒那场里工具侧占近 10 秒），**工具侧从「近 10 秒」
+压到「不到 4 秒」**，其余时间仍是模型推理。注意这一场模型自己主动要了
+`sort_by=cpu` 的第二次快照（2.5 秒），说明「按 CPU 排序仍然贵」在真实链路里会被触发；
+如果后续要再压，只能考虑给 CPU 采样换批量来源或明确告诉模型优先用内存排序。
+
+
 ### P2 其余诊断工具普遍 1–2.6 秒
 
 `probe_inventory` 1.2 s、`probe_resource_snapshot` 1.18 s、两个
@@ -340,7 +360,8 @@ docker 引擎已启动、演示栈 7 个服务在线的本机上完成，用 pla
 - 只用了普通用户 `acpverify`（`role=user`），所以**管理员专属页面与接口未验证**
   （`/users`、`/api/v1/monitor/watch/*`）。这是设计上的正确拦截，不算缺陷。
 - 评测只跑了一次 10 样本任务，**样本量不足以下「评测质量稳定」的结论**。
-- 诊断跑了 2 次真实场（86 秒 / 68 秒），**没有做多场稳定性统计**。
+- 诊断跑了 3 次真实场（86 秒 / 68 秒 / 101 秒），**没有做多场稳定性统计**；
+  P1 的「改造前 5.0 秒、改造后 0.55 秒」是同一天同机两次真实诊断的观测值，不是分布。
 - 四组对照实验仍未启动：需要用户对「历史 ReadTimeout 例外」与「新一轮 smoke review」
   书面授权，属付费前置门。
 - 截图证据在 `docs/assets/ui-walkthrough-20261201/`，共 20 张，与下文小节一一对应。
