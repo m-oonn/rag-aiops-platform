@@ -77,6 +77,53 @@
 结论要写清：**这 16 次是真实机会的净增，但数量级不足以支撑「机制在真实场次有效」**。
 四组对照实验仍需按 AGENTS.md 的固定条件重跑才能给出机制效果结论；本轮不声称效果已升级。
 
+### 五之二、端到端重放（同一批真实场次，开/关派生对比）
+
+上述 16 次是**候选池层面**的量化。为避免只看漏斗，另做了一次端到端重放：
+
+- 语料：`tests/data/recorded-rounds.json.gz` 里 38 轮真实付费场次的存盘提议与状态
+  （`scripts/replay_recorded_rounds.py:load_corpus`）。
+- 做法：对每轮分别以 `INVESTIGATION_DERIVED_PROTECTION_CHECK=False / True` 调用
+  `replay_distilled`（内部走 `decide_from_evidence`，即当前引擎完整校验链，零模型调用）。
+- 结果：**38/38 轮结果完全一致**（`replayed_kind`、`replayed_plan_len`、`blocked_reason` 三项全同），
+  分布两侧均为 `confirmed_cause 24 / localized_fault 12 / unlocated 2`，无一轮翻转。
+- 另有 `audit_behavior` 侧的整体重放：45 份可评的 `model-*` 轨迹里 `opportunities['protection']`
+  `2 -> 2`。这与上面「+16」并不矛盾：审计重放只把冻结配置改成开，**历史轨迹里的 `plan`、
+  `next_tools`、`next_arguments` 与执行记录仍是当时那一版**，而 `protection_check_selected` 的合法性
+  要求这些字段与派生检查逐项对齐并真的被执行，事后改配置无法凭空补出执行记录。因此该口径只能
+  证明「不回归」，无法证明「有增益」；增益要以候选池漏斗为准。
+
+### 五之三、逐 step 引擎 A/B（同证据、同候选池，只切开关）
+
+五之二的重放以「整轮最终结论」为单位，粒度太粗（一轮只在最后定稿一次）。更直接的口径是：拿
+`runtime/**/mechanism_trace.json` 里 `model-*` 真实轨迹的**每一个 step**，用它当轮真实的
+`behavior_context`（records / tool_execution_checks / target_resolution）与真实的
+`hypothesis_tracking` 回灌 `decide_from_evidence`，只把 `investigation_config.derived_protection_check`
+在 False / True 之间切换，其余一切不变。
+
+结果（`.acp-step-ab.py`，只读、零模型调用）：
+
+| 指标 | 数值 |
+| --- | --- |
+| 回灌 step 数 | 473 |
+| 抛异常的 step | 0 |
+| 决策发生变化（plan 或保护事件） | 36 |
+| 其中**新获得保护核查**（off 无、on 有） | **9** |
+
+9 个新增案例的真实形态（均为「模型给了有限预期、却没写具体查询」）：
+
+- `核验 dependency_probe/downstream: http.status == 200`（原 plan 为空）
+- `核验 dependency_probe/downstream: tcp == "failed"`
+- `核验 dependency_probe/localapp: tcp == "failed"` / `== "ok"`
+- `核验 processes/localapp: process_present == true`
+- `核验 ports/2889: listening == false`（连续两步）
+
+这才是「衍生检查是否真的会改变真实场次的调查动作」的直接答案：**会，473 个真实 step 里有 9 个
+（约 1.9%）由此获得一条本来会丢失的鉴别核查**，且没有任何 step 因此丢掉原有计划或结论。
+
+两句话概括：**改动对已发生的真实场次结论零影响（38/38 不变、审计不退化），对候选池净增 16 次
+可调度保护检查，在 473 个真实 step 的引擎回灌中实际新增 9 次保护核查。**
+
 剩余 50 个不可派生里，多数命中「已有该对象和参数的检查结果，再次采样须说明复核目的并关联原
 证据」。若要让这类候选也进保护，需要生成带 `repeat_reason` / `repeat_evidence_ids` 的复核查询，
 这会削弱「不能换句话重复检查」的既有约束，属于需要单独决策的口径变更，本轮**未做**。
