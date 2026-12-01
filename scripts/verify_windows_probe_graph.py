@@ -178,7 +178,8 @@ async def verify_graph(tools, output: Path, log: Path, scenario: str, knowledge_
             first = ledger[0]
             read = await executor._run_single_tool({'id': 'read-existing', 'name': 'read_run_evidence',
                 'args': {'evidence_id': first['evidence_id'], 'limit': 100}},
-                {'read_run_evidence': evidence_read_tool(thread_id, 1)})
+                {'read_run_evidence': evidence_read_tool(thread_id, 1)},
+                state={**state.values, 'thread_id': thread_id, 'user_id': 1})
             assert read.artifact['status'] == 'success' and read.artifact['action'] == 'evidence_read'
             assert json.loads(read.content)['new_observation'] is False
             assert executor._record_probe_evidence(state.values, read.content, 'inventory') == []

@@ -393,7 +393,7 @@ def verify_case_state(out, case, app, dep, app_port, dep_port, log, blocker=None
     return snapshot
 
 
-async def evaluate_model_case(out, case, launch, previous_cost=None, knowledge_url=None, knowledge_disabled=False, mechanism_group=None, budget_limit_cny=5, run_budget_cny=None, observation_not_before=None, allow_unpriced_model=False, max_model_requests=None, max_output_tokens=4096, isolate_history=False, run_max_model_requests=None, symptom_profile='neutral'):
+async def evaluate_model_case(out, case, launch, previous_cost=None, knowledge_url=None, knowledge_disabled=False, mechanism_group=None, budget_limit_cny=5, run_budget_cny=None, observation_not_before=None, allow_unpriced_model=False, max_model_requests=None, max_output_tokens=4096, isolate_history=False, run_max_model_requests=None, symptom_profile='neutral', resume_timeout_authorization=None):
     """Only the caller's explicit paid mode may invoke this serial runner."""
     import hashlib
     from scripts.evaluate_windows_probe import read_cost_ledger, MECHANISM_GROUPS
@@ -412,7 +412,9 @@ async def evaluate_model_case(out, case, launch, previous_cost=None, knowledge_u
         args += ['--max-model-requests', str(max_model_requests)]
     if run_max_model_requests is not None:
         args += ['--run-max-model-requests', str(run_max_model_requests)]
-    before = read_cost_ledger(previous_cost, for_resume=True, limit_cny=budget_limit_cny) if previous_cost else None
+    before = read_cost_ledger(previous_cost, for_resume=True, limit_cny=budget_limit_cny,
+        timeout_authorization=resume_timeout_authorization, output=result_dir,
+        run_limit_cny=run_budget_cny) if previous_cost else None
     args += ['--budget-limit-cny', str(budget_limit_cny)]
     if run_budget_cny is not None:
         args += ['--run-budget-cny', str(run_budget_cny)]
@@ -434,6 +436,8 @@ async def evaluate_model_case(out, case, launch, previous_cost=None, knowledge_u
         args += ['--limited-evidence']
     if before is not None:
         args += ['--previous-cost', str(previous_cost)]
+    if resume_timeout_authorization is not None:
+        args += ['--resume-timeout-authorization', str(resume_timeout_authorization)]
     manifest = out / 'knowledge-manifest.json'
     knowledge_baseline = None
     if manifest.exists() and not knowledge_disabled:
@@ -756,7 +760,7 @@ async def await_manual_config_repair(out, result, mode_file, app_port, dep_port,
     return record
 
 
-async def evaluate_four_groups(out, launch, set_case, knowledge_url, previous_cost, budget_limit_cny, run_budget_cny, suite='baseline-v1', *, allow_unpriced_model=False, max_model_requests=None, run_max_model_requests=None, max_output_tokens=4096, symptom_profile='neutral', selected_order=None):
+async def evaluate_four_groups(out, launch, set_case, knowledge_url, previous_cost, budget_limit_cny, run_budget_cny, suite='baseline-v1', *, allow_unpriced_model=False, max_model_requests=None, run_max_model_requests=None, max_output_tokens=4096, symptom_profile='neutral', selected_order=None, resume_timeout_authorization=None):
     """Same controller-owned environment, serial fresh children; no implicit paid entry."""
     import hashlib
     import math
@@ -771,7 +775,9 @@ async def evaluate_four_groups(out, launch, set_case, knowledge_url, previous_co
         raise ValueError('unpriced four groups require cumulative and per-run request caps')
     if (max_model_requests is None) != (run_max_model_requests is None):
         raise ValueError('four-group request limits require both cumulative and per-run caps')
-    previous = read_cost_ledger(previous_cost, for_resume=True, limit_cny=budget_limit_cny)
+    previous = read_cost_ledger(previous_cost, for_resume=True, limit_cny=budget_limit_cny,
+        timeout_authorization=resume_timeout_authorization, output=out,
+        run_limit_cny=run_budget_cny)
     cases = four_group_cases(suite)
     symptom_sha256 = hashlib.sha256(symptom_text(symptom_profile).encode('utf-8')).hexdigest()
     if run_budget_cny is not None and (type(run_budget_cny) not in (int, float)
@@ -830,7 +836,8 @@ async def evaluate_four_groups(out, launch, set_case, knowledge_url, previous_co
             result = await evaluate_model_case(out, item['case'], launch, previous_path,
                 knowledge_url=knowledge_url, mechanism_group=item['group'],
                 budget_limit_cny=budget_limit_cny, run_budget_cny=run_budget_cny,
-                observation_not_before=observation_boundary, symptom_profile=symptom_profile, **options)
+                observation_not_before=observation_boundary, symptom_profile=symptom_profile,
+                resume_timeout_authorization=resume_timeout_authorization, **options)
             record['results'].append(result)
             save()
             if result.get('status') != 'passed' or result.get('workflow_completed') is not True:
@@ -943,7 +950,7 @@ async def preflight_four_group_scenarios(out, tools, target, log, set_case, suit
         'autonomous_model_investigation': False, 'mechanism_effectiveness_verified': False}
 
 
-async def verify(out, evaluation_preflight=False, run_model=False, model_stage='smoke', previous_cost=None, mechanism_group=None, budget_limit_cny=5, run_budget_cny=None, allow_unpriced_model=False, max_model_requests=None, max_output_tokens=4096, smoke_case=None, four_group_suite='baseline-v1', scenario_preflight=False, run_max_model_requests=None, symptom_profile='neutral', four_group_slots=None, manual_repair_wait_seconds=0):
+async def verify(out, evaluation_preflight=False, run_model=False, model_stage='smoke', previous_cost=None, mechanism_group=None, budget_limit_cny=5, run_budget_cny=None, allow_unpriced_model=False, max_model_requests=None, max_output_tokens=4096, smoke_case=None, four_group_suite='baseline-v1', scenario_preflight=False, run_max_model_requests=None, symptom_profile='neutral', four_group_slots=None, manual_repair_wait_seconds=0, resume_timeout_authorization=None):
     four_group_cases(four_group_suite)
     if scenario_preflight and (run_model or evaluation_preflight):
         raise ValueError('scenario preflight is a separate free mode')
@@ -1121,7 +1128,12 @@ async def verify(out, evaluation_preflight=False, run_model=False, model_stage='
                 'transport': 'streamable_http_loopback', 'vector_rag_evaluated': False})
 
             async def query(name, args, case):
-                messages = await _run_tool_calls([{'id': uuid.uuid4().hex, 'name': name, 'args': args}], tools)
+                # The formal executor persists one audit row per call, so it needs the
+                # run identity.  These cases are pre-model observations, not a graph
+                # run: they carry a synthetic thread id and no step history.
+                audit_state = {'thread_id': 'verify-' + case, 'user_id': 1, 'past_steps': []}
+                messages = await _run_tool_calls([{'id': uuid.uuid4().hex, 'name': name, 'args': args}],
+                    tools, state=audit_state)
                 if messages[0].artifact['status'] != 'success':
                     raise ValueError('formal executor rejected ' + name + ': ' + messages[0].content)
                 raw = validate_tool_evidence(messages[0].content, tool_name=name, target_id=target)
@@ -1396,7 +1408,8 @@ async def verify(out, evaluation_preflight=False, run_model=False, model_stage='
                         suite=four_group_suite, allow_unpriced_model=allow_unpriced_model,
                         max_model_requests=max_model_requests, run_max_model_requests=run_max_model_requests,
                         max_output_tokens=max_output_tokens, symptom_profile=symptom_profile,
-                        selected_order=four_group_slots))
+                        selected_order=four_group_slots,
+                        resume_timeout_authorization=resume_timeout_authorization))
                 elif model_stage == 'knowledge-control':
                     previous = previous_cost
                     modes = [False, True]
@@ -1697,6 +1710,8 @@ def main():
     parser.add_argument('--mode-file', type=Path)
     parser.add_argument('--downstream', type=int)
     parser.add_argument('--stop-file', type=Path)
+    parser.add_argument('--output-dir', type=Path,
+        help='Pin this round directory instead of a random one, so one human approval can name it')
     parser.add_argument('--runtime-config', type=Path, help='Disposable fixture startup connection configuration')
     parser.add_argument('--evaluation-preflight', action='store_true')
     parser.add_argument('--scenario-preflight', action='store_true',
@@ -1726,6 +1741,8 @@ def main():
         help='Model input profile; candidate-opportunity is for targeted mechanism pre-experiments')
     parser.add_argument('--mechanism-group', choices=['G00', 'G10', 'G01', 'G11'])
     parser.add_argument('--smoke-review', type=Path, help='Human review JSON with smoke_passed=true, required before extended cases')
+    parser.add_argument('--resume-timeout-authorization', type=Path,
+        help='Human-approved single historical ReadTimeout exception, forwarded to every paid child')
     parser.add_argument('--manual-repair-wait-seconds', type=int, default=0,
         help='Keep the single config-error business alive for a bounded human repair window, then always clean up')
     args = parser.parse_args()
@@ -1783,7 +1800,17 @@ def main():
             parser.error('extended cases require a completed human smoke review')
     if args.run_model and args.model_stage in {'extended', 'knowledge-control', 'latency', 'four-groups'} and not args.previous_cost:
         parser.error('later stages require the cumulative cost ledger; retries must not reset the budget')
-    out = ROOT / 'runtime' / ('windows-local-faults-' + uuid.uuid4().hex)
+    if args.output_dir is not None:
+        out = args.output_dir if args.output_dir.is_absolute() else ROOT / args.output_dir
+        if not out.resolve().is_relative_to((ROOT / 'runtime').resolve()):
+            parser.error('output dir must live under runtime/')
+        if out.exists() and any(out.iterdir()):
+            parser.error('output dir must be new or empty')
+        if out.exists():
+            # verify() claims the round directory itself; an empty placeholder is fine.
+            out.rmdir()
+    else:
+        out = ROOT / 'runtime' / ('windows-local-faults-' + uuid.uuid4().hex)
     report = asyncio.run(verify(out, evaluation_preflight=args.evaluation_preflight, run_model=args.run_model,
         model_stage=args.model_stage, previous_cost=args.previous_cost, mechanism_group=args.mechanism_group,
         budget_limit_cny=args.budget_limit_cny, run_budget_cny=args.run_budget_cny,
@@ -1792,7 +1819,8 @@ def main():
         max_output_tokens=args.max_output_tokens, smoke_case=args.smoke_case,
         four_group_suite=args.four_group_suite, scenario_preflight=args.scenario_preflight,
         symptom_profile=args.symptom_profile, four_group_slots=four_group_slots,
-        manual_repair_wait_seconds=args.manual_repair_wait_seconds))
+        manual_repair_wait_seconds=args.manual_repair_wait_seconds,
+        resume_timeout_authorization=args.resume_timeout_authorization))
     print(json.dumps({'directory': str(out), **report}, ensure_ascii=False))
     return 0 if report['ok'] else 1
 

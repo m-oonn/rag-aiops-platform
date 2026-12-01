@@ -263,6 +263,126 @@ async def test_timeout_authorization_cannot_replay_same_output(timeout_resume):
     assert not (output / 'evaluation-record.json').exists()
 
 
+def _round_authorization(tmp_path, **overrides):
+    import hashlib
+    row = {'number': 1, 'reserved_cny': .092916, 'reservation_upper_cny': .092916,
+        'status': 'ReadTimeout', 'error_type': 'ReadTimeout', 'pricing_verified': True}
+    ledger = {'limit_cny': 24.453038, 'reserved_cny': .092916, 'requests': [row]}
+    previous = tmp_path / 'prior.json'
+    previous.write_text(json.dumps(ledger), encoding='utf-8')
+    round_dir = tmp_path / 'round'
+    round_dir.mkdir()
+    value = {'version': 1, 'kind': 'single_historical_read_timeout', 'scope': 'round',
+        'max_runs': 2,
+        'user_authorization': '授权一次四组对照：只放行历史 1395 超时，保留全额预留，新未知即停',
+        'request_number': 1, 'reserved_cny': .092916,
+        'request_sha256': hashlib.sha256(json.dumps(row, ensure_ascii=False, sort_keys=True).encode()).hexdigest(),
+        'previous_sha256': hashlib.sha256(previous.read_bytes()).hexdigest(),
+        'output_dir': str(round_dir), 'limit_cny': 24.453038, 'run_limit_cny': 5}
+    value.update(overrides)
+    authorization = tmp_path / 'authorization.json'
+    authorization.write_text(json.dumps(value), encoding='utf-8')
+    return previous, round_dir, authorization
+
+
+def _round_with_frozen_prefix(tmp_path):
+    """Approve the first slot, then let each child chain the ledger forward."""
+    import hashlib
+    previous, round_dir, authorization = _round_authorization(tmp_path)
+    value = json.loads(authorization.read_text(encoding='utf-8'))
+    ledger = json.loads(previous.read_text(encoding='utf-8'))
+    rows = ledger['requests']
+    value.update(base_request_count=len(rows),
+        base_requests_sha256=hashlib.sha256(
+            json.dumps(rows, ensure_ascii=False, sort_keys=True).encode('utf-8')).hexdigest())
+    authorization.write_text(json.dumps(value), encoding='utf-8')
+    appended = {'number': 2, 'reserved_cny': .307084, 'http_status': 200,
+        'usage': {'prompt_tokens': 10, 'completion_tokens': 2}}
+    first = round_dir / 'model-aaa'
+    first.mkdir()
+    chained = {**ledger, 'reserved_cny': .4, 'requests': rows + [appended]}
+    (first / 'cost.json').write_text(json.dumps(chained), encoding='utf-8')
+    return previous, round_dir, authorization, ledger, appended, first
+
+
+def test_round_authorization_follows_the_chained_history(tmp_path):
+    _, round_dir, authorization, ledger, appended, first = _round_with_frozen_prefix(tmp_path)
+    second = round_dir / 'model-bbb'
+    second.mkdir()
+    read_cost_ledger(first / 'cost.json', for_resume=True, timeout_authorization=authorization,
+        output=second, run_limit_cny=5)
+    # The frozen prefix is what matters: a later child may not rewrite an inherited row.
+    tampered = round_dir / 'model-ccc'
+    tampered.mkdir()
+    broken = {**ledger, 'reserved_cny': .5, 'requests': [
+        {**ledger['requests'][0], 'reserved_cny': .2},
+        {**appended, 'reserved_cny': .3}]}
+    (tampered / 'cost.json').write_text(json.dumps(broken), encoding='utf-8')
+    with pytest.raises(ValueError, match='does not match ledger, output or budget'):
+        read_cost_ledger(tampered / 'cost.json', for_resume=True,
+            timeout_authorization=authorization, output=round_dir / 'model-ddd', run_limit_cny=5)
+
+
+def test_round_scope_without_a_frozen_prefix_cannot_chain(tmp_path):
+    _, round_dir, authorization, _, _, first = _round_with_frozen_prefix(tmp_path)
+    value = json.loads(authorization.read_text(encoding='utf-8'))
+    value.pop('base_requests_sha256')
+    authorization.write_text(json.dumps(value), encoding='utf-8')
+    second = round_dir / 'model-bbb'
+    second.mkdir()
+    with pytest.raises(ValueError):
+        read_cost_ledger(first / 'cost.json', for_resume=True,
+            timeout_authorization=authorization, output=second, run_limit_cny=5)
+
+
+def test_round_scoped_authorization_covers_each_child_until_its_cap(tmp_path):
+    previous, round_dir, authorization = _round_authorization(tmp_path)
+    with pytest.raises(RuntimeError, match='uncertain cost'):
+        read_cost_ledger(previous, for_resume=True)
+    for name in ('model-aaa', 'model-bbb'):
+        child = round_dir / name
+        child.mkdir()
+        read_cost_ledger(previous, for_resume=True, timeout_authorization=authorization,
+            output=child, run_limit_cny=5)
+        (child / 'timeout-authorization-use.json').write_text('{}', encoding='utf-8')
+    third = round_dir / 'model-ccc'
+    third.mkdir()
+    with pytest.raises(ValueError, match='does not match ledger, output or budget'):
+        read_cost_ledger(previous, for_resume=True, timeout_authorization=authorization,
+            output=third, run_limit_cny=5)
+
+
+def test_child_directory_needs_an_explicit_round_scope(tmp_path):
+    previous, round_dir, authorization = _round_authorization(tmp_path)
+    value = json.loads(authorization.read_text(encoding='utf-8'))
+    value.pop('scope')
+    authorization.write_text(json.dumps(value), encoding='utf-8')
+    child = round_dir / 'model-aaa'
+    child.mkdir()
+    with pytest.raises(ValueError):
+        read_cost_ledger(previous, for_resume=True, timeout_authorization=authorization,
+            output=child, run_limit_cny=5)
+
+
+@pytest.mark.parametrize('overrides', [{'max_runs': 0}, {'max_runs': 17}, {'max_runs': '2'}])
+def test_round_scope_requires_a_bounded_slot_count(tmp_path, overrides):
+    previous, round_dir, authorization = _round_authorization(tmp_path, **overrides)
+    child = round_dir / 'model-aaa'
+    child.mkdir()
+    with pytest.raises(ValueError):
+        read_cost_ledger(previous, for_resume=True, timeout_authorization=authorization,
+            output=child, run_limit_cny=5)
+
+
+def test_round_scope_cannot_cover_a_sibling_directory(tmp_path):
+    previous, round_dir, authorization = _round_authorization(tmp_path)
+    outside = tmp_path / 'elsewhere' / 'model-aaa'
+    outside.mkdir(parents=True)
+    with pytest.raises(ValueError):
+        read_cost_ledger(previous, for_resume=True, timeout_authorization=authorization,
+            output=outside, run_limit_cny=5)
+
+
 @pytest.mark.parametrize('model', ['deepseek-v4-flash', 'deepseek-flash'])
 def test_allow_unpriced_mode_still_prices_known_deepseek_models(tmp_path, model):
     from scripts.evaluate_autonomous_investigation import PaidRequestBudget, EvaluationBudgetExceeded

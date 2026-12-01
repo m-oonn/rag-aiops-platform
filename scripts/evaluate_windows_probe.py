@@ -330,6 +330,47 @@ def local_runbook_retrieval(directory, output):
         yield retrieve
 
 
+def _authorization_covers_output(value, output):
+    """One human approval may cover a whole round, bounded by its slot count.
+
+    A four-group round writes each slot into its own randomly named child
+    directory, so a single approval cannot name one absolute path. ``scope``
+    "round" plus ``max_runs`` lets one approval cover at most that many child
+    runs under the approved directory; every other check still binds the
+    approval to one immutable ledger and one timeout row.
+    """
+    authorized = Path(value.get("output_dir", "")).resolve()
+    target = Path(output).resolve()
+    if target == authorized:
+        return True
+    if value.get("scope") != "round" or not target.is_relative_to(authorized):
+        return False
+    cap = value.get("max_runs")
+    if type(cap) is not int or not 1 <= cap <= 16:
+        return False
+    used = len(list(authorized.glob("*/timeout-authorization-use.json")))
+    return used < cap
+
+
+def _history_prefix_matches(value, ledger):
+    """A round approval names the immutable history; later children append to it.
+
+    A four-group round chains each child's ledger into the next, so only the
+    first child sees the approved file byte for byte. The remaining children
+    must still prove that they inherit the same frozen history: the approved
+    prefix hash covers every row the approval was written against.
+    """
+    count = value.get('base_request_count')
+    digest = value.get('base_requests_sha256')
+    if value.get('scope') != 'round' or type(count) is not int or count < 1 or not isinstance(digest, str):
+        return False
+    rows = ledger.get('requests')
+    if not isinstance(rows, list) or len(rows) < count:
+        return False
+    encoded = json.dumps(rows[:count], ensure_ascii=False, sort_keys=True).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest() == digest
+
+
 def validate_timeout_authorization(path, previous_path, ledger, output, limit_cny, run_limit_cny):
     """Bind a human-approved exception to one immutable timeout and one run."""
     from scripts.evaluate_autonomous_investigation import model_usage_known
@@ -338,8 +379,9 @@ def validate_timeout_authorization(path, previous_path, ledger, output, limit_cn
     if (value.get('version') != 1 or value.get('kind') != 'single_historical_read_timeout'
             or not isinstance(value.get('user_authorization'), str) or not value['user_authorization'].strip()
             or json.loads(Path(previous_path).read_text(encoding='utf-8')) != ledger
-            or value.get('previous_sha256') != hashlib.sha256(Path(previous_path).read_bytes()).hexdigest()
-            or output is None or Path(value.get('output_dir', '')).resolve() != Path(output).resolve()
+            or not (value.get('previous_sha256') == hashlib.sha256(Path(previous_path).read_bytes()).hexdigest()
+                or _history_prefix_matches(value, ledger))
+            or output is None or not _authorization_covers_output(value, output)
             or type(value.get('limit_cny')) not in (int, float) or value['limit_cny'] != limit_cny
             or value['limit_cny'] != ledger['limit_cny']
             or type(value.get('run_limit_cny')) not in (int, float)

@@ -199,8 +199,11 @@ async def verify_mechanism_groups(tools, output, log, knowledge_tool, knowledge_
                     # and no object may be probed twice.
                     assert checks[:len(expected_checks)] == expected_checks, checks
                     extra = checks[len(expected_checks):]
-                    assert all(item['tool'] in {'probe_dependency_probe', 'probe_process_snapshot'}
-                        for item in extra), checks
+                    # The engine's uncovered-scope fallback walks three object kinds
+                    # in order: registered dependencies, configured processes and
+                    # expected ports.  All three are read-only allow-listed probes.
+                    assert all(item['tool'] in {'probe_dependency_probe', 'probe_process_snapshot',
+                        'probe_port_snapshot'} for item in extra), checks
                     extra_keys = [(item['tool'], json.dumps(item['args'], sort_keys=True)) for item in extra]
                     assert len(set(extra_keys)) == len(extra_keys), checks
                     ledger = run_store.list_evidence(tid, 1)
@@ -241,10 +244,14 @@ async def verify_mechanism_groups(tools, output, log, knowledge_tool, knowledge_
                                 if condition['operation'] == 'dependency_probe':
                                     assert observed['payload']['dependency'] == condition['object_name']
                                     assert observed['payload']['tcp'] == 'ok'
-                                else:
-                                    assert condition['operation'] == 'processes'
+                                elif condition['operation'] == 'processes':
                                     assert observed['payload']['service'] == condition['object_name']
                                     assert observed['payload']['processes']
+                                else:
+                                    # Registered ports are the third kind the
+                                    # uncovered-scope fallback may predict about.
+                                    assert condition['operation'] == 'ports'
+                                    assert observed['payload']['local_port'] == int(condition['object_name'])
                     assert [e['investigation'] for e in events if e.get('investigation')][-1]['events'] == mechanism_events
                     # Mechanism activation and baseline diagnosis are separate.
                     # A localized fault needs a live fault observation, and in the
@@ -279,8 +286,13 @@ async def verify_mechanism_groups(tools, output, log, knowledge_tool, knowledge_
                     # scope instead of a fixed limit.  Every round must still see
                     # the identical knowledge context.
                     resolution = final.get('target_resolution') or {}
+                    # The fallback spends one bounded round per in-scope object that
+                    # still has no live observation: dependencies, configured
+                    # processes and registered ports are all eligible kinds.
+                    ports = {port for service in (resolution.get('services') or {}).values()
+                             for port in service.get('expected_ports') or []}
                     in_scope = (len(resolution.get('allowed_dependencies') or [])
-                        + len(resolution.get('allowed_services') or []))
+                        + len(resolution.get('allowed_services') or []) + len(ports))
                     fingerprints = [fingerprint(d) for d in decisions]
                     assert 3 <= len(decisions) <= 3 + in_scope and len(set(fingerprints)) == 1, (case, group, fingerprints)
                     summaries.append({'case': case, 'group': group, 'thread_id': tid, 'calls': calls,
