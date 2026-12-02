@@ -103,7 +103,32 @@ def test_multi_hop_also_gates_merged_results(monkeypatch):
 
     assert [doc["id"] for doc in result["source_documents"]] == ["good"]
     context = _capture_context(service)
-    assert "片段 weak" not in context.split("最终检索结果:")[-1]
+    assert "片段 weak" not in context
+
+
+def test_multi_hop_keeps_only_gated_fragments_in_every_step_context(monkeypatch):
+    """被门槛挡掉的片段不得以「某一跳的上下文」身份进入提示词。
+
+    改动前逐跳结果是边检索边拼进 accumulated_context 的，门槛只过滤了
+    source_documents 与「最终检索结果」段，模型仍能读到低分原文。
+    """
+    monkeypatch.setattr(settings, "ENABLE_RERANK", True)
+    service = _service([])
+    service.retriever.retrieve.side_effect = [
+        [_result("good", 0.61), _result("weak-in-step-one", 0.11)],
+        [_result("also-good", 0.55), _result("weak-in-step-two", 0.09)],
+    ]
+
+    result = service._multi_hop_query("问题", ["子问题一", "子问题二"], top_k=5, kb_ids=[1])
+
+    assert [doc["id"] for doc in result["source_documents"]] == ["good", "also-good"]
+    context = _capture_context(service)
+    assert "片段 weak-in-step-one" not in context
+    assert "片段 weak-in-step-two" not in context
+    # 达标的片段仍要保留在逐跳上下文里，供模型串联推理。
+    assert "--- Step 1 Context ---" in context
+    assert "片段 good" in context
+    assert "片段 also-good" in context
 
 
 def test_filter_relevant_drops_unscored_results():

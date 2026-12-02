@@ -326,7 +326,10 @@ class RAGService:
     ) -> Dict[str, Any]:
 
         all_results = []
-        accumulated_context = history_str + "\n" if history_str else ""
+        # 逐跳保存各自的检索结果，等重排与门槛判定之后再拼上下文。
+        # 改动前这里是「边检索边拼」，被门槛挡掉的片段已经写进 accumulated_context，
+        # 模型仍会在提示词里看到它们——门槛只挡住了 source_documents。
+        step_results: List[tuple] = []
 
         steps = sub_queries[:settings.MAX_HOP]
 
@@ -338,18 +341,25 @@ class RAGService:
 
                 new_results = [r for r in results if r.id not in [existing.id for existing in all_results]]
                 all_results.extend(new_results)
-
-                accumulated_context += f"\n--- Step {i+1} Context ---\n"
-                accumulated_context += self._format_context(new_results)
+                step_results.append((i + 1, new_results))
 
         if settings.ENABLE_RERANK and all_results:
             all_results = self.reranker.rerank(query_text, all_results)
         else:
             all_results = all_results[:top_k]
 
-        # 与单跳同一门槛。多跳的中间步骤上下文仍保留各子查询结果（供模型串联推理），
-        # 但最终检索结果与 source_documents 只认重排后达标的部分，低分片段不作为来源。
+        # 与单跳同一门槛。多跳的每一跳上下文也必须只喂达标片段：
+        # 门槛如果只挡 source_documents，模型仍会读到被判定为不相关的原文。
         all_results = _filter_relevant(all_results, "multi_hop")
+
+        accumulated_context = history_str + "\n" if history_str else ""
+        kept_ids = {r.id for r in all_results}
+        for step, results in step_results:
+            kept = [r for r in results if r.id in kept_ids]
+            if not kept:
+                continue
+            accumulated_context += f"\n--- Step {step} Context ---\n"
+            accumulated_context += self._format_context(kept)
 
         final_context = accumulated_context + "\n\n最终检索结果:\n" + self._format_context(all_results)
 
