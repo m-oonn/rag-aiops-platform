@@ -134,7 +134,7 @@ async def _check_http(name: str, url: str, timeout: float = 3,
 - 没有 merge、没有 replay、没有「Milvus 恢复后把本地补齐」的代码（全仓搜 `merge`/`replay`/`sync` 在 `vector_db.py` 里为 0 命中）。
 - 后果一：Milvus 不可用期间写入的数据，Milvus 恢复后**不在 Milvus 里**，只在本地文件里，而检索走 Milvus → 那批数据静默消失。
 - 后果二：Milvus 可用期间也在双写本地，两份副本随时可能分叉，没人知道哪份是对的。
-- 判定：这条我在文档里写了三次，代码一行没动。
+- 判定（核对时）：这条我在文档里写了三次，代码一行没动。
 - **已修（`a6096e0`）**：`MilvusClient` 增加降级后重连与恢复时补齐。
   - `_schedule_reconnect()` 按 `settings.MILVUS_RECONNECT_SECONDS`（默认 30 秒，0 = 关闭）
     排下一次尝试时刻；`_ensure_available()` 在 `insert` / `search` / `flush_now` /
