@@ -492,8 +492,10 @@ async def evaluate_model_case(out, case, launch, previous_cost=None, knowledge_u
                 'confirmed_cause', 'localized_fault', 'healthy_within_scope'}):
         raise RuntimeError('model scenario incomplete or failed: ' + case)
     from scripts.evaluate_autonomous_investigation import model_usage_known
+    from scripts.evaluate_windows_probe import authorized_historical_rows
+    authorized = authorized_historical_rows(before, resume_timeout_authorization)
     if (len(cost['requests']) <= len((before or {}).get('requests', []))
-            or any(not model_usage_known(row) for row in cost['requests'])):
+            or any(not model_usage_known(row) and row not in authorized for row in cost['requests'])):
         raise RuntimeError('model scenario has uncertain cost; stopping')
     from scripts.evaluation_record import audit_evaluation
     integrity = audit_evaluation(result_dir, expected_root=ROOT, previous=before)

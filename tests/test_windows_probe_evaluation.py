@@ -335,6 +335,31 @@ def test_round_scope_without_a_frozen_prefix_cannot_chain(tmp_path):
             timeout_authorization=authorization, output=second, run_limit_cny=5)
 
 
+def test_approved_historical_timeout_is_the_only_unknown_row_allowed(tmp_path):
+    from scripts.evaluate_autonomous_investigation import model_usage_known
+    from scripts.evaluate_windows_probe import authorized_historical_rows
+    previous, _, authorization, ledger, appended, _ = _round_with_frozen_prefix(tmp_path)
+    authorized = authorized_historical_rows(ledger, authorization)
+    assert authorized == ledger['requests']
+    assert all(model_usage_known(row) for row in [appended])
+    # An approval may not whitewash a second unknown row.
+    extra = {'number': 3, 'reserved_cny': .1, 'status': 'ReadTimeout', 'error_type': 'ReadTimeout',
+        'pricing_verified': True}
+    chained = {**ledger, 'reserved_cny': .5, 'requests': ledger['requests'] + [appended, extra]}
+    allowed = authorized_historical_rows(chained, authorization)
+    assert allowed == ledger['requests']
+    assert [row for row in chained['requests'] if not model_usage_known(row)] == [ledger['requests'][0], extra]
+    assert extra not in allowed
+
+
+def test_historical_row_only_counts_when_its_fingerprint_still_matches(tmp_path):
+    from scripts.evaluate_windows_probe import authorized_historical_rows
+    previous, _, authorization, ledger, _, _ = _round_with_frozen_prefix(tmp_path)
+    rewritten = {**ledger, 'requests': [{**ledger['requests'][0], 'reserved_cny': .05}]}
+    assert authorized_historical_rows(rewritten, authorization) == []
+    assert authorized_historical_rows(ledger, None) == []
+
+
 def test_round_scoped_authorization_covers_each_child_until_its_cap(tmp_path):
     previous, round_dir, authorization = _round_authorization(tmp_path)
     with pytest.raises(RuntimeError, match='uncertain cost'):

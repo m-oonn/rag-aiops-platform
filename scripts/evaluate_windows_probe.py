@@ -371,6 +371,32 @@ def _history_prefix_matches(value, ledger):
     return hashlib.sha256(encoded).hexdigest() == digest
 
 
+def authorized_historical_rows(previous, timeout_authorization):
+    """Return the single approved historical timeout row out of a validated prior ledger.
+
+    ``read_cost_ledger`` uses the approval to open the resume gate, but later
+    post-run checks look at the finished ledger, where the approved row is now
+    just one more inherited row. They still have to let that one row through,
+    and still have to stop on any other unknown usage, so the approval's
+    fingerprint is re-verified against the inherited prefix instead of being
+    taken on trust.
+    """
+    if not timeout_authorization:
+        return []
+    value = json.loads(Path(timeout_authorization).read_text(encoding='utf-8'))
+    number = value.get('request_number')
+    for row in (previous or {}).get('requests') or []:
+        if row.get('number') != number:
+            continue
+        encoded = json.dumps(row, ensure_ascii=False, sort_keys=True).encode('utf-8')
+        if (value.get('request_sha256') == hashlib.sha256(encoded).hexdigest()
+                and row.get('status') == 'ReadTimeout' and row.get('error_type') == 'ReadTimeout'
+                and row.get('pricing_verified') is True and not row.get('budget_bound_exceeded')
+                and row.get('reserved_cny') == value.get('reserved_cny')):
+            return [row]
+    return []
+
+
 def validate_timeout_authorization(path, previous_path, ledger, output, limit_cny, run_limit_cny):
     """Bind a human-approved exception to one immutable timeout and one run."""
     from scripts.evaluate_autonomous_investigation import model_usage_known
