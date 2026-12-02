@@ -478,3 +478,30 @@ def test_all_rejected_attempts_are_not_a_trace_mismatch():
     behavior = audit_mechanisms(config, values, snapshots, executed_steps=executed,
         execution_records=inv.execution_checks(values))['behavior']
     assert '策略提议或守卫后计划与决策留痕不一致' not in behavior.get('issues', [])
+
+def test_protection_opportunity_is_judged_by_the_engine_function():
+    """审计不得自带一套「是否被反驳」的判断：把引擎函数换成恒真后，保护机会必须消失。
+
+    2026-12-02 收敛前，这里手抄了一份观测比对，结果与引擎漂移过一次（漏了
+    condition_binding）。用「换掉引擎函数能否改变审计结论」把这种漂移钉死。
+    """
+    config, values, snapshots, executed = trace(case='protection')
+    baseline = audit_mechanisms(config, values, snapshots, executed_steps=executed,
+        execution_records=inv.execution_checks(values))['behavior']
+    assert baseline['opportunities']['protection'] == 1
+    with patch.object(inv, 'candidate_contradicted', lambda candidate, records: True):
+        stubbed = audit_mechanisms(config, values, snapshots, executed_steps=executed,
+            execution_records=inv.execution_checks(values))['behavior']
+    assert stubbed['opportunities']['protection'] == 0
+
+
+def test_contradiction_opportunity_is_judged_by_the_engine_function():
+    """同上：把引擎的「新反证」判定换成恒假后，矛盾机会必须消失。"""
+    config, values, snapshots, executed = trace(case='contradiction')
+    baseline = audit_mechanisms(config, values, snapshots, executed_steps=executed,
+        execution_records=inv.execution_checks(values))['behavior']
+    assert baseline['opportunities']['contradiction'] == 1
+    with patch.object(inv, 'fresh_contradiction', lambda candidate, records: (False, [])):
+        stubbed = audit_mechanisms(config, values, snapshots, executed_steps=executed,
+            execution_records=inv.execution_checks(values))['behavior']
+    assert stubbed['opportunities']['contradiction'] == 0

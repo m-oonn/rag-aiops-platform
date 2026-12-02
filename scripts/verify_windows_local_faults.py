@@ -891,15 +891,42 @@ async def evaluate_four_groups(out, launch, set_case, knowledge_url, previous_co
     return record['results']
 
 
-async def preflight_four_group_scenarios(out, tools, target, log, set_case, suite):
-    """Exercise the paid schedule's real resets and Probe windows, without decisions."""
+async def preflight_four_group_scenarios(out, tools, target, log, set_case, suite,
+        previous_cost=None, budget_limit_cny=5, run_budget_cny=None,
+        resume_timeout_authorization=None, selected_order=None):
+    """Exercise the paid schedule's real resets and Probe windows, without decisions.
+
+    It also runs the paid entry checks up front. 2026-12-02: a preflight with a
+    nonexistent --previous-cost and a missing --smoke-review reported ok=true, so the
+    "free gate" could pass while the paid run was certain to fail. Everything that can
+    be decided without spending money is decided here instead.
+    """
     from scripts.verify_probe_observation_boundary import verify_boundary_rounds
     from scripts.evaluation_record import utc_now
-    order = four_group_order(suite)
+    from scripts.evaluate_windows_probe import read_cost_ledger
+    full_order = four_group_order(suite)
+    order = full_order if selected_order is None else selected_order
+    allowed = {(item['case'], item['group']) for item in full_order}
+    keys = [(item.get('case'), item.get('group')) for item in order]
+    if not order or any(key not in allowed for key in keys) or len(set(keys)) != len(keys):
+        raise ValueError('four-group selected order must contain unique slots from the suite')
+    previous = None
+    if previous_cost is not None:
+        previous = read_cost_ledger(previous_cost, for_resume=True, limit_cny=budget_limit_cny,
+            timeout_authorization=resume_timeout_authorization, output=out,
+            run_limit_cny=run_budget_cny)
+        if run_budget_cny is not None and (budget_limit_cny - previous['reserved_cny']
+                < len(order) * run_budget_cny):
+            raise RuntimeError('insufficient cumulative allowance for equal four-group caps')
     fixed = four_group_conditions(out)
     report = {'suite': suite, 'order': order, 'conditions_sha256': fixed,
         'started_at': utc_now(), 'status': 'started', 'recovery': 'pending',
-        'model_calls': 0, 'group_labels_only': True, 'mechanism_effectiveness_verified': False}
+        'model_calls': 0, 'group_labels_only': True, 'mechanism_effectiveness_verified': False,
+        'paid_entry': {'checked': previous is not None,
+            'previous_cost': str(previous_cost) if previous_cost is not None else None,
+            'inherited_requests': len(previous['requests']) if previous is not None else None,
+            'reserved_cny': previous['reserved_cny'] if previous is not None else None,
+            'limit_cny': budget_limit_cny, 'run_budget_cny': run_budget_cny}}
     path = out / 'four-group-scenario-preflight.json'
     lifecycle_observations = []
 
@@ -1264,7 +1291,11 @@ async def verify(out, evaluation_preflight=False, run_model=False, model_stage='
                 return {**snapshot, 'app_pids': [row['pid'] for row in snapshot['listeners'] if row['port'] == app_port],
                     'downstream_pids': [row['pid'] for row in snapshot['listeners'] if row['port'] == dep_port]}
             if scenario_preflight:
-                cases.append(await preflight_four_group_scenarios(out, tools, target, log, set_model_case, four_group_suite))
+                cases.append(await preflight_four_group_scenarios(out, tools, target, log,
+                    set_model_case, four_group_suite, previous_cost=previous_cost,
+                    budget_limit_cny=budget_limit_cny, run_budget_cny=run_budget_cny,
+                    resume_timeout_authorization=resume_timeout_authorization,
+                    selected_order=four_group_slots))
                 report.update(ok=True, evidence_count=len(records),
                     scope='scenario resets and real Probe windows only; no Agent decisions or model calls')
                 engine.dispose()
@@ -1797,9 +1828,13 @@ def main():
     if args.serve is not None:
         serve(args.serve, args.log, args.downstream, args.mode_file, args.stop_file, args.runtime_config)
         return 0
-    if args.run_model and args.model_stage in {'extended', 'four-groups'}:
-        if not args.smoke_review or json.loads(args.smoke_review.read_text(encoding='utf-8')).get('smoke_passed') is not True:
+    if args.smoke_review is not None:
+        if not args.smoke_review.is_file():
+            parser.error('smoke review file does not exist')
+        if json.loads(args.smoke_review.read_text(encoding='utf-8')).get('smoke_passed') is not True:
             parser.error('extended cases require a completed human smoke review')
+    elif args.run_model and args.model_stage in {'extended', 'four-groups'}:
+        parser.error('extended cases require a completed human smoke review')
     if args.run_model and args.model_stage in {'extended', 'knowledge-control', 'latency', 'four-groups'} and not args.previous_cost:
         parser.error('later stages require the cumulative cost ledger; retries must not reset the budget')
     if args.output_dir is not None:

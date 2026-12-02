@@ -347,10 +347,8 @@ def _audit_behavior(snapshots, executed_steps, execution_records):
                         status='active')
         protected = []
         for ident, candidate in updated.items():
-            observations = inv._candidate_observations(candidate, records)
-            expected = (candidate.get('condition') or {}).get('expected')
-            contradicted = bool(observations) and (type(observations[0][1]) is not type(expected)
-                                                   or observations[0][1] != expected)
+            # 「已被反驳」只问引擎：同一规则抄两份必然漂移。
+            contradicted = inv.candidate_contradicted(candidate, records)
             if ((ident not in emitted or ident in rejected)
                     and step - candidate['birth_step'] < config['protection_steps']
                     and candidate['status'] not in {'excluded', 'unavailable', 'dropped'}
@@ -363,10 +361,8 @@ def _audit_behavior(snapshots, executed_steps, execution_records):
                 protected.append(ident)
         leader = saved.get(previous.get('leading_id'))
         observations = inv._candidate_observations(leader, records) if leader else []
-        fresh = {token for _, _, token in observations} - set((leader or {}).get('seen_observations', []))
-        expected = (leader.get('condition') or {}).get('expected') if leader else None
-        contradiction = bool(fresh and observations and (type(observations[0][1]) is not type(expected)
-                                                         or observations[0][1] != expected))
+        # 「本步出现新反证」也只问引擎，与引擎的改向判定共用同一函数。
+        contradiction = bool(inv.fresh_contradiction(leader, records)[0]) if leader else False
         if tracking.get('identity_issues'):
             protected, contradiction = [], False
         opportunities['protection'] += len(protected)
@@ -398,7 +394,7 @@ def _audit_behavior(snapshots, executed_steps, execution_records):
                          and event.get('condition') == leader.get('condition'))
                 if kind == 'contradiction_triggered':
                     valid = (valid and event.get('previous_leader_id') == leader['id'] and ident != leader['id']
-                             and candidate.get('status') in {'active', 'protected'} and not _contradicted(candidate, records))
+                             and candidate.get('status') in {'active', 'protected'} and not inv.candidate_contradicted(candidate, records))
                 else:
                     # Mirror the engine's own eligibility predicate for a replacement
                     # candidate, so "no alternative existed" is judged by the same rule
@@ -406,7 +402,7 @@ def _audit_behavior(snapshots, executed_steps, execution_records):
                     alternatives = [c for c in current.values() if c['id'] != leader['id']
                         and c['status'] in {'active', 'protected'}
                         and c['relation'] != 'contradict' and c.get('condition_binding') == 'bound'
-                        and not _contradicted(c, records) and inv._candidate_check(c, state, records)]
+                        and not inv.candidate_contradicted(c, records) and inv._candidate_check(c, state, records)]
                     # The mechanism layer stopping is a fact about its own candidate
                     # pool: no alternative discriminating check existed.  Other layers
                     # may still schedule a check in the same turn without falsifying
@@ -465,12 +461,6 @@ def _audit_behavior(snapshots, executed_steps, execution_records):
         'no_opportunity': not any(opportunities.values()),
         'candidate_correctness': 'pending_manual_review', 'extra_cost_vs_baseline': 'not_estimated',
         'mechanism_effectiveness_verified': False}
-
-
-def _contradicted(candidate, records):
-    observations = inv._candidate_observations(candidate, records)
-    expected = (candidate.get('condition') or {}).get('expected')
-    return bool(observations) and (type(observations[0][1]) is not type(expected) or observations[0][1] != expected)
 
 
 def _executed_candidate(candidate, check, executions):

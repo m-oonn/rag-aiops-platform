@@ -358,3 +358,55 @@ async def test_free_scenario_preflight_preserves_schedule_failure_and_recovery(e
     assert calls[-1] == 'normal' and record['ended_at']
     assert record['group_labels_only'] is True
     assert prior.read_bytes() == before
+
+def test_scenario_preflight_rejects_a_missing_smoke_review(monkeypatch, tmp_path):
+    """缺失的 smoke review 必须在造场景之前被拒，而不是等付费才失败。"""
+    import sys
+    monkeypatch.setattr(sys, 'argv', ['controller', '--scenario-preflight',
+        '--four-group-suite', 'e2-fault-pair-v1',
+        '--smoke-review', str(tmp_path / 'also-missing.json')])
+    verify = AsyncMock(side_effect=AssertionError('must not create environment'))
+    monkeypatch.setattr(controller, 'verify', verify)
+    with pytest.raises(SystemExit):
+        controller.main()
+
+
+@pytest.mark.asyncio
+async def test_scenario_preflight_rejects_a_missing_ledger(environment, monkeypatch):
+    """账本在 preflight 内部被读：文件不存在就必须失败，而不是当没给。"""
+    from scripts import verify_probe_observation_boundary as boundary
+    out, _ = environment
+
+    async def reset(case):
+        return {'case': case, 'passed': True}
+
+    async def run(tools, target, output, log, reset, scenarios):
+        raise AssertionError('must not build scenarios before the ledger is readable')
+
+    monkeypatch.setattr(boundary, 'verify_boundary_rounds', run)
+    with pytest.raises(OSError):
+        await controller.preflight_four_group_scenarios(out, {}, 'fixture',
+            out / 'app.log', reset, 'e2-fault-pair-v1',
+            previous_cost=out / 'does-not-exist.json', budget_limit_cny=5.0, run_budget_cny=0.1)
+
+
+@pytest.mark.asyncio
+async def test_scenario_preflight_checks_the_ledger_it_is_given(environment, monkeypatch):
+    """给了 --previous-cost 就按付费口径读它：额度不足时预检必须失败。"""
+    from scripts import verify_probe_observation_boundary as boundary
+    out, prior = environment
+
+    async def reset(case):
+        return {'case': case, 'passed': True}
+
+    async def run(tools, target, output, log, reset, scenarios):
+        return {'rounds': len(scenarios), 'evidence_count': 0}
+
+    monkeypatch.setattr(boundary, 'verify_boundary_rounds', run)
+    toolset = {}
+    # 4 个 slot × 0.5 元 = 2 元，而账本只剩 5 - 0.4 = 4.6；把上限压到 1.0 就必然不够。
+    with pytest.raises(RuntimeError, match='insufficient cumulative allowance'):
+        await controller.preflight_four_group_scenarios(out, toolset, 'fixture',
+            out / 'app.log', reset, 'e2-fault-pair-v1', previous_cost=prior,
+            budget_limit_cny=1.0, run_budget_cny=0.5)
+

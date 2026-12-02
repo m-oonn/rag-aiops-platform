@@ -674,8 +674,8 @@ def _decision_memory_context(memory, state=None, records=None):
         for candidate in candidates:
             observations = _candidate_observations(candidate, current)
             expected = (candidate.get('condition') or {}).get('expected')
-            candidate['relation'] = ('support' if type(observations[0][1]) is type(expected)
-                                     and observations[0][1] == expected else 'contradict') if observations else 'neutral'
+            candidate['relation'] = ('support' if observations_support(observations, expected)
+                                     else 'contradict') if observations else 'neutral'
             candidate['evidence_ids'] = [key for key, _, _ in observations]
             candidate['check_rejection'] = (_candidate_check_rejection(candidate, state, current)
                                              if candidate.get('check') else '')
@@ -738,7 +738,7 @@ def _decision_check_agenda(memory, state, records):
             error = error or _candidate_scope_limit(state, alternative) or _candidate_check_rejection(candidate, state, records)
             observations = _candidate_observations(candidate, records)
             expected = (candidate.get('condition') or {}).get('expected')
-            if observations and (type(observations[0][1]) is not type(expected) or observations[0][1] != expected):
+            if observations and not observations_support(observations, expected):
                 error = error or '当前可靠现场观测已反驳有限预期；不据此继续该候选检查。'
             if candidate.get('status') not in {'active', 'protected'}:
                 error = error or '候选状态不再允许从保存检查自动延续。'
@@ -1029,7 +1029,7 @@ def saved_candidate_followup(state, records):
             continue
         observations = _candidate_observations(candidate, records)
         expected = (candidate.get('condition') or {}).get('expected')
-        if observations and (type(observations[0][1]) is not type(expected) or observations[0][1] != expected):
+        if observations and not observations_support(observations, expected):
             continue
         check = _candidate_check(candidate, state, records)
         # Recovery executes only concrete read-only checks, without model reselection.
@@ -1067,8 +1067,7 @@ def _blocked_check_candidate_followup(state, records):
             continue
         observations = _candidate_observations(candidate, records)
         expected = (candidate.get('condition') or {}).get('expected')
-        if observations and (type(observations[0][1]) is not type(expected)
-                             or observations[0][1] != expected):
+        if observations and not observations_support(observations, expected):
             rejected.append({'candidate_id': candidate.get('id', ''), 'reason': '当前可靠现场观测已反驳有限预期'})
             continue
         if (candidate.get('status') == 'protected'
@@ -2077,6 +2076,35 @@ def _candidate_observations(candidate, records):
     return observations
 
 
+def observations_support(observations, expected):
+    """观测值与预期是否一致（类型与取值都相同才算支持）。"""
+    return bool(observations) and type(observations[0][1]) is type(expected) and observations[0][1] == expected
+
+
+def candidate_contradicted(candidate, records):
+    """候选的有限预期是否已被现场观测反驳。
+
+    这是「矛盾」的唯一判定口径。引擎的候选关系、改向资格，以及审计侧的机制
+    机会统计都必须调用它——同一规则抄多份必然漂移（2026-12-02 核对时这里已经
+    漂过一次：保护资格少了一条 condition_binding 判断）。
+    """
+    observations = _candidate_observations(candidate, records)
+    expected = (candidate.get('condition') or {}).get('expected')
+    return bool(observations) and not observations_support(observations, expected)
+
+
+def fresh_contradiction(candidate, records):
+    """本步是否出现了「新的」反驳观测。返回 (是否矛盾, 观测列表)。
+
+    与 candidate_contradicted 的差别只在 fresh：重复读到同一条反证不应反复触发
+    「改向」这种一次性动作，但「该候选已被反驳」这个事实仍然成立。
+    """
+    observations = _candidate_observations(candidate, records)
+    fresh = {token for _, _, token in observations} - set(candidate.get('seen_observations', []))
+    expected = (candidate.get('condition') or {}).get('expected')
+    return bool(fresh and observations and not observations_support(observations, expected)), observations
+
+
 def _candidate_check_rejection(candidate, state, records, *, automatic=False):
     from src.agent.aiops.probe_checks import completed_check_error
     condition = candidate.get('condition')
@@ -2230,11 +2258,8 @@ def _apply_investigation_mechanisms(state, decision, records, *, policy_selected
     old_leader = candidates.get(previous.get('leading_id'))
     contradicted_leader = None
     if old_leader:
-        observations = _candidate_observations(old_leader, records)
-        fresh = {token for _, _, token in observations} - set(old_leader['seen_observations'])
-        expected = (old_leader.get('condition') or {}).get('expected')
-        if fresh and observations and (type(observations[0][1]) is not type(expected)
-                                       or observations[0][1] != expected):
+        contradicted, observations = fresh_contradiction(old_leader, records)
+        if contradicted:
             contradicted_leader = {**deepcopy(old_leader), 'evidence_ids': [key for key, _, _ in observations]}
     primary = Alternative(explanation=decision.hypothesis, status='unresolved', hypothesis_id=decision.hypothesis_id,
         condition=decision.hypothesis_condition, check=CandidateCheck(
@@ -2320,8 +2345,8 @@ def _apply_investigation_mechanisms(state, decision, records, *, policy_selected
         observations = _candidate_observations(candidate, records)
         fresh = {token for _, _, token in observations} - set(candidate['seen_observations'])
         expected = (candidate.get('condition') or {}).get('expected')
-        candidate['relation'] = ('support' if type(observations[0][1]) is type(expected)
-                                 and observations[0][1] == expected else 'contradict') if observations else 'neutral'
+        candidate['relation'] = ('support' if observations_support(observations, expected)
+                                 else 'contradict') if observations else 'neutral'
         evidence_ids = [key for key, _, _ in observations]
         candidate['evidence_history'] = sorted(set(candidate.get('evidence_history', candidate.get('evidence_ids', [])))
                                                 | set(evidence_ids))
