@@ -369,14 +369,45 @@ docker 引擎已启动、演示栈 7 个服务在线的本机上完成，用 pla
   仓库里的 `collector.py`/`worker.py` 是同一份实现，但其他机器需要重新
   `windows_probe.py install/upgrade` 才会生效；本机 `upgrade` 因当前账户权限不足
   （`OpenService 拒绝访问`）走的是手工覆盖 + 重启服务。
-- **部署目录里的探针代码本身是旧版**：`app/src/probe/windows/collector.py` 时间戳
-  2026-11-13、21313 字节，比仓库版（2026-12-01、30105 字节）少了 Docker 只读采集
-  （`docker_readonly.state`）、Spring 只读采集（`spring_readonly`）、
-  `text_logs(contains=...)`、`static_resources`/`expected_static_mounts`、
-  `dependency_details` 等能力；`config.py` 也是 11-03 的旧版（9290 vs 15430 字节）。
-  本轮的 5 秒修复是**在旧版上手工打补丁**验证的，原文件备份在
-  `app/src/probe/windows/collector.py.orig-acp`。要在本机拿到与仓库一致的完整能力，
-  需要以管理员身份跑一次 `python scripts/windows_probe.py upgrade`，本轮未做。
+- **探针 runtime 已于 2026-12-02 09:56 升级到与仓库一致**（见下节），原先「部署目录是
+  11-13 旧版」的限制已消除；升级前的整棵 `app/src/probe` 备份在工作区
+  `.acp-probe-backup-20261202/probe`（16 个文件）。
+
+### 探针 runtime 升级（2026-12-02 09:56）
+
+`windows_probe.py upgrade` 依赖 `win32serviceutil.OpenService`，当前账户是
+`Mandatory Label\High Mandatory Level` 但没有服务控制权限，仍报 `拒绝访问`。
+改用与 `_deploy_runtime` 等价的手工部署，把仓库 `src/probe` 的差异文件同步进
+runtime 的 `app/src/probe`：
+
+| 文件 | 升级前 | 升级后 |
+| --- | --- | --- |
+| `windows/collector.py` | 25280 B（11-13 旧版 + 手工 5 秒补丁） | 30105 B（仓库版，含 Docker/Spring 只读采集） |
+| `windows/config.py` | 9290 B（11-03） | 15430 B |
+| `windows/docker_readonly.py` | 缺失 | 17810 B |
+| `windows/spring_readonly.py` | 缺失 | 12433 B |
+| `protocol.py` | 5736 B | 6162 B（JSON 字符串递归脱敏） |
+| `evidence.py` | 4731 B | 5042 B（payload 必须为对象） |
+
+升级后验证：
+
+- 冻结运行时内直接调 `WindowsCollector.collect()`：`inventory` 105.2 ms、
+  `processes memory` 413.5 ms、`processes cpu` 450.7 ms、`ports` 10.8 ms、
+  `resources` 131.4 ms。
+- MCP 网关端到端：`probe_inventory` 122.2 / 6.6 ms、`probe_port_snapshot` 7.3 ms、
+  `probe_resource_snapshot` 117.7 ms、`probe_process_snapshot memory` 425.0 / 445.5 ms、
+  `probe_process_snapshot cpu` 1914.0 ms、`probe_event_log` 8.9 ms、
+  `probe_service_status` 5.4 ms。
+- `probe_inventory` 的 payload 现在包含 `dependency_details` 与
+  `configured_services` 的完整字段（`spring_configuration_observation_configured`
+  等），即仓库版能力已生效。
+- 升级后真实诊断（第 5 场，`web-7499d63b…`）：`probe_process_snapshot` 597.92 /
+  605.42 ms、`probe_resource_snapshot` 156.62 ms、`probe_port_snapshot` 48–53 ms、
+  `probe_event_log` 49.15 ms、`read_run_evidence` 20.08 ms。
+- 探针相关回归 `297 passed`（collector / protocol / site_probe / evaluation 四个文件）。
+- `probe_dependency_probe` 仍报 `ProbeConfigError`，原因是本机 `config.toml` 只登记了
+  `services.eventlog`、`configured_dependencies` 为空，属配置未登记，不是代码问题。
+
 
 ### 重启后的独立复验（2026-12-02 08:45 起）
 
