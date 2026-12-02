@@ -16,7 +16,7 @@
 | 核对中新发现 | 1 | 降级后永不恢复（**已修**） |
 
 > 核对当天修了 5 条：7 与 6 在 `5c647dd`（矛盾判定收敛为引擎唯一函数、免费预检真正
-> 校验付费入口），3 与 9 与「降级后永不恢复」在 `08c2b8f`（降级后重连并补齐本地增量、
+> 校验付费入口），3 与 9 与「降级后永不恢复」在 `a6096e0`（降级后重连并补齐本地增量、
 > 日志按进程分片）。每条的具体改法与实测见各自小节末尾的「已修」段。
 >
 > 仍没落地的两条：5（部署物没有源码指纹）与 8（多跳上下文仍含被过滤片段）。
@@ -85,7 +85,7 @@
 - 后果一：Milvus 不可用期间写入的数据，Milvus 恢复后**不在 Milvus 里**，只在本地文件里，而检索走 Milvus → 那批数据静默消失。
 - 后果二：Milvus 可用期间也在双写本地，两份副本随时可能分叉，没人知道哪份是对的。
 - 判定：这条我在文档里写了三次，代码一行没动。
-- **已修（`08c2b8f`）**：`MilvusClient` 增加降级后重连与恢复时补齐。
+- **已修（`a6096e0`）**：`MilvusClient` 增加降级后重连与恢复时补齐。
   - `_schedule_reconnect()` 按 `settings.MILVUS_RECONNECT_SECONDS`（默认 30 秒，0 = 关闭）
     排下一次尝试时刻；`_ensure_available()` 在 `insert` / `search` / `flush_now` /
     `delete_by_kb_id` 四处入口先调用它，到点才重连，失败就重新排期，不抛异常。
@@ -203,7 +203,7 @@ logger.add(
 - 现状：`logs/processing.log` 停在 **9999963 B**（早已超过 10 MB），轮转一直失败。
 - 每跑一次付费验收就刷一屏 `PermissionError: [WinError 32] 另一个程序正在使用此文件`。
 - 判定：我自己在文档里把它列为「真实缺陷，修法方向是按进程分文件」，然后没修。
-- **已修（`08c2b8f`）**：`src/utils/logger.py` 的文件 sink 改为按进程分片
+- **已修（`a6096e0`）**：`src/utils/logger.py` 的文件 sink 改为按进程分片
   `logs/processing-{pid}.log`，格式、`rotation="10 MB"`、`retention="1 week"` 全部不变；
   显式设 `RAG_LOG_SHARED_FILE=1` 时回到旧的共享文件行为。
   - 实测：`_log_file_name()` 返回 `logs/processing-28932.log`，日志正常落盘，
@@ -232,7 +232,7 @@ logger.add(
 现场对应：12-01 那次 Milvus 卡在 `loading`，健康检查如实报了 `degraded`，
 但即使把 Milvus 修好，后端不重启也不会用它。
 
-**已修（`08c2b8f`）**：`_available` 不再只在 `__init__` 赋值。`_ensure_available()` 会在
+**已修（`a6096e0`）**：`_available` 不再只在 `__init__` 赋值。`_ensure_available()` 会在
 每次读写入口按间隔尝试重连，成功后切回 Milvus 并把降级期写入补齐（见第 3 条「已修」段）。
 `_next_attempt` 用 `None` 表示「不重连」，与「到点可重连」区分开——早前用 `0.0` 表示
 关闭时，`time.monotonic() < 0.0` 恒假，等于「每调用一次就重连一次」，这是写测试时才发现的。
