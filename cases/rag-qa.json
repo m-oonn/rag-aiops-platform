@@ -15,7 +15,7 @@
       "flow_refs": ["FLOW-RAG-QUERY"],
       "applicability": "适用于既未选助手也未选知识库的提问；只要选了其中任一，就应走 CASE-RAG-002。",
       "preconditions": [
-        "Web 控制台可访问（前端 axios baseURL 为 /api/v1，见 frontend/src/api/index.js:4）",
+        "Web 控制台可访问（前端请求统一走 frontend/src/lib/api.js:31 的 /api/v1 前缀）",
         "已登录并停留在 /chat 页",
         "左侧『选择助手』下拉为空、『直接选择知识库（旧版）』下拉也为空"
       ],
@@ -494,17 +494,19 @@
         "构造一个稳定可复现的问题（同一知识库、同一问法，连续两次结果集合应基本一致）"
       ],
       "steps": [
-        "1. 在 /chat 页选中该助手，提问固定问题 Q，记录 source_documents 的条数与每项 id/score",
-        "2. 打开助手配置面板，把『Top-K』滑块从 5 拉到 20、把『重排序』开关关闭，点保存（出现『已保存为 vX.Y.Z』提示）",
+        "1. 在 /chat 页选中该助手，「检索数量」留空（表示跟随助手配置），提问固定问题 Q，记录 source_documents 的条数与每项 id/score",
+        "2. 打开助手配置面板，把『检索数量』从 5 改为 20，点保存（出现『已保存为 vX.Y.Z』提示）",
         "3. 用 PUT /api/v1/assistants/{id} 之后的 GET 确认 rag_config 已变为 {\"top_k\":20,\"enable_rerank\":false}",
-        "4. 新建会话后再问同一个问题 Q，记录 source_documents 的条数与每项 id/score",
-        "5. 比较两次结果的条数与 id 集合"
+        "4. 新建会话后再问同一个问题 Q（同样不填检索数量），记录 source_documents 的条数与每项 id/score",
+        "5. 再发一次同样的请求，显式传 \"top_k\": 3，记录条数 N3",
+        "6. 比较三次结果的条数与 id 集合"
       ],
       "expected": [
         "步骤3：assistant.rag_config 确已写入新值（配置层生效）",
-        "步骤4：source_documents 条数仍 ≤ 5（top_k 未被消费），与步骤1 一致",
-        "步骤5：两次 id 集合相同、score 序列相同（enable_rerank 开关未影响重排）",
-        "结论：助手面板的 Top-K 与重排序对本模块检索行为无效"
+        "步骤4：source_documents 条数随 rag_config.top_k=20 变大（助手的 top_k 被消费），与步骤1 不同",
+        "步骤5：N3 ≤ 3，显式请求值覆盖助手配置",
+        "步骤6：助手 enable_rerank=false 时即使全局 ENABLE_RERANK=true 也不调用 reranker（日志无重排记录）",
+        "结论：助手面板的检索数量与重排序开关会真实影响本模块检索行为"
       ],
       "evaluation_mode": "binary",
       "comparison_dimensions": ["配置改动前/后 source_documents 条数", "配置改动前/后 score 序列"],
@@ -522,11 +524,13 @@
       "required_capabilities": ["authenticated_http_client", "model_service_available"],
       "resource_requirements": ["助手 + 含多文档的知识库", "可用 LLM/embedding/rerank 服务"],
       "resource_refs": [
-        "src/services/rag_service.py:84-92",
-        "src/api/routers/chat.py:22-40",
-        "src/api/routers/chat.py:133-142",
+        "src/services/rag_service.py:52-71",
+        "src/services/rag_service.py:135-140",
+        "src/api/routers/chat.py:27",
+        "src/api/routers/chat.py:133-150",
         "src/api/routers/assistant.py:24",
-        "src/database/models.py:188"
+        "src/database/models.py:188",
+        "tests/test_assistant_rag_config.py"
       ],
       "dependencies": [],
       "timeout_seconds": 240,

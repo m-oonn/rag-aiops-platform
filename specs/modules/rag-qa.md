@@ -193,12 +193,13 @@
 - **source**：`src/services/rag_service.py:174-194,294-335`、`src/settings.py:127-128`
 - **requirement_refs**：REQ-RAG-006　**basis**：observed
 
-### RULE-RAG-018 助手 rag_config 不被读取
-- **要求**：`RAGService.query` 只允许读 `system_prompt / agent_ids / agents / llm_model / temperature / memory_config`；**不得**读 `rag_config`。`top_k` 只能来自 `ChatRequest.top_k`（默认 5），rerank 只能受 `settings.ENABLE_RERANK` 控制。
-- **适用条件**：带 `assistant_id` 的问答。
-- **可观察**：把助手 `rag_config.top_k` 从 5 改成 20、`enable_rerank` 改为 false 后，同一问题的 `source_documents` 数量与顺序**不变**（在检索结果稳定的前提下）。
-- **source**：`src/services/rag_service.py:84-92`、`src/api/routers/chat.py:22-40,133-142`、`src/database/models.py:188`
+### RULE-RAG-018 助手 rag_config 的 top_k 与重排开关必须参与检索
+- **要求**：`RAGService.query` 必须读 `assistant_config["rag_config"]`。`top_k` 的回退顺序固定为「请求显式传值 > 助手 `rag_config.top_k` > 默认 5」，取值夹在 `[1, 50]`，非法值打 warning 后跳过；`enable_rerank` 缺失时回落 `settings.ENABLE_RERANK`。三条检索路径（单跳 / 多跳 / Agent 增强）都必须使用这次解析出的 `rerank`，**不得**各自直接读全局开关。`ChatRequest.top_k` 的默认值必须是 `None`（而不是 5），否则调用方无法区分"用户选了 5"与"没填"，助手配置永远被覆盖。
+- **适用条件**：带 `assistant_id` 的问答；不带助手时行为保持不变。
+- **可观察**：助手 `rag_config.top_k=20` 且聊天页「检索数量」留空 → `source_documents` 可达 20 条；助手 `enable_rerank=false` 而全局 `ENABLE_RERANK=true` → `reranker.rerank` 不被调用。
+- **source**：`src/services/rag_service.py:52-71,118-140,228-241,256-264,292-314,362-394`、`src/api/routers/chat.py:27,133-150`、`tests/test_assistant_rag_config.py`
 - **requirement_refs**：REQ-RAG-007　**basis**：observed
+- **注**：`hybrid_weight` / `rerank_top_n` 不在此规则内——检索层没有对应参数，仍不生效（见 `specs/questions.md` Q-07）。
 
 ### RULE-RAG-019 无效知识库静默丢弃
 - **要求**：`valid_kb_ids` 只保留 `owner_id == current_user.id` 或 `is_public=True` 的库；被过滤掉时**不得**返回 4xx。
@@ -285,8 +286,8 @@
 | ASRT-RAG-014 | 问一个知识库完全无关的问题 → 答案文本含 `根据提供的信息无法回答`（或等价中文表述），`source_documents` 为空或分数极低 | RULE-RAG-013 | REQ-RAG-005 | observed（判定为 graded） |
 | ASRT-RAG-015 | 同一 `kb_id`、同一问题连续两次请求：第一次在服务启动后（触发索引建立），随后上传新文档至 `status=2`，再问一个只在新文档里出现的字面词 → 该词内容**不出现**在结果中；而 `POST /knowledge-bases/{kb_id}/search` 同词可命中 | RULE-RAG-009, RULE-RAG-019(kb-ingest) | REQ-RAG-003 | observed |
 | ASRT-RAG-016 | 记录 `POST /chat/` 请求前的时间戳，响应返回后再请求一次同一问题，比较两次响应中 `source_documents` 的 `score` 集合：正常联网时第一次为 rerank 相关性分（0–1 小数），断网/使 DashScope 返回非 200 时为原始检索分；两次均 HTTP 200 | RULE-RAG-011 | REQ-RAG-004 | observed |
-| ASRT-RAG-017 | 助手 `rag_config` 由 `{"top_k":5,"enable_rerank":true}` 改为 `{"top_k":20,"enable_rerank":false}`，保存后同一问题再问：`source_documents` 的条数 ≤ 5 且与改前一致（不变） | RULE-RAG-018 | REQ-RAG-007 | observed |
-| ASRT-RAG-018 | 助手 `rag_config.top_k=1` 时同一问题仍返回 5 条来源（证明该配置未被消费） | RULE-RAG-018 | REQ-RAG-007 | observed |
+| ASRT-RAG-017 | 助手 `rag_config` 由 `{"top_k":5,"enable_rerank":true}` 改为 `{"top_k":20,"enable_rerank":false}`，聊天页「检索数量」留空，保存后同一问题再问：`source_documents` 条数随 `top_k` 变化，且 `reranker.rerank` 不再被调用（日志无重排记录） | RULE-RAG-018 | REQ-RAG-007 | observed（单测锁定，见 `tests/test_assistant_rag_config.py`） |
+| ASRT-RAG-018 | 助手 `rag_config.top_k=1` 时同一问题最多返回 1 条来源；请求显式传 `top_k=20` 时返回 20 条以内的助手配置被覆盖（证明「请求 > 助手 > 全局」的回退顺序） | RULE-RAG-018 | REQ-RAG-007 | observed（单测锁定） |
 | ASRT-RAG-019 | 故障注入使 LLM 抛异常且 fallback 也失败 → HTTP **200**，`answer` 以 `Error generating response:` 开头 | RULE-RAG-022 | REQ-RAG-010 | observed |
 | ASRT-RAG-020 | 同一会话连续提 12 轮，每轮问题不同；第 12 轮的回答不引用第 1 轮内容（窗口 10）——通过日志或让模型复述第 1 轮内容判定 | RULE-RAG-023 | REQ-RAG-008 | observed（graded） |
 | ASRT-RAG-021 | 停止 Redis 后提问 → HTTP 200，答案正常，仅无历史上下文；`GET /chat/sessions/{id}/messages` 仍返回历史（来自 SQLite） | RULE-RAG-023 | REQ-RAG-008 | observed |

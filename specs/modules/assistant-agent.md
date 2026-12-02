@@ -44,11 +44,11 @@
 
 | ID | 功能单元（用户视角） | 入口 | requirement_refs | source |
 | --- | --- | --- | --- | --- |
-| FEAT-AGENT-001 | 建一个助手并配好模型、提示词、知识库与工具，之后能改能删 | `/assistants` 新建与编辑表单 | REQ-AGENT-001 | `src/api/routers/assistant.py:59-147`、`frontend/src/views/Assistant.vue:481-527` |
+| FEAT-AGENT-001 | 建一个助手并配好模型、提示词、知识库与工具，之后能改能删 | `/assistants` 新建与编辑表单 | REQ-AGENT-001 | `src/api/routers/assistant.py:59-147`、`frontend/src/views/Applications.vue:163-195` |
 | FEAT-AGENT-002 | 只看得到自己的助手与 Agent；越权访问被挡住，非法入参被拒绝 | 各端点的归属与校验层 | REQ-AGENT-001, REQ-AGENT-005 | `src/api/routers/assistant.py:66-75,103-114`、`src/api/routers/agent.py:214-225,40-118` |
-| FEAT-AGENT-003 | 给助手存一份版本快照，之后能翻历史、能回滚 | 「保存版本」与版本列表 | REQ-AGENT-002 | `src/api/routers/assistant.py:172-212`、`frontend/src/views/Assistant.vue:472-560` |
-| FEAT-AGENT-004 | 助手里的检索参数（top_k / rerank）在问答中生效 | 表单 `rag_config` 区块 | REQ-AGENT-003 | `frontend/src/views/Assistant.vue:80-94`、`src/services/rag_service.py:84-103` |
-| FEAT-AGENT-005 | 助手记得住本轮对话的前几轮，长记忆暂不可用 | 表单 `memory_config` 区块 | REQ-AGENT-004 | `frontend/src/views/Assistant.vue:55-61`、`src/services/memory_service.py:30-76` |
+| FEAT-AGENT-003 | 给助手存一份版本快照，之后能翻历史、能回滚 | 「保存版本」与版本列表 | REQ-AGENT-002 | `src/api/routers/assistant.py:172-212`、`frontend/src/views/Applications.vue:160-200` |
+| FEAT-AGENT-004 | 助手里的检索参数（top_k / rerank）在问答中生效 | 表单 `rag_config` 区块 | REQ-AGENT-003 | `frontend/src/views/Applications.vue:114-130`、`src/services/rag_service.py:84-103` |
+| FEAT-AGENT-005 | 助手记得住本轮对话的前几轮，长记忆暂不可用 | 表单 `memory_config` 区块 | REQ-AGENT-004 | `frontend/src/views/Applications.vue:120-127`、`src/services/memory_service.py:30-76` |
 | FEAT-AGENT-006 | 建一个 Agent 并配好 LLM 与 MCP 工具，能带工具跑一次查询 | `/agents` 表单 + `POST /agents/{id}/execute`（**执行无界面**） | REQ-AGENT-006 | `src/api/routers/agent.py:176-290`、`src/services/agent_tool_service.py:118-256` |
 | FEAT-AGENT-007 | 助手挂上 Agent 后，提问改走 Agent 链路并带回工具调用记录 | 表单 `agent_ids` 多选 | REQ-AGENT-007 | `src/services/rag_service.py:196-228`、`src/api/routers/chat.py:125-142` |
 
@@ -135,21 +135,21 @@
 - **requirement_refs**：REQ-AGENT-002
 - **basis**：observed
 
-### RULE-AGENT-010 rag_config 写入但不被消费
+### RULE-AGENT-010 rag_config 的 top_k 与重排开关参与检索
 
-- **要求**：现状为 `rag_config` 随 `Assistant` 落库并进入 `assistant_config`，但 `RAGService.query()` 内无 `rag_config` 读取点；检索用入参 `top_k`，重排用全局 `settings.ENABLE_RERANK`。
+- **要求**：`rag_config` 随 `Assistant` 落库并进入 `assistant_config`，`RAGService.query()` 必须读取它：`top_k = _resolve_top_k(请求值, rag_config)`，回退顺序为「请求显式传值 > 助手 `rag_config.top_k` > 默认 5」，取值夹在 `[1, 50]`、非法值打 warning 跳过；`enable_rerank` 缺失时回落 `settings.ENABLE_RERANK`。单跳 / 多跳 / Agent 增强三条路径都必须使用解析后的 `rerank`。`ChatRequest.top_k` 默认值必须是 `None`。
 - **适用条件**：任何通过聊天入口使用助手的场景。
-- **可观察**：把 `rag_config.top_k` 从 1 改到 20 后同一问题提问，`source_documents` 条数与内容不变；改 `ENABLE_RERANK` 才影响重排。
-- **source**：`src/api/routers/chat.py:138`、`src/services/rag_service.py:84-103`、`src/services/rag_service.py:241`、`src/services/rag_service.py:250-253`
+- **可观察**：把 `rag_config.top_k` 从 1 改到 20 后同一问题提问，`source_documents` 条数随之变化；助手 `enable_rerank=false` 时即使全局 `ENABLE_RERANK=true` 也不调用 `reranker.rerank`。
+- **source**：`src/api/routers/chat.py:27,133-150`、`src/services/rag_service.py:52-71,118-140,228-241,256-264,292-314,362-394`、`tests/test_assistant_rag_config.py`
 - **requirement_refs**：REQ-AGENT-003
 - **basis**：observed
 
 ### RULE-AGENT-011 hybrid_weight 与 rerank_top_n 无消费者
 
-- **要求**：现状为前端可编辑的 `rag_config.hybrid_weight`、`rag_config.rerank_top_n` 在 `src/` 内无任何读取点。
+- **要求**：`rag_config.hybrid_weight`、`rag_config.rerank_top_n` 在 `src/` 内无任何读取点——`HybridRetriever.retrieve` 没有对应参数，`DashScopeReranker.rerank` 的 top_n 取自 `settings.RERANK_TOP_N`。这两个字段属于"存了但不生效"，与已接线的 `top_k`/`enable_rerank` 不同。
 - **适用条件**：助手配置表单。
 - **可观察**：`grep -rn "hybrid_weight" src/` 与 `grep -rn "rerank_top_n" src/` 均无命中。
-- **source**：`frontend/src/views/Assistant.vue:80-94`
+- **source**：`frontend/src/views/Applications.vue:475-487`、`frontend/src/lib/applications.js:36-41`、`src/retrieval/hybrid_retriever.py:151-158`、`src/retrieval/reranker.py:12-18`
 - **requirement_refs**：REQ-AGENT-003
 - **basis**：observed
 
@@ -306,21 +306,21 @@
 - **requirement_refs**：REQ-AGENT-007
 - **basis**：observed
 
-### RULE-AGENT-029 execute 端点无前端调用方
+### RULE-AGENT-029 智能体试运行入口与 execute 调用
 
-- **要求**：现状为前端 `frontend/src/views/Agent.vue` 全文无 `/agents/{id}/execute` 调用，Agent 执行只能由接口或脚本触发。
-- **适用条件**：全部前端页面。
-- **可观察**：`grep -n "execute" frontend/src/views/Agent.vue` 仅命中 `'plan_execute'` 选项、`execute_code` 复选框与类型映射函数，无 HTTP 调用。
-- **source**：`frontend/src/views/Agent.vue:1-451`
+- **要求**：前端在「智能体」列表行提供「试运行」入口，弹窗提交后向 `POST /api/v1/agents/{agent_id}/execute` 发起 `{query}` 请求并展示 `answer` 与 `tool_calls`。不要求流式。
+- **适用条件**：`frontend/src/views/Applications.vue` 的 `kind="agents"` 分支。
+- **可观察**：点某行「试运行」→ 弹窗标题含「· 试运行」→ 输入任务并提交 → Network 面板出现 `POST /api/v1/agents/{id}/execute`（body `{"query": ...}`）→ 弹窗内渲染「执行结果」小节。
+- **source**：`frontend/src/views/Applications.vue:213-227`（execute 函数）、`:350-360`（试运行按钮）、`:601-640`（弹窗）、`src/api/routers/agent.py:275-290`
 - **requirement_refs**：REQ-AGENT-006
 - **basis**：observed
 
 ### RULE-AGENT-030 前端不发送 tools_config
 
 - **要求**：现状为前端保存 Agent 时显式不发送 `tools_config`（避免后端 `dict[str, MCPServerConfig]` 校验 422），并把 `llm_config.model_name` → `model`、`execution_config.timeout` → `llm_timeout`+`tool_timeout`、`retry_times` → `max_iterations`。
-- **适用条件**：`frontend/src/views/Agent.vue` 保存动作。
+- **适用条件**：`frontend/src/views/Applications.vue` 保存动作。
 - **可观察**：从界面创建 Agent 后，`GET /agents/{id}` 的 `tools_config` 为空/未设置；`execution_config` 的 `llm_timeout` 与 `tool_timeout` 数值相同。
-- **source**：`frontend/src/views/Agent.vue:383-399`
+- **source**：`frontend/src/views/Applications.vue:114-130`
 - **requirement_refs**：REQ-AGENT-005
 - **basis**：observed
 
@@ -337,7 +337,7 @@
 | ASRT-AGENT-007 | `POST /api/v1/assistants/` 的 `agent_ids` 传他人 Agent id 返回 200，且回读该 id（无归属校验） | RULE-AGENT-007 | REQ-AGENT-001、REQ-AGENT-007 | observed |
 | ASRT-AGENT-008 | `POST /api/v1/assistants/{id}/versions` 传空 body `{}` 返回 200 且 message 等于 `'Version saved'`，随后 `GET .../versions` 出现 `config` 为 `{}` 的记录 | RULE-AGENT-008 | REQ-AGENT-002 | observed |
 | ASRT-AGENT-009 | 删除助手后 `SELECT count(*) FROM assistant_versions WHERE assistant_id=<该 id>` 等于 0 | RULE-AGENT-009 | REQ-AGENT-002 | observed |
-| ASRT-AGENT-010 | 把助手 `rag_config.top_k` 从 1 改到 20，同一问题两次 `POST /api/v1/chat/` 的 `source_documents` 条数相同（配置未被消费） | RULE-AGENT-010 | REQ-AGENT-003 | observed |
+| ASRT-AGENT-010 | 把助手 `rag_config.top_k` 从 1 改到 20，聊天页「检索数量」留空，同一问题两次 `POST /api/v1/chat/` 的 `source_documents` 条数随助手配置变化；显式传 `top_k` 时被请求值覆盖 | RULE-AGENT-010 | REQ-AGENT-003 | observed（单测锁定 `tests/test_assistant_rag_config.py`） |
 | ASRT-AGENT-011 | `grep -rn "hybrid_weight" src/` 与 `grep -rn "rerank_top_n" src/` 均无输出 | RULE-AGENT-011 | REQ-AGENT-003 | observed |
 | ASRT-AGENT-012 | 在同一 `session_id` 连问两轮后，Redis 键 `session:{session_id}:history` 的 `LLEN` 大于 0 且不超过 `MEMORY_HISTORY_LIMIT` | RULE-AGENT-012 | REQ-AGENT-004 | observed |
 | ASRT-AGENT-013 | 把 `memory_config.enable_long_term` 设为 true 与 false 各问一次，两次回答的 context 中均不含长期记忆片段（`long_term_context` 恒空） | RULE-AGENT-013 | REQ-AGENT-004 | observed |
@@ -350,18 +350,18 @@
 | ASRT-AGENT-020 | `POST /api/v1/agents/{id}/execute` 传 `{"query": "你好"}` 返回 HTTP 200，响应体键集合恰为 `{query, answer, tool_calls, degradation}` | RULE-AGENT-020 | REQ-AGENT-006 | observed |
 | ASRT-AGENT-021 | 给 Agent 配一个不可达的 MCP `url` 后执行，返回 200 且 `degradation` 等于 `"tools_unavailable"`、`tool_calls` 为空数组 | RULE-AGENT-021 | REQ-AGENT-006 | observed |
 | ASRT-AGENT-022 | 执行后 `agent_execution_logs` 最新行的 `tool_count` 等于响应体 `tool_calls` 长度、`degradation` 与响应体一致 | RULE-AGENT-026 | REQ-AGENT-006 | observed |
-| ASRT-AGENT-023 | `grep -n "execute" frontend/src/views/Agent.vue` 无 `/agents/` 的 HTTP 调用行（仅命中类型字符串与权限复选框文案） | RULE-AGENT-029 | REQ-AGENT-006 | observed |
+| ASRT-AGENT-023 | 点智能体行「试运行」提交任务后，Network 出现 `POST /api/v1/agents/{id}/execute`（body 仅含 `query`），响应渲染「执行结果」与工具调用列表 | RULE-AGENT-029 | REQ-AGENT-006 | observed |
 | ASRT-AGENT-024 | 界面创建 Agent 后 `GET /api/v1/agents/{id}` 的 `tools_config` 为空，且 `execution_config.llm_timeout` 等于 `tool_timeout` | RULE-AGENT-030 | REQ-AGENT-005 | observed |
 | ASRT-AGENT-025 | 执行后 `SELECT trace_id, latency_ms FROM agent_execution_logs ORDER BY id DESC LIMIT 1` 两列均为 NULL | RULE-AGENT-026 | REQ-AGENT-006 | observed |
 | ASRT-AGENT-026 | 配两个 `agent_ids` 的助手提问一次，`agent_execution_logs` 只新增 1 行且 `agent_id` 等于第一个 Agent 的 id | RULE-AGENT-027 | REQ-AGENT-007 | observed |
 | ASRT-AGENT-027 | 助手带 `agent_ids` 时 `POST /api/v1/chat/` 响应体含 `tool_calls` 键 | RULE-AGENT-028 | REQ-AGENT-007 | observed |
 | ASRT-AGENT-028 | 模型白名单外的 `llm_config.model`（如 `"not-a-model"`）不影响执行成功，返回 200 | RULE-AGENT-025 | REQ-AGENT-006 | observed |
-| ASRT-AGENT-029 | `grep -rn "/agents/" frontend/src/` 的输出中不存在含 `execute` 的 URL 拼接（无任何视图调用 `POST /agents/{id}/execute`）；且 `frontend/src/views/Agent.vue:375-416` 构造的 payload 不含 `tools_config` 键 | RULE-AGENT-029、RULE-AGENT-030 | REQ-AGENT-006、REQ-AGENT-007 | observed |
+| ASRT-AGENT-029 | `grep -rn "/agents/" frontend/src/` 的输出中，`execute` 调用只出现在 `frontend/src/views/Applications.vue:218`（一处）；且 `frontend/src/views/Applications.vue:114-130` 构造的 payload 不含 `tools_config` 键 | RULE-AGENT-029、RULE-AGENT-030 | REQ-AGENT-006、REQ-AGENT-007 | observed |
 
 ## 4. 未决
 
-- SPEC_GAP-1：`rag_config` 应为"生效"还是"下线"未定（RULE-AGENT-010、RULE-AGENT-011 只描述现状）。已登记 `specs/questions.md` Q-07。
-- SPEC_GAP-2：`POST /agents/{id}/execute` 无前端调用方，是否补界面未定（RULE-AGENT-029）。已登记 Q-29。
+- SPEC_GAP-1：`rag_config.hybrid_weight` / `rerank_top_n` 应为"改检索层接线"还是"从前后端下线"未定（RULE-AGENT-011 只描述现状）。`top_k`/`enable_rerank` 已于 2026-12-02 接线，见 RULE-AGENT-010。已登记 `specs/questions.md` Q-07。
+- SPEC_GAP-2：智能体「试运行」已接 `POST /agents/{id}/execute`（RULE-AGENT-029），但试运行结果是同步一次性返回、无流式与过程可见性，是否满足运维使用未定。已登记 Q-29。
 - SPEC_GAP-3：`agent_ids` 无归属校验 + 只取 `agents[0]`，是否属缺陷需产品定性（RULE-AGENT-007、RULE-AGENT-027）。
 - SPEC_GAP-4：`Agent.type` 三值是否应有不同执行策略未定（RULE-AGENT-015 只记录"无约束且无分派"）。
 - SPEC_GAP-5：`trace_id`、`latency_ms` 恒空是否可接受未定（RULE-AGENT-026）。

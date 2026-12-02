@@ -171,7 +171,7 @@ flowchart TD
 
 **降级后的可观察差异**：重排成功时 score 是 rerank 相关性分（0–1 语义）；降级时 score 是原始检索分（向量 L2 距离或 BM25 归一化分）。**界面只显示两位小数，用户无法区分这两种数值来源**。
 
-**重要：助手面板里的"重排序"开关不生效** —— 见 REQ-RAG-007。
+**重排序开关的口径**：全局 `settings.ENABLE_RERANK` 仍是默认值，助手 `rag_config.enable_rerank` 可以覆盖它（见 REQ-RAG-007）；两者都没有时才用全局值。
 
 **三态**：已实现、已启用（默认开）。在线调用是否成功取决于 DashScope 网络与 key，本轮不联网 → `unresolved`。
 
@@ -219,20 +219,23 @@ flowchart TD
 
 ---
 
-### REQ-RAG-007 助手配置：能保存、能透传、但检索参数不生效
+### REQ-RAG-007 助手检索参数：`top_k` 与重排开关生效，`hybrid_weight` 仍未接线
+
+1. 前端助手表单（`frontend/src/views/Applications.vue:475-487`）只有「检索数量」一个输入（1–50），保存时写入 `rag_config.top_k`（`frontend/src/lib/applications.js:36-41`）；后端默认 `{"top_k": 5, "enable_rerank": True}`（`src/api/routers/assistant.py:24`），字段是 JSON（`src/database/models.py:188`）。
+2. `chat.py` 把 `"rag_config": assistant.rag_config` 塞进 `assistant_config` 传给 `RAGService.query`（`src/api/routers/chat.py:133-142`）。
+3. **`RAGService.query` 现在会读 `rag_config`**（`src/services/rag_service.py:135-140`）：`top_k = _resolve_top_k(请求值, rag_config)`，顺序是「请求显式传值 > 助手 `rag_config.top_k` > 默认 5」，非法值打 warning 后跳过、超过 50 夹到 50（`src/services/rag_service.py:52-71`）；`enable_rerank` 缺失时回落 `settings.ENABLE_RERANK`。
+4. `ChatRequest.top_k` 的默认值已从 5 改为 `None`（`src/api/routers/chat.py:27`），聊天页「检索数量」留空即不发送该字段（`frontend/src/views/Chat.vue:111-112`，placeholder「跟随助手」）——这是让助手配置真正生效的前提：改动前前端固定发 `top_k: 5`，助手的值永远被覆盖。
+5. 单跳（`src/services/rag_service.py:292-314`）、多跳（`:362-394`）、Agent 增强（`:256-264`）三条路径都改用解析后的 `rerank`，不再各自读 `settings.ENABLE_RERANK`；未传 `enable_rerank` 的旧调用点行为不变。
+6. **仍未生效**：`hybrid_weight` 与 `rerank_top_n`——`HybridRetriever.retrieve`（`src/retrieval/hybrid_retriever.py:151-158`）没有该参数，`DashScopeReranker.rerank`（`src/retrieval/reranker.py:14-18`）的 top_n 取自 `settings.RERANK_TOP_N`。要接线必须改检索层，本次未做，已在 Q-07 留档。
+7. 回归：`tests/test_assistant_rag_config.py`（18 条，覆盖回退顺序、非法值、三条路径的重排开关、无助手时的旧行为）。
 
 **用户预期**：给助手设了 Top-K=10、开了重排序，问答就应该按这个来。
 
-**实际链路（三段，断在最后一段）**
-1. 前端助手面板有 `rag_config.top_k` 滑块（min 1 / max 20）和 `rag_config.enable_rerank` 开关（`frontend/src/views/Chat.vue:24,27`），保存走 `PUT /assistants/{id}` + `POST /assistants/{id}/versions`（`frontend/src/views/Chat.vue:170-209`）；后端默认 `{"top_k": 5, "enable_rerank": True}`（`src/api/routers/assistant.py:24`），字段是 JSON（`src/database/models.py:188`，注释就写着 `e.g. {"top_k": 5, "enable_rerank": true}`）。
-2. `chat.py` 把 `"rag_config": assistant.rag_config` 塞进 `assistant_config` 传给 `RAGService.query`（`src/api/routers/chat.py:133-142`）。
-3. **`RAGService.query` 只读 `system_prompt / agent_ids / agents / llm_model / temperature / memory_config`，从不读 `rag_config`**（`src/services/rag_service.py:84-92`）。`top_k` 始终用 `ChatRequest` 的 `top_k`（默认 5，`src/api/routers/chat.py:22-40`），而前端**根本不传 `top_k`**（`frontend/src/views/Chat.vue:346-350`）→ 永远是 5。`enable_rerank` 始终用全局 `settings.ENABLE_RERANK`。
+**结论**：`top_k` 与 `enable_rerank` 现在真的按助手配置走（回退顺序：请求 > 助手 > 全局）；`hybrid_weight` 与 `rerank_top_n` 仍是"存了但不生效"，需要改检索层才能接线，已在 Q-07 留档。
 
-**结论（必须写进未决）**：助手里的 Top-K 与"重排序"开关**是纯装饰**。用户在面板上把 Top-K 从 5 改到 20、把重排序关掉，检索行为与结果不变。这是一个可被判为缺陷的实现缺口（`observed`，不是设计决定）。
+**三态**：`top_k`/`enable_rerank` 已实现、已启用、未验证（真实模型下未实测）；`hybrid_weight`/`rerank_top_n` 存取已实现、生效未实现。
 
-**三态**：配置的存取、透传已实现、已启用；**生效未实现**。
-
-**basis**：`observed`　**锚点**：`src/services/rag_service.py:84-92`、`src/api/routers/chat.py:22-40,133-142`、`src/api/routers/assistant.py:24`、`src/database/models.py:188`、`frontend/src/views/Chat.vue:24-27,170-209,346-350`
+**basis**：`observed`（`tests/test_assistant_rag_config.py` 18 条锁定回退顺序与三条路径的重排开关）　**锚点**：`src/services/rag_service.py:52-71,118-140,228-241,256-264,292-314,362-394`、`src/api/routers/chat.py:27,133-150`、`src/api/routers/assistant.py:24`、`src/database/models.py:188`、`src/retrieval/hybrid_retriever.py:151-158`、`src/retrieval/reranker.py:14-18`、`frontend/src/views/Chat.vue:21,111-112,344-352`、`frontend/src/views/Applications.vue:475-487`、`frontend/src/lib/applications.js:36-41`
 
 ---
 
@@ -265,11 +268,11 @@ flowchart TD
 - **无效库被静默丢弃，不报错**（`src/api/routers/chat.py:89-94` 无 raise）。后果：
   - 传一个别人的私有库 id → 不报 403，`valid_kb_ids` 变空 → 意图若判为 knowledge，`has_kb` 为假 → **降级成纯聊天回答**，用户拿到一个没查过任何资料、却看起来正常的答案。
   - 助手绑了 3 个库，其中 1 个被删 → 静默只用剩下 2 个。
-- 登录态：前端 `api` 拦截器统一加 `Authorization: Bearer ...`（`frontend/src/api/index.js:7-10`）；路由守卫**只检查 token 是否存在，不校验是否过期**（`frontend/src/router/index.js:24-31`）→ token 过期时页面能进，点发送才 401。
+- 登录态：前端 `api` 拦截器统一加 `Authorization: Bearer ...`（`frontend/src/lib/api.js:15-16`）；路由守卫**只检查 token 是否存在，不校验是否过期**（`frontend/src/router.js:119-129`）→ token 过期时页面能进，点发送才 401。
 
 **三态**：已实现、已启用。"静默丢弃"是可观察的行为偏差，是否算缺陷需产品定义（`unresolved`）。
 
-**basis**：`observed`　**锚点**：`src/api/routers/chat.py:74-94`、`frontend/src/api/index.js:4-19`、`frontend/src/router/index.js:24-31`
+**basis**：`observed`　**锚点**：`src/api/routers/chat.py:74-94`、`frontend/src/lib/api.js:10-55`、`frontend/src/router.js:119-129`
 
 ---
 
@@ -313,7 +316,7 @@ flowchart TD
 | 界面显示文件名/页码 | **否**（只显示前 50 字 + 相关度） | — | — |
 | 诊断路径回传来源 | **否**（固定 `[]`） | — | — |
 | `RAG_MIN_SCORE` 过滤 | **否**（死配置，调用方传 0.0） | — | — |
-| 助手 `rag_config.top_k` / `enable_rerank` 生效 | **否**（RAGService 不读） | — | — |
+| 助手 `rag_config.top_k` / `enable_rerank` 生效 | 是（请求 > 助手 > 全局回退） | — | 否（真实模型未实测） |
 | 短期记忆（Redis，window 10，TTL 3600） | 是 | 是 | 否 |
 | 长期记忆 | **否**（`add_long_term_memory` 仅 `pass`） | — | — |
 | 会话 CRUD + 他人会话 403 | 是 | 是 | 否 |
@@ -324,7 +327,7 @@ flowchart TD
 
 ## 4. 未决与缺口（汇总到 `specs/questions.md`）
 
-1. **助手 `rag_config` 完全不生效**（`src/services/rag_service.py:84-92` 不读）：Top-K 与重排序开关是装饰品。用户可观察：改配置后答案与来源数量不变。
+1. **助手 `rag_config` 的 `hybrid_weight` / `rerank_top_n` 不生效**（`src/retrieval/hybrid_retriever.py:151-158` 无该参数、`src/retrieval/reranker.py:12-18` 取 `settings.RERANK_TOP_N`）：这两个字段在 `src/` 内无读取点。`top_k` 与 `enable_rerank` 已于 2026-12-02 接线生效（见 REQ-RAG-007）。
 2. **BM25 索引不随新文档刷新**（`src/retrieval/hybrid_retriever.py:85-86,141-149`）：`index_bm25_chunks` 无调用方。新文档只能被向量路召回，纯字面命中失准；且首次建索引失败后本轮进程永久无 BM25（`src/retrieval/hybrid_retriever.py:137-139`）。
 3. **界面不显示来源文件名/页码**（`frontend/src/views/Chat.vue:96-103`），而 metadata 里已有（`src/worker/tasks.py:182-193`）。
 4. **RAG 路径无流式、无"检索中"反馈**（`src/api/routers/chat.py:144-150` 同步阻塞；`frontend/src/views/Chat.vue:345-358` 无占位气泡）。
@@ -346,5 +349,5 @@ flowchart TD
 - 向量：`src/database/vector_db.py:108-218`、`src/database/local_vector_store.py:150-226`
 - 模型：`src/llm/llm_client.py:17-25,60-282`、`src/settings.py:56,77-79,113-115,127-128`
 - 记忆/会话：`src/services/memory_service.py:12-76`
-- 前端：`frontend/src/views/Chat.vue:24-27,44-64,96-127,170-238,286-427,440-481`、`frontend/src/api/index.js:4-19`、`frontend/src/utils/chat.js:8`
+- 前端：`frontend/src/views/Chat.vue:24-27,44-64,96-127,170-238,286-427,440-481`、`frontend/src/lib/api.js:10-55`、`frontend/src/lib/api.js:57`
 - 模型对象：`src/database/models.py:169-203`（Assistant / AssistantVersion）

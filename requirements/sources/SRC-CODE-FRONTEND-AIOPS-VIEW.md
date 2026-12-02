@@ -10,6 +10,7 @@
 | `source_id` | `SRC-CODE-FRONTEND-AIOPS-VIEW` |
 | 类型 | `code`（源码） |
 | 位置 | `frontend/src/views/AIOps.vue` |
+| 现行路径 | `frontend/src/views/Diagnosis.vue` + `frontend/src/components/DiagnosisWorkspace.vue`（`98d1d4e` 前端重构拆分：提交与事件消费在 `Diagnosis.vue:141-231`，报告与证据展示在 `DiagnosisWorkspace.vue`） |
 | 可用状态 | `available` |
 | 采集时间 | `2026-11-11T21:00:00+08:00` |
 | 依据等级 | `observed` |

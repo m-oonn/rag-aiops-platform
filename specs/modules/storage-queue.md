@@ -14,11 +14,10 @@
 | --- | --- | --- | --- | --- |
 | 列出我的文件 | MinIO 页签文件表格 | `/api/v1/storage/files` | GET | `src/api/routers/storage.py:43` |
 | 下载文件 | 行内「下载」 | `/api/v1/storage/download/{object_name:path}` | GET | `src/api/routers/storage.py:62` |
-| 在线预览 | 行内「预览」→ iframe | `/api/v1/storage/preview/{object_name:path}` | GET | `src/api/routers/storage.py:98` |
+| 在线预览 | 行内「预览」→ 页面内 FilePreview | `/api/v1/storage/preview/{object_name:path}` | GET | `src/api/routers/storage.py:98` |
 | 上传文件 | 上传控件 | `/api/v1/storage/upload` | POST | `src/api/routers/storage.py:137` |
 | 批量删除 | 多选后删除 | `/api/v1/storage/batch-delete` | POST | `src/api/routers/storage.py:170` |
 | 获取临时访问链接 | **无界面** | `/api/v1/storage/url/{object_name:path}` | GET | `src/api/routers/storage.py:187` |
-| 假登录 MinIO | MinIO 页签登录弹窗 | **无请求**，只写 localStorage | — | `frontend/src/views/Monitor.vue:264-283` |
 
 ### 1.2 队列监控（前缀 `/api/v1/monitor`）
 
@@ -52,12 +51,12 @@
 
 | ID | 功能单元（用户视角） | 入口 | requirement_refs | source |
 | --- | --- | --- | --- | --- |
-| FEAT-STORE-001 | 打开「MinIO 存储」页，看得到自己名下的文件清单；页上的「登录」只是界面假象 | `/monitor` →「MinIO 存储」页签 | REQ-STORE-001, REQ-STORE-005 | `src/api/routers/storage.py:43-60,170-197`、`frontend/src/views/Monitor.vue:264-304` |
-| FEAT-STORE-002 | 点一下就下载文件，中文名也不乱码 | 行内「下载」 | REQ-STORE-002 | `src/api/routers/storage.py:62-96`、`frontend/src/views/Monitor.vue:306-315` |
+| FEAT-STORE-001 | 打开「文件管理」页，看得到自己名下的文件清单 | `/monitor` →「文件管理」页 | REQ-STORE-001, REQ-STORE-005 | `src/api/routers/storage.py:43-60,170-197`、`frontend/src/views/Storage.vue:29-52` |
+| FEAT-STORE-002 | 点一下就下载文件，中文名也不乱码 | 行内「下载」 | REQ-STORE-002 | `src/api/routers/storage.py:62-96`、`frontend/src/views/Storage.vue:75-85` |
 | FEAT-STORE-003 | 不下载直接在线预览（pdf / md / txt / docx / xlsx） | 行内「预览」 | REQ-STORE-003 | `src/api/routers/storage.py:98-135`、`src/utils/preview_utils.py:56-183` |
 | FEAT-STORE-004 | MinIO 挂了系统照样起得来；读写行为有明确差别（读空、写报错） | 后端启动 / 上传 / 知识库上传 | REQ-STORE-006, REQ-STORE-007 | `src/services/storage.py:7-41`、`src/api/routers/knowledge_base.py:356-383` |
-| FEAT-STORE-005 | 看排队与处理中的文档任务，并按需删掉 | `/monitor` →「队列监控」页签 | REQ-STORE-008, REQ-STORE-009 | `src/api/routers/monitor.py:32-163`、`frontend/src/views/Monitor.vue:174-233` |
-| FEAT-STORE-006 | 看 worker 侧队列统计与外部依赖健康 | `/queue-monitor` 页 | REQ-STORE-010, REQ-STORE-011 | `src/api/routers/health.py:19-173`、`frontend/src/views/QueueMonitor.vue:90-113` |
+| FEAT-STORE-005 | 看排队与处理中的文档任务，并按需删掉 | `/monitor` →「队列监控」页签 | REQ-STORE-008, REQ-STORE-009 | `src/api/routers/monitor.py:32-163`、`frontend/src/views/Tasks.vue:61-117` |
+| FEAT-STORE-006 | 看 worker 侧队列统计与外部依赖健康 | `/queue-monitor` 页 | REQ-STORE-010, REQ-STORE-011 | `src/api/routers/health.py:19-173`、`frontend/src/views/Platform.vue:187-198` |
 
 ## 2. 规则
 
@@ -97,12 +96,12 @@
 - **requirement_refs**：REQ-STORE-002
 - **basis**：observed
 
-### RULE-STORE-005 前端下载/预览不带鉴权头
+### RULE-STORE-005 前端下载/预览一律走带鉴权的 fetch + blob
 
-- **要求**：现状为前端用 `window.open(url,'_blank')` 与 `<iframe :src="url">` 直连后端 URL，不经 axios 拦截器，因此不携带 `Authorization`；后端强制鉴权 → 401。
-- **适用条件**：`frontend/src/views/Monitor.vue` 的下载与预览动作。
-- **可观察**：界面点「下载」打开的新标签页显示 401；点「预览」的 iframe 内容为 401 响应体；用 curl 带 token 请求同一 URL 则 200。
-- **source**：`frontend/src/views/Monitor.vue:306-315`、`:317-335`、`:137`、`frontend/src/api/index.js:7-13`、`src/api/routers/storage.py:62`、`:98`
+- **要求**：前端不得用 `window.open` 或 `<iframe :src>` 直连后端 download/preview URL。现状为 `download(file)` 调 `request('/storage/download/...', { blob: true })` 后 `downloadBlob`；`preview(file)` 调 `request('/storage/preview/...', { blob: true })` 后把 blob 交给 `FilePreview` 本地渲染。token 由 `request` 统一注入（`frontend/src/lib/api.js:15-16`），因此不会出现 401。
+- **适用条件**：`frontend/src/views/Storage.vue` 的下载与预览动作。
+- **可观察**：界面点「下载」→ 浏览器直接保存文件，Network 面板中该请求带 `Authorization`，状态 200，不打开新标签页；点「预览」→ 文件在页面内渲染，无 401。
+- **source**：`frontend/src/views/Storage.vue:75-98`、`:205`、`frontend/src/lib/api.js:10-55`、`:96-103`、`src/api/routers/storage.py:62`、`:98`
 - **requirement_refs**：REQ-STORE-002、REQ-STORE-003
 - **basis**：observed
 
@@ -241,12 +240,12 @@
 - **requirement_refs**：REQ-STORE-009
 - **basis**：observed
 
-### RULE-STORE-021 前端删除传 task_id 导致类型不匹配
+### RULE-STORE-021 前端删除按 doc_id 发起
 
-- **要求**：现状为前端单条删除 `api.delete(`/monitor/tasks/${row.task_id}`)`、批量删除 `task_ids: selectedQueueItems.map(item => item.task_id)`，传的可能是 UUID 字符串，与后端 `int()` 冲突。
-- **适用条件**：`frontend/src/views/Monitor.vue` 的删除动作。
-- **可观察**：删除一个走 Celery 的文档 → 400 `'Invalid ID format'`，前端提示"删除失败"；删除走同步回落的文档（task_id 为数字串）→ 200 成功。
-- **source**：`frontend/src/views/Monitor.vue:210-233`、`src/api/routers/monitor.py:117-119`
+- **要求**：单条删除用 `row.doc_id`（`request(\`/monitor/tasks/${encodeURIComponent(row.doc_id)}\`, { method: "DELETE" })`）；批量删除的 `selected` 由 `DataTable` 的 `row-key="doc_id"` 绑定，发送 `selected.value.map(String)`，因此传的都是 doc_id 数字字符串，后端 `int()` 可正常解析。若 `doc_id` 缺失或非数字才会 400 `'Invalid ID format'`。
+- **适用条件**：`frontend/src/views/Tasks.vue` 的删除动作。
+- **可观察**：对任意任务从界面点删除 → 200 `"Deleted"`，列表刷新且该行消失；批量删除 → `"Deleted N tasks"`。
+- **source**：`frontend/src/views/Tasks.vue:76-117`、`:161-166`、`src/api/routers/monitor.py:198-239`
 - **requirement_refs**：REQ-STORE-009
 - **basis**：observed
 
@@ -313,12 +312,12 @@
 - **requirement_refs**：REQ-STORE-012
 - **basis**：observed
 
-### RULE-STORE-029 MinIO 登录是纯前端模拟
+### RULE-STORE-029 存储页没有 MinIO 凭证登录（权限只来自 JWT）
 
-- **要求**：`handleMinioLogin` 只校验 accessKey/secretKey 非空，然后 `localStorage.setItem('minio_auth_status','connected')`，**不发任何网络请求**；`checkMinioAuth` 只读该 localStorage 值。
-- **适用条件**：MinIO 页签的登录/登出弹窗。
-- **可观察**：打开浏览器 Network 面板点登录，无任何请求；`localStorage` 出现 `minio_auth_status=connected`；清掉 localStorage 后需要再"登录"一次。
-- **source**：`frontend/src/views/Monitor.vue:264-283`
+- **要求**：`frontend/src/views/Storage.vue` 不提供 MinIO accessKey/secretKey 登录入口，不读写 `localStorage.minio_auth_status`；所有存储请求的权限完全由 JWT 决定（`frontend/src/lib/api.js:15-16` 注入 Bearer）。旧 `Monitor.vue` 的假登录交互已在 `98d1d4e` 前端重构中删除。
+- **适用条件**：`/storage` 页的全部操作。
+- **可观察**：打开 `/storage` 页，界面上没有"登录 MinIO"按钮或弹窗；浏览器 Network 面板中没有名为 MinIO 登录的请求；`localStorage` 中不存在 `minio_auth_status`。
+- **source**：`frontend/src/views/Storage.vue:1-53`、`frontend/src/lib/api.js:15-16`
 - **requirement_refs**：REQ-STORE-001
 - **basis**：observed
 
@@ -340,8 +339,8 @@
 | ASRT-STORE-003 | 请求 `GET /api/v1/storage/download/../secret.txt` 不返回他人对象（清洗后落在本人目录，返回 404 或本人文件） | RULE-STORE-002 | REQ-STORE-001 | observed |
 | ASRT-STORE-004 | `GET /api/v1/storage/files?search_query=<子串>` 返回项的 `object_name` 全部含该子串；`?sort_by=size&order=asc` 结果按 size 升序 | RULE-STORE-003 | REQ-STORE-001 | observed |
 | ASRT-STORE-005 | `GET /api/v1/storage/download/{存在的对象}` 返回 200，响应头 `Content-Disposition` 含 `attachment` 与 `filename*=UTF-8''` | RULE-STORE-004 | REQ-STORE-002 | observed |
-| ASRT-STORE-006 | 用浏览器从界面点「下载」，新标签页返回 401（前端未带 Authorization）；用 curl 带 token 请求同一 URL 返回 200 | RULE-STORE-005 | REQ-STORE-002、REQ-STORE-003 | observed |
-| ASRT-STORE-007 | 用浏览器从界面点「预览」，iframe 内显示 401；用 curl 带 token 请求同一 URL 返回 200 且 `Content-Type` 为 `text/html` 或对应类型 | RULE-STORE-005 | REQ-STORE-003 | observed |
+| ASRT-STORE-006 | 用浏览器从界面点「下载」，文件直接保存，Network 面板该请求带 `Authorization` 且状态 200；用 curl 带 token 请求同一 URL 同样 200 | RULE-STORE-005 | REQ-STORE-002、REQ-STORE-003 | observed |
+| ASRT-STORE-007 | 用浏览器从界面点「预览」，文件在页面内渲染（`FilePreview`），请求带 `Authorization` 且状态 200；用 curl 带 token 请求同一 URL 返回 200 且 `Content-Type` 为 `text/html` 或对应类型 | RULE-STORE-005 | REQ-STORE-003 | observed |
 | ASRT-STORE-008 | `GET /api/v1/storage/preview/{.md 对象}` 返回的 HTML 中不含 `<script` 子串 | RULE-STORE-007 | REQ-STORE-003 | observed |
 | ASRT-STORE-009 | `GET /api/v1/storage/preview/{.txt 对象}` 返回 HTML 含 `<pre`，且原文中的 `<` 被转义为 `&lt;` | RULE-STORE-006 | REQ-STORE-003 | observed |
 | ASRT-STORE-010 | 连续预览同一对象 3 次后，系统临时目录下该文件的副本数量增加 3 个（不清理） | RULE-STORE-008 | REQ-STORE-003 | observed |
@@ -354,24 +353,24 @@
 | ASRT-STORE-017 | `GET /api/v1/monitor/` 返回条数不超过 50，且不含他人知识库下的文档 | RULE-STORE-016 | REQ-STORE-008 | observed |
 | ASRT-STORE-018 | `GET /api/v1/monitor/` 返回项的 `task_id` 为字符串；走 Celery 的为 UUID 形态，走同步回落的为纯数字字符串 | RULE-STORE-017 | REQ-STORE-008 | observed |
 | ASRT-STORE-019 | `DELETE /api/v1/monitor/tasks/<非数字字符串>` 返回 400，detail 等于 `'Invalid ID format'` | RULE-STORE-019 | REQ-STORE-009 | observed |
-| ASRT-STORE-020 | 对走 Celery 的文档从界面点删除 → 前端提示"删除失败"（后端 400）；对同步回落的文档 → 删除成功 | RULE-STORE-021 | REQ-STORE-009 | observed |
+| ASRT-STORE-020 | 对任意文档从界面点删除 → 200 `"Deleted"`；批量删除 → `"Deleted N tasks"`，均不出现 400 | RULE-STORE-021 | REQ-STORE-009 | observed |
 | ASRT-STORE-021 | `POST /api/v1/monitor/tasks/batch-delete` body `{"task_ids":["abc","def"]}` 返回 200 且 message 等于 `'No valid IDs provided'` | RULE-STORE-020 | REQ-STORE-009 | observed |
 | ASRT-STORE-022 | 删除一个 status=1 的文档后，对应 Celery 任务仍在 worker 侧运行（无 revoke 调用） | RULE-STORE-022 | REQ-STORE-009 | observed |
 | ASRT-STORE-023 | 不带 token 请求 `GET /api/v1/health/queues` 返回 401；请求 `GET /api/v1/health` 返回 200 | RULE-STORE-023 | REQ-STORE-010 | observed |
 | ASRT-STORE-024 | RabbitMQ 关闭时 `GET /api/v1/health/queues` 返回 HTTP 200 且响应体为 `{"error": "Could not connect to Celery inspector"}`（无 `status` 键） | RULE-STORE-024 | REQ-STORE-010 | observed |
 | ASRT-STORE-025 | `GET /api/v1/health/dependencies` 返回的 `services` 长度等于 7，name 顺序为 mcp_monitor/mcp_cls/rabbitmq/redis/milvus/minio/llm | RULE-STORE-025 | REQ-STORE-011 | observed |
 | ASRT-STORE-026 | 关掉 MinIO 后 `/health/dependencies` 中 `minio.status == "unavailable"` 且 `overall == "degraded"` | RULE-STORE-025 | REQ-STORE-011 | observed |
-| ASRT-STORE-027 | 界面点 MinIO「登录」时浏览器 Network 面板无新请求，`localStorage.minio_auth_status` 变为 `connected` | RULE-STORE-029 | REQ-STORE-001 | observed |
+| ASRT-STORE-027 | 打开 `/storage` 页，界面无 MinIO 登录入口，`localStorage` 中不存在 `minio_auth_status`；所有存储请求头带 `Authorization` | RULE-STORE-029 | REQ-STORE-001 | observed |
 | ASRT-STORE-028 | `grep -rn "version" src/api/routers/storage.py src/services/storage.py` 无版本管理相关命中，确认无版本端点 | RULE-STORE-030 | REQ-STORE-005 | observed |
 | ASRT-STORE-029 | RabbitMQ 关闭时上传文档的响应中 `task_id` 为 null，且请求在 6 秒内返回 | RULE-STORE-028 | REQ-STORE-012 | observed |
 | ASRT-STORE-030 | `grep -n "broker_connection_retry" src/worker/celery_app.py` 命中值为 `False`，`broker_connection_timeout` 为 `4` | RULE-STORE-027 | REQ-STORE-012 | observed |
 
 ## 4. 未决
 
-- SPEC_GAP-1：前端下载/预览 401 的修法未定（RULE-STORE-005 只记录现状）。已登记 `specs/questions.md` Q-09。
-- SPEC_GAP-2：队列删除的 `task_id` 类型契约应为 UUID 还是数字 id 未定（RULE-STORE-017、RULE-STORE-021）。已登记 Q-10。
+- SPEC_GAP-1（已解决）：前端下载/预览已改为带鉴权的 fetch + blob（RULE-STORE-005），不再有 401。见 `specs/questions.md` Q-09（resolved）。
+- SPEC_GAP-2（已澄清）：队列删除传的是 `doc_id` 而非 Celery UUID task_id（RULE-STORE-021），原类型冲突不成立。见 Q-10。
 - SPEC_GAP-3：README 的"MinIO 版本管理"应删除还是应实现（RULE-STORE-030 记录"不存在"）。已登记文档冲突。
-- SPEC_GAP-4：前端"MinIO 登录"交互应下线还是接真实凭证（RULE-STORE-029）。
+- SPEC_GAP-4（已解决）：前端"MinIO 登录"交互已随前端重构删除（RULE-STORE-029），无需再决定。
 - SPEC_GAP-5：`/health/queues` 两种失败返回结构不一致，应统一为哪种（RULE-STORE-024）。
 - SPEC_GAP-6：预览临时文件清理、上传扩展名/体积限制、删除任务是否应 revoke，三项均需产品定性（RULE-STORE-008、RULE-STORE-010、RULE-STORE-022）。
 - 未核实：MinIO/RabbitMQ/Redis/Milvus/LLM 的真实在线状态、`/health/dependencies` 的实际返回、compose 中 minio 镜像与 settings 默认值的匹配性（本次只读源码，不联网）。

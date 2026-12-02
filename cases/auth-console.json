@@ -206,14 +206,14 @@
       "evaluation_mode": "binary",
       "comparison_dimensions": ["JSON 是否被拒", "表单是否成功"],
       "evidence": [
-        "src/api/routers/auth.py:63 OAuth2PasswordRequestForm 表单解析",
-        "frontend/src/views/Login.vue:49-52 前端确实用 FormData"
+        "src/api/routers/auth.py:73-79 OAuth2PasswordRequestForm 表单解析",
+        "frontend/src/views/Login.vue:19-25 前端用 URLSearchParams 表单编码"
       ],
       "execution_kind": "live_api",
       "required_actions": ["以两种编码发登录请求", "记录状态码"],
       "required_capabilities": ["可发 JSON 与表单两种请求体的 HTTP 请求"],
       "resource_requirements": ["运行中的后端", "约 15 秒运行预算"],
-      "resource_refs": ["src/api/routers/auth.py:61-69", "frontend/src/views/Login.vue:49-52"],
+      "resource_refs": ["src/api/routers/auth.py:71-79", "frontend/src/views/Login.vue:19-25"],
       "dependencies": ["需要一个已知密码的账号；本用例会消耗一次登录配额，避免与限流用例同时段执行"],
       "timeout_seconds": 60,
       "readonly_retry_max": 1,
@@ -362,7 +362,7 @@
       "requirement_refs": ["REQ-AUTH-003"],
       "rule_refs": ["RULE-AUTH-009"],
       "flow_refs": ["FLOW-AUTH"],
-      "applicability": "凭据落点：只进 localStorage 的两键，后端不下发 cookie。",
+      "applicability": "凭据落点：只进 localStorage 的 token 一个键，用户名由 /auth/me 存内存，后端不下发 cookie。",
       "preconditions": [
         "前端 dev server 或构建产物可访问",
         "后端已就绪",
@@ -372,25 +372,28 @@
         "在登录页提交正确凭据",
         "登录成功后读取 localStorage 的全部键",
         "比较 localStorage.token 与登录响应的 access_token",
+        "刷新页面，观察是否用 GET /auth/me 重新填充顶栏用户名",
         "检查登录响应头是否含 Set-Cookie"
       ],
       "expected": [
-        "localStorage 恰有 token 与 username 两个键（忽略前端框架自身写入的键，如有需单独列出）",
+        "localStorage 的凭证键只有 token（忽略前端框架自身写入的键，如有需单独列出）",
         "token 值等于响应 access_token",
+        "刷新后顶栏仍显示用户名，说明 session.user 由 /auth/me 重建",
         "登录响应头不含 Set-Cookie"
       ],
       "evaluation_mode": "binary",
-      "comparison_dimensions": ["localStorage 键集合", "token 是否与响应一致", "是否下发 cookie"],
+      "comparison_dimensions": ["localStorage 键集合", "token 是否与响应一致", "session.user 来源", "是否下发 cookie"],
       "evidence": [
-        "frontend/src/views/Login.vue:53-54 写两个键",
-        "src/api/routers/auth.py:61-76 响应只有 access_token/token_type",
-        "frontend/src/views/Login.test.js:31-52 断言 storage 两键与路由跳转"
+        "frontend/src/views/Login.vue:26 写 token",
+        "frontend/src/views/Login.vue:27-28 调 session.load() 取 /auth/me",
+        "frontend/src/lib/session.js:7-23 load 与 logout",
+        "src/api/routers/auth.py:71-76 响应只有 access_token/token_type"
       ],
       "execution_kind": "live_ui",
-      "required_actions": ["在浏览器中登录", "读 localStorage", "读响应头"],
+      "required_actions": ["在浏览器中登录", "读 localStorage", "刷新页面并观察顶栏", "读响应头"],
       "required_capabilities": ["可驱动浏览器", "可读 localStorage 与网络响应头"],
-      "resource_requirements": ["一个浏览器会话", "运行中的前端与后端", "约 30 秒运行预算"],
-      "resource_refs": ["frontend/src/views/Login.vue:49-55", "frontend/src/views/Login.test.js:31-52"],
+      "resource_requirements": ["一个浏览器会话", "运行中的前端与后端", "约 40 秒运行预算"],
+      "resource_refs": ["frontend/src/views/Login.vue:19-37", "frontend/src/lib/session.js:7-23"],
       "dependencies": ["需要可登录的测试账号；一次登录消耗一个限流配额"],
       "timeout_seconds": 120,
       "readonly_retry_max": 1,
@@ -406,29 +409,30 @@
       "requirement_refs": ["REQ-AUTH-003"],
       "rule_refs": ["RULE-AUTH-010"],
       "flow_refs": ["FLOW-AUTH"],
-      "applicability": "axios 拦截器的加头行为，两态（有 token / 无 token）。",
+      "applicability": "lib/api.js 统一入口的加头行为，两态（有 token / 无 token）。",
       "preconditions": ["前端依赖已安装，可运行前端单测或在浏览器控制台操作"],
       "steps": [
-        "令 localStorage.token 为某个非空字符串，调用 axios 实例发一个会被拦截器处理的请求，捕获最终请求 config",
-        "删除 localStorage.token，再发一次同样的请求，捕获 config",
-        "比较两次 config.headers 中是否存在 Authorization"
+        "令 localStorage.token 为某个非空字符串，调用 request('/health') 并捕获实际发出的请求头",
+        "删除 localStorage.token，再发一次同样的请求，捕获请求头",
+        "比较两次请求头中是否存在 Authorization，并确认 URL 前缀"
       ],
       "expected": [
-        "有 token 时 headers 含 Authorization，值以 Bearer 加一个空格开头",
-        "无 token 时 headers 不含 Authorization",
-        "两次请求的 baseURL 都是 /api/v1"
+        "有 token 时请求头含 Authorization，值以 Bearer 加一个空格开头",
+        "无 token 时请求头不含 Authorization",
+        "两次请求的 URL 都以 /api/v1 开头"
       ],
       "evaluation_mode": "binary",
-      "comparison_dimensions": ["有 token 是否加头", "无 token 是否不加头", "baseURL 是否正确"],
+      "comparison_dimensions": ["有 token 是否加头", "无 token 是否不加头", "前缀是否正确"],
       "evidence": [
-        "frontend/src/api/index.js:3-5 baseURL",
-        "frontend/src/api/index.js:7-13 请求拦截器加头"
+        "frontend/src/lib/api.js:31 拼 /api/v1 前缀",
+        "frontend/src/lib/api.js:15-16 读取 token 并加头",
+        "frontend/src/lib/api.test.js:10-32 对加头有断言"
       ],
       "execution_kind": "live_ui",
-      "required_actions": ["设置 localStorage", "发请求", "捕获请求 config"],
-      "required_capabilities": ["可在浏览器或 jsdom 中运行前端代码", "可拦截 axios 请求"],
+      "required_actions": ["设置 localStorage", "发请求", "捕获请求头"],
+      "required_capabilities": ["可在浏览器或 jsdom 中运行前端代码", "可拦截 fetch 请求"],
       "resource_requirements": ["一个可运行前端代码的环境", "约 20 秒运行预算"],
-      "resource_refs": ["frontend/src/api/index.js:3-13"],
+      "resource_refs": ["frontend/src/lib/api.js:10-55", "frontend/src/lib/api.test.js:10-32"],
       "dependencies": ["需要前端依赖已安装"],
       "timeout_seconds": 90,
       "readonly_retry_max": 1,
@@ -444,30 +448,30 @@
       "requirement_refs": ["REQ-AUTH-003"],
       "rule_refs": ["RULE-AUTH-011", "RULE-AUTH-012"],
       "flow_refs": ["FLOW-AUTH"],
-      "applicability": "native fetch 链路的 401 与非 401 两态行为差异。",
+      "applicability": "统一入口的 401 与非 401 两态行为差异（不再有 axios 与 fetch 两条链路）。",
       "preconditions": ["可运行前端单测环境（jsdom）或浏览器"],
       "steps": [
-        "置 localStorage.token 为非空值，调用 handleAuthError(401) 并记录返回值、token 是否被删除、location.href",
-        "重新置 token，调用 handleAuthError(500) 并记录返回值、token 是否仍在、location.href 是否变化"
+        "置 localStorage.token 为非空值，令后端返回 401，调用 request('/health') 并记录 token 是否被删除、是否派发 session-expired",
+        "重新置 token，令后端返回 500，调用同一入口并记录 token 是否仍在、是否派发事件"
       ],
       "expected": [
-        "401 时返回 true",
-        "401 时 token 被删除",
-        "401 时 location.href 变为 /login",
-        "500 时返回 false",
-        "500 时 token 未被删除且 location.href 未变化"
+        "401 时 localStorage.token 被删除",
+        "401 时派发 session-expired，App.vue 监听后跳 /login",
+        "500 时 token 未被删除、未派发 session-expired",
+        "500 时抛出的错误信息取后端 detail"
       ],
       "evaluation_mode": "binary",
       "comparison_dimensions": ["401 与 500 的返回值", "token 是否被删", "是否跳转"],
       "evidence": [
-        "frontend/src/utils/auth.js:13-24 handleAuthError 分支",
-        "frontend/src/utils/auth.test.js:39-67 对两态有断言"
+        "frontend/src/lib/api.js:41-44 401 分支",
+        "frontend/src/App.vue:30-35 session-expired 监听",
+        "frontend/src/lib/api.test.js:34-61 对两态有断言"
       ],
       "execution_kind": "live_ui",
-      "required_actions": ["调用前端函数", "读返回值与 localStorage", "读 location"],
+      "required_actions": ["调用前端函数", "读 localStorage 与事件", "读 location"],
       "required_capabilities": ["可在 jsdom 或浏览器执行 JS", "可读 localStorage"],
       "resource_requirements": ["一个前端运行环境", "约 20 秒运行预算"],
-      "resource_refs": ["frontend/src/utils/auth.js:13-24", "frontend/src/utils/auth.test.js:39-67"],
+      "resource_refs": ["frontend/src/lib/api.js:41-44", "frontend/src/lib/api.test.js:34-61"],
       "dependencies": [],
       "timeout_seconds": 90,
       "readonly_retry_max": 1,
@@ -483,7 +487,7 @@
       "requirement_refs": ["REQ-AUTH-005"],
       "rule_refs": ["RULE-AUTH-015"],
       "flow_refs": ["FLOW-AUTH"],
-      "applicability": "前端守卫只判存在性的最直接证据：伪造任意非空 token 也能进页面。",
+      "applicability": "前端守卫只判存在性的最直接证据：伪造任意非空 token 也能过守卫，再由 /auth/me 打回登录页。",
       "preconditions": [
         "前端可访问",
         "后端已就绪（用于观察随后的 401）"
@@ -495,22 +499,22 @@
         "再删除 token 后访问 /dashboard，记录最终地址"
       ],
       "expected": [
-        "第一步之后访问 /dashboard 不被守卫重定向到 /login",
-        "随后因接口 401 被响应拦截器带到 /login，且 token 被删除",
+        "第一步之后守卫放行，但紧接着 session.load() 的 /auth/me 返回 401",
+        "401 后 token 被删除并被带到 /login",
         "删除 token 后访问 /dashboard 立即被守卫重定向到 /login"
       ],
       "evaluation_mode": "binary",
-      "comparison_dimensions": ["守卫是否放行伪造 token", "放行后是否被 401 链路兜底", "无 token 时是否立即重定向"],
+      "comparison_dimensions": ["守卫是否放行伪造 token", "放行后是否被 session.load 兜底", "无 token 时是否立即重定向"],
       "evidence": [
-        "frontend/src/router/index.js:24-31 只做存在性判断",
-        "frontend/src/api/index.js:15-24 401 拦截清理与跳转",
-        "frontend/src/router/index.js:4-17 dashboard 带 requiresAuth"
+        "frontend/src/router.js:119-129 存在性判断 + session.load()",
+        "frontend/src/lib/api.js:41-44 401 清理与事件派发",
+        "frontend/src/lib/session.js:7-19 load 调 /auth/me"
       ],
       "execution_kind": "live_ui",
       "required_actions": ["写 localStorage", "访问路由", "观察地址变化"],
       "required_capabilities": ["可驱动浏览器", "可读 localStorage 与当前 URL"],
       "resource_requirements": ["一个浏览器会话", "运行中的前端与后端", "约 45 秒运行预算"],
-      "resource_refs": ["frontend/src/router/index.js:24-31", "frontend/src/api/index.js:15-24"],
+      "resource_refs": ["frontend/src/router.js:119-129", "frontend/src/lib/api.js:41-44"],
       "dependencies": ["需要后端在线，否则观察不到 401 兜底那一步"],
       "timeout_seconds": 120,
       "readonly_retry_max": 2,

@@ -15,14 +15,14 @@
 
 | 用户动作 | 前端判定 | 接口 | 输出形态 | source |
 |---|---|---|---|---|
-| 刷新页面后恢复上次诊断 | `localStorage.aiops_pending_thread` 或 `aiops_last_thread` 存在 | `GET /runs/{thread_id}` | JSON；`pending_terminal` 恢复审批卡，否则展示 `report`/`diagnosis` | `frontend/src/views/AIOps.vue:856-890` |
-| 点「刷新证据状态」 | 有 `currentThreadId` | `GET /runs/{thread_id}/evidence` | JSON 含 `evidence[]` 与 `can_read_raw` | `frontend/src/views/AIOps.vue:395`、`:622-642` |
-| 打开某条证据的「查看现场证据（脱敏）」 | `canReadRaw && item.raw_available` | `GET /runs/{thread_id}/evidence/{evidence_id}` | JSON，含 `raw`（admin/auditor） | `frontend/src/views/AIOps.vue:415`、`:657-670` |
-| 证据源卡片加载 | 渲染证据源列表时 | `GET /targets/{target_id}/status` | JSON，含 `status`/`stale` | `frontend/src/views/AIOps.vue:645` |
-| 点「继续诊断」 | `pendingApproval` 非空 | `POST /runs/{thread_id}/continue` | SSE 或 409/410/503 | `frontend/src/views/AIOps.vue:829-854` |
+| 刷新页面后恢复上次诊断 | `localStorage.aiops_pending_thread` 或 `aiops_last_thread` 存在 | `GET /runs/{thread_id}` | JSON；`pending_terminal` 恢复审批卡，否则展示 `report`/`diagnosis` | `frontend/src/views/Diagnosis.vue:340-425` |
+| 点「刷新证据状态」 | 有 `currentThreadId` | `GET /runs/{thread_id}/evidence` | JSON 含 `evidence[]` 与 `can_read_raw` | `frontend/src/views/Diagnosis.vue:632`、`:622-642` |
+| 打开某条证据的「查看现场证据（脱敏）」 | `canReadRaw && item.raw_available` | `GET /runs/{thread_id}/evidence/{evidence_id}` | JSON，含 `raw`（admin/auditor） | `frontend/src/views/Diagnosis.vue:690-710`、`:657-670` |
+| 证据源卡片加载 | 渲染证据源列表时 | `GET /targets/{target_id}/status` | JSON，含 `status`/`stale` | `frontend/src/views/Diagnosis.vue:283-288` |
+| 点「继续诊断」 | `pendingApproval` 非空 | `POST /runs/{thread_id}/continue` | SSE 或 409/410/503 | `frontend/src/views/Diagnosis.vue:232-303` |
 | 查看步级快照 | **前端没有入口** | `GET /runs/{thread_id}/steps` | JSON `{total, steps}` | `src/api/routers/aiops.py:169-181` |
 
-> 最后一行的重点是：`/steps` 只有后端端点，前端 `AIOps.vue` 全文没有引用 `/steps`（`frontend/src/views/AIOps.vue` 无该字符串），所以即使打开 `ENABLE_STEP_SNAPSHOTS`，页面上也看不到。
+> 最后一行的重点是：`/steps` 只有后端端点，前端 `Diagnosis.vue` 全文没有引用 `/steps`（`frontend/src/views/Diagnosis.vue` 无该字符串），所以即使打开 `ENABLE_STEP_SNAPSHOTS`，页面上也看不到。
 
 ### 1.2 请求/响应契约
 
@@ -68,7 +68,7 @@
 
 | feature_id | 用户目标 | 主入口 | requirement_refs | 源码锚点 |
 |---|---|---|---|---|
-| FEAT-AUDIT-001 | 刷新后能查回这次诊断的状态与结论 | `GET /runs/{thread_id}` | REQ-AUDIT-001, REQ-AUDIT-002, REQ-AUDIT-003 | `src/api/routers/aiops.py:132-143`、`frontend/src/views/AIOps.vue:856-890` |
+| FEAT-AUDIT-001 | 刷新后能查回这次诊断的状态与结论 | `GET /runs/{thread_id}` | REQ-AUDIT-001, REQ-AUDIT-002, REQ-AUDIT-003 | `src/api/routers/aiops.py:132-143`、`frontend/src/views/Diagnosis.vue:340-425` |
 | FEAT-AUDIT-002 | 看每一步的决策与观测快照 | `GET /runs/{thread_id}/steps` | REQ-AUDIT-004 | `src/api/routers/aiops.py:169-181`、`src/agent/aiops/graph.py:292-296` |
 | FEAT-AUDIT-003 | 逐条核对报告引用了哪些现场证据 | `GET /runs/{thread_id}/evidence` | REQ-AUDIT-005 | `src/api/routers/aiops.py:184-190` |
 | FEAT-AUDIT-004 | 审计/管理员取原始证据文件 | `GET /runs/{thread_id}/evidence/{evidence_id}` | REQ-AUDIT-006, REQ-AUDIT-007 | `src/api/routers/aiops.py:193-206`、`src/agent/aiops/evidence_reader.py:38-79` |
@@ -179,11 +179,11 @@
 - **source**：`src/agent/aiops/run_store.py:313-323`、`src/agent/aiops/run_store.py:326-339`、`src/database/models.py:332`
 - **requirement_refs**：REQ-AUDIT-010　**basis**：observed
 
-### RULE-AUDIT-015 审批表与 `approved`/`rejected` 状态无写入方
-- **要求**：`add_approval` / `mark_approved` / `mark_rejected` 必须保持"只有定义、无调用方"的现状（即平台内无法写入审批结论）；不得凭空声称审批闭环可用。
+### RULE-AUDIT-015 审批有 HTTP 端点与写入点，但 `approved`/`rejected` 状态不可达
+- **要求**：资料必须同时写清三件事——(a) `POST /api/v1/aiops/runs/{thread_id}/review` 存在，且经 `src/agent/aiops/graph.py:618-620` 写 `aiops_approvals`；(b) `ENABLE_HITL` 默认 `false`，故默认部署下不会走到该节点；(c) `mark_approved` / `mark_rejected` 无调用点，`aiops_runs.status` 永不落这两个值。不得再写"审批表永远为空""平台内无法写入审批结论"。
 - **适用条件**：审计模块的资料与断言。
-- **可观察**：全仓检索 `mark_approved(`、`mark_rejected(`、`add_approval(` 只在 `src/agent/aiops/run_store.py` 里出现定义；`aiops_runs.status` 永不等于这两个值。
-- **source**：`src/agent/aiops/run_store.py:98-131`
+- **可观察**：`grep -rn "add_approval(" src/` 命中定义 `src/agent/aiops/run_store.py:197` 与调用 `src/agent/aiops/graph.py:620`；`grep -rn "mark_approved(\|mark_rejected(" src/` 只命中 `src/agent/aiops/run_store.py:115,119` 两处定义；`aiops_runs.status` 只出现 `pending_review`/`running`/`completed` 等，不出现 `approved`/`rejected`。
+- **source**：`src/api/routers/aiops.py:187-198`、`src/api/routers/aiops.py:250-259`、`src/agent/aiops/graph.py:613-620`、`src/agent/aiops/run_store.py:115-120`、`src/agent/aiops/run_store.py:186-188`
 - **requirement_refs**：REQ-AUDIT-009　**basis**：observed
 
 ### RULE-AUDIT-016 状态机 7 个常量，文档只写 6 个
@@ -224,7 +224,7 @@
 | ASRT-AUDIT-009 | 同一条证据在写入后 180 秒内查询 `fresh == true`，180 秒后查询 `fresh == false`；两次查询之间 `aiops_evidence` 行内容不变 | RULE-AUDIT-007 | REQ-AUDIT-005 | observed | controlled_fixture（需等待 180 秒） |
 | ASRT-AUDIT-010 | `GET /api/v1/aiops/targets/{坏格式}` → **400**「target_id 非法」；`GET .../targets/other-machine` → **404**「目标不存在」；`GET .../targets/{PROBE_TARGET_ID}` 在从未有探针上报时 → **404**「目标尚未注册」；探针上报后 → **200** 且响应含 `status` 与 `stale` 两键 | RULE-AUDIT-012 | REQ-AUDIT-008 | observed | controlled_fixture（需启停探针） |
 | ASRT-AUDIT-011 | 探针最后一次 hello 后 181 秒查询 → `stale == true` 且 `status == "stale"`；同一次查询后直接读 `probe_targets` 表，`status` 列仍为 `online`（判定未写回） | RULE-AUDIT-013 | REQ-AUDIT-008 | observed | controlled_fixture（需等待 181 秒） |
-| ASRT-AUDIT-012 | 只读核对四件事同时成立：(a) `grep -rn "mark_approved(\|mark_rejected(\|add_approval(" src/` 只命中 `src/agent/aiops/run_store.py` 的定义行；(b) `grep -rn "HITL_TTL_SECONDS" src/` 只命中 `src/settings.py:189`；(c) `grep -rn "degraded" src/` 只命中 `src/database/models.py:280`；(d) `grep -rn "Last-Event-ID" src/` 无命中 | RULE-AUDIT-015, RULE-AUDIT-017, RULE-AUDIT-018 | REQ-AUDIT-009 | observed | static_review |
+| ASRT-AUDIT-012 | 只读核对四件事同时成立：(a) `grep -rn "add_approval(" src/` 命中定义 `src/agent/aiops/run_store.py` 与调用 `src/agent/aiops/graph.py`，而 `grep -rn "mark_approved(\|mark_rejected(" src/` 只命中 `src/agent/aiops/run_store.py` 的定义行；(b) `grep -rn "HITL_TTL_SECONDS" src/` 只命中 `src/settings.py:189`；(c) `grep -rn "degraded" src/` 只命中 `src/database/models.py:280`；(d) `grep -rn "Last-Event-ID" src/` 无命中 | RULE-AUDIT-015, RULE-AUDIT-017, RULE-AUDIT-018 | REQ-AUDIT-009 | observed | static_review |
 | ASRT-AUDIT-013 | `src/agent/aiops/run_store.py:25-31` 共 7 个 `STATUS_` 常量；`src/database/models.py:276` 的注释、`src/agent/aiops/run_store.py:3` 的 docstring、`docs/aiops-run-store.md:23` 三处都只列 6 个值且均缺 `pending_terminal` | RULE-AUDIT-016 | REQ-AUDIT-002 | observed | static_review |
 | ASRT-AUDIT-014 | 只读核对证据读取护栏：`src/agent/aiops/evidence_reader.py` 中存在 8 个固定异常文本 `invalid evidence identity`/`invalid evidence page`/`invalid literal query`/`evidence unavailable for this run`/`unsafe evidence reference`/`opened evidence escaped storage`/`evidence exceeds stored size limit`/`evidence integrity check failed`，且返回字典含 `new_observation: False` | RULE-AUDIT-010, RULE-AUDIT-011 | REQ-AUDIT-007 | observed | static_review |
 
@@ -232,13 +232,13 @@
 
 ## 4. 未决（供 `specs/questions.md` 汇总）
 
-1. **审批闭环缺失**：`mark_approved` / `mark_rejected` / `add_approval` 无调用方，`approved`/`rejected` 状态不可达。要补端点还是彻底删掉这段死代码，未定。建议 Q-31。
+1. **`approved`/`rejected` 状态不可达**：`mark_approved` / `mark_rejected` 无调用方；`add_approval` 与 `/review` 端点本身已实现（默认关闭）。要补状态转换还是彻底删掉这两个函数，未定。建议 Q-31。
 2. **`HITL_TTL_SECONDS` 无消费者**（`src/settings.py:189`）：→ Q-13，状态 `resolved_in_docs`。
 3. **状态机 6 vs 7**：三处文档漏 `pending_terminal`。→ Q-18，状态 `open`。
 4. **`docs/aiops-run-store.md:23` 与代码冲突**（文档说仅 `ENABLE_HITL`，代码是三开关）。建议 Q-32。
 5. **`auditor` 不在角色注释里**（`src/database/models.py:14`）：代码判定含 auditor，注释只有 `admin, user, editor`。建议 Q-35。
 6. **`aiops_runs.degraded` 列无写入方**（`src/database/models.py:280`）：用途未核实。
-7. **`/steps` 端点无前端入口**：`frontend/src/views/AIOps.vue` 全文无 `/steps` 引用，即使打开开关也看不到。→ Q-28。
+7. **`/steps` 端点无前端入口**：`frontend/src/views/Diagnosis.vue` 与 `frontend/src/components/DiagnosisWorkspace.vue` 全文无 `/steps` 引用，即使打开开关也看不到。→ Q-28。
 8. **证据与 run 无清理策略**：`aiops_evidence` 与 `data/aiops-evidence/` 永久累积；探针基线有 24h 但证据没有。是否要加保留期未定。
 9. **需要 `controlled_fixture` 的断言**：ASRT-AUDIT-005（开关对比）、009（等 180 秒）、010（启停探针）、011（等 181 秒）。这 4 条都需要改配置、启停进程或等待时钟推进，**执行成本显著高于普通 live 用例**；其中 009/011 还需要能读写数据库以核对"未写回"。
 10. **没有任何 `confirmed` 级断言**：本模块的能力全部只有"代码这么写"级别的事实，没有产品文档为它们写明理由。因此这些断言只能做事实核对，不能作为正式验收判据。

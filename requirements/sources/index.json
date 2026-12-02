@@ -254,6 +254,8 @@
       "content_sha256": "f9775e6d6d7a19803a1d6930557e14a0496b44671623df718913a49f9e0b7946",
       "bytes": 1690,
       "summary": "12 条路由（1 重定向 + 11 页面），除 /login 全部 requiresAuth；路由级懒加载；守卫只判 localStorage.token 存在，不校验有效性。",
+      "note": "登记内容对应采集时点 bf789d9；该文件已在 98d1d4e 前端重构中改名为 frontend/src/router.js（现 13 条路由、导航常量在 :4-32、守卫在 :119-129）。",
+      "renamed_to": "frontend/src/router.js",
       "material_path": "requirements/modules/console.md",
       "basis": "observed"
     },
@@ -273,6 +275,8 @@
         {"location": "frontend/src/views/__fixtures__/matching503-api-20261024.json", "bytes": 337182}
       ],
       "summary": "AIOps 页面承载诊断提交、SSE 事件消费、进度与报告展示；新增依赖现场证据状态提示及知情确认门槛，依赖请求失败时保持沉默。",
+      "note": "登记内容对应采集时点 737f17d。该文件已在 98d1d4e 前端重构中拆成 frontend/src/views/Diagnosis.vue（提交与事件消费，onEvent 在 :141-231）与 frontend/src/components/DiagnosisWorkspace.vue（报告与证据展示），同名测试改为 frontend/src/views/Diagnosis.test.js。",
+      "renamed_to": "frontend/src/views/Diagnosis.vue",
       "material_path": "requirements/modules/aiops-diagnosis.md; specs/modules/aiops-diagnosis.md; cases/aiops-diagnosis.json",
       "basis": "observed"
     },

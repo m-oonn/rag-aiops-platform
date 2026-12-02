@@ -2,6 +2,7 @@
 
 > 本文件是资料工作区的**唯一增量维护入口**。每次修订只在此处追加一节并更新文末检查点，不生成 `requirements-20261111/`、`*.bak`、`*.old` 之类副本，也不保留旧版全文。
 > 变更传播路径固定为：**文件/符号 → 模块 → 调用/协议/数据 → 入口/状态 → 规则/用例**。
+> 读历史章节时注意：2026-11-18 的 `98d1d4e` 重构把前端整页重写（`views/AIOps.vue`→`views/Diagnosis.vue`+`components/DiagnosisWorkspace.vue`、`views/Assistant.vue`+`views/Agent.vue`→`views/Applications.vue`、`views/Monitor.vue`→`views/Tasks.vue`+`views/Storage.vue`、`views/QueueMonitor.vue`→`views/Platform.vue`、`router/index.js`→`router.js`、`api/index.js`→`lib/api.js` 等）。**本文件各历史小节里出现的旧文件名是对当时的忠实记录，不回改**；当前有效的源码锚点一律以 `requirements/`、`specs/`、`cases/` 内的新路径为准。
 
 ---
 
@@ -38,10 +39,10 @@
 ### 本轮的形状性判断（供后续维护者快速定位）
 
 1. **代码是事实源，文档是意图源。** 见 `requirements/overview.md` 的冲突表（9 条）与 `specs/questions.md`。
-2. **"已实现 / 已启用 / 已验证"三态必须分开读。** 例如：HITL 已实现但默认关闭且**无 HTTP 审批入口**；`/steps` 端点存在但 `ENABLE_STEP_SNAPSHOTS=False` 使 `total` 恒为 0；动态分类策略已实现但默认不生效；`ENABLE_SUPERVISOR` 只有两行注释、端点未实现。
+2. **"已实现 / 已启用 / 已验证"三态必须分开读。** 例如：HITL 已实现、有 HTTP 审批端点（`POST /runs/{thread_id}/review`），但默认关闭（`ENABLE_HITL=false`）；`/steps` 端点存在但 `ENABLE_STEP_SNAPSHOTS=False` 使 `total` 恒为 0；动态分类策略已实现但默认不生效；`ENABLE_SUPERVISOR` 只有两行注释、端点未实现。
 3. **AIOps 链路的真实验收状态是"10/15 通过"，不是"稳定复现"。** 数字只按 `docs/aiops-goal-handover-20261108.md` 的四个分母写（含全部 15 轮 10/15、修复一后 7/11、修复二后 6/9、修复三后 0/1），并如实转述该文档的五项"别宣称"。
-4. **一批"界面有、后端不认"的配置**：`assistant.rag_config`（Top-K / 重排序开关）全链路透传但 `RAGService.query` 从不读取；`chunking_config.method`/`separator` 前端可选但后端不消费；`RAG_MIN_SCORE`/`TOP_K`/`CHUNK_SIZE`/`LONG_TERM_MEMORY_COLLECTION` 四个 settings 字段在 `src/` 内零业务引用。
-5. **一批"声称接通、实际未接"的能力**：`aiops_approvals` 表无写入方（`approved`/`rejected` 状态永不可达，见 Q-31）；`aiops_runs.degraded` 恒 NULL（Q-36）；长期记忆 `add_long_term_memory` 函数体只有 `pass`；`query.py` / `tasks.py` 两条路由未挂载（Q-19）；前端监控页下载/预览不带 `Authorization`（Q-09）。
+4. **一批"界面有、后端不认"的配置**：`assistant.rag_config` 的 `top_k` / `enable_rerank` 已于 2026-12-02 接线（`src/services/rag_service.py:52-71,135-140`，回退顺序「请求 > 助手 > 全局」，`ChatRequest.top_k` 默认值改为 `None`），同批的 `hybrid_weight` / `rerank_top_n` 仍无消费者；`chunking_config.method`/`separator` 前端可选但后端不消费；`RAG_MIN_SCORE`/`TOP_K`/`CHUNK_SIZE`/`LONG_TERM_MEMORY_COLLECTION` 四个 settings 字段在 `src/` 内零业务引用。
+5. **一批"声称接通、实际未接"的能力**：`aiops_approvals` 有写入点（`src/agent/aiops/graph.py:618-620`）但 `mark_approved`/`mark_rejected` 无调用方，`approved`/`rejected` 状态仍不可达（见 Q-31）；`aiops_runs.degraded` 恒 NULL（Q-36）；长期记忆 `add_long_term_memory` 函数体只有 `pass`；`query.py` / `tasks.py` 两条路由未挂载（Q-19）。（前端监控页下载/预览不带 `Authorization` 这一条已于 `c9610a1` 修复，见 Q-09。）
 
 ### 本轮明确没做的事（避免误读为"已完成"）
 

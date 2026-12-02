@@ -23,7 +23,7 @@
 sequenceDiagram
     autonumber
     actor U as 用户
-    participant FE as 前端 AIOps.vue
+    participant FE as 前端 Diagnosis.vue
     participant R as POST /api/v1/aiops
     participant S as AIOpsService.execute
     participant P as planner 节点
@@ -89,13 +89,13 @@ stateDiagram-v2
     running --> failed: 异常 / 连接取消 / investigation_failure
     pending_terminal --> completed: /continue 通过审批后跑完
     pending_terminal --> failed: 审批失效或校验不通过
-    pending_review --> pending_review: 无 HTTP 审批入口（只能等）
-    approved --> completed: 无写入方
-    rejected --> completed: 无写入方
+    pending_review --> running: POST /runs/{id}/review（approve|reject）或 /continue，claim_resume 领取
+    pending_review --> failed: 检查点缺失 / 审批失效（fail_pending）
 
     note right of approved
-        run_store.mark_approved 已定义，但全仓无调用点，
-        状态实际不会出现
+        approved / rejected 两个常量保留，但 mark_approved /
+        mark_rejected 无调用点：审批结论记在 aiops_approvals，
+        run 状态由 pending_review 直接经 running 到 completed
     end note
     note right of pending_review
         HITL_TTL_SECONDS 在 src/ 下无消费者，
@@ -104,8 +104,9 @@ stateDiagram-v2
 ```
 
 - 常量共 7 个：`running / pending_review / pending_terminal / approved / rejected / completed / failed`（`src/agent/aiops/run_store.py:25-31`）。
-- 真正会写状态的调用点只有：`create_run`、`mark_pending_terminal`、`mark_pending_review`、`mark_completed`、`mark_failed`（`src/agent/aiops/graph.py:353`、`:398`、`:413`、`:422`、`:325/431/438/494/538/544`）。
-- `mark_approved` / `mark_rejected` / `add_approval` 在 `src/` 下**没有任何调用点**（定义见 `src/agent/aiops/run_store.py:98-131`）→ 审批表 `aiops_approvals` 永远为空，`approved` / `rejected` 两个状态不可达。
+- 真正会写状态的调用点：`create_run`、`mark_pending_terminal`、`mark_pending_review`、`mark_completed`、`mark_failed`、`claim_resume`、`fail_pending`（`src/agent/aiops/graph.py:353`、`:398`、`:413`、`:422`、`:325/431/438/494/538/544`；`:613` 调 `claim_resume`、`:591/:603` 调 `fail_pending`）。
+- `add_approval` **有调用点**：`src/agent/aiops/graph.py:618-620`（`NODE_HUMAN_REVIEW in checkpoint.next` 且决策带 `reviewer_id` 时写 `aiops_approvals`），HTTP 入口是 `POST /api/v1/aiops/runs/{thread_id}/review`（`src/api/routers/aiops.py:250-259`，请求体 `:187-198`，`action` 取 `approve`/`reject`，带 `expected_updated_at` 版本校验）。
+- 仍无调用点的是 `mark_approved` / `mark_rejected`（`src/agent/aiops/run_store.py:115-120`）→ `approved` / `rejected` 两个常量**不可达**：审批结论落在 `aiops_approvals`，run 状态由 `pending_review` 经 `claim_resume` 直接转 `running` → `completed`。
 - 表注释只写了 6 个状态，漏 `pending_terminal`（`src/database/models.py:276` 对照 `src/agent/aiops/run_store.py:27`）——已列入 `specs/questions.md` Q-18。
 
 ### 2.2 结论层级（conclusion_level，与 outcome 是两个字段）
@@ -154,11 +155,11 @@ stateDiagram-v2
 - 空 `query` 的拦截在**图层**，不在路由层：`make_error_event("诊断输入不能为空,请描述当前遇到的故障现象", stage="validation_error")`，两处（`src/agent/aiops/graph.py:341-343`、`:364-369`）。此时**不建 run、不调模型**。
 - 因此"空串"这个错误只表现为流里的一条 `error` 事件，HTTP 状态仍是 200。
 
-**正常操作与反馈**：SSE 帧逐条到达，前端按 `data.type` 渲染（`frontend/src/views/AIOps.vue:715-792`）。
+**正常操作与反馈**：SSE 帧逐条到达，前端按 `data.type` 渲染（`frontend/src/views/Diagnosis.vue:141-231`）。
 
 **异常与恢复**
 - 流内未捕获异常 → `{"type":"error","stage":"exception","message":"诊断异常: …"}`（`src/api/routers/aiops.py:86-94`）。
-- 客户端断开（`AbortError`）→ 前端把状态行改成「诊断已取消」（`frontend/src/views/AIOps.vue:816-819`）；后端在 `CancelledError / GeneratorExit` 且 run 仍处于 `running`/`approved` 时把 run 标为 failed，错误文案「诊断连接已取消，已停止选择后续检查」（`src/agent/aiops/graph.py:427-434`）。
+- 客户端断开（`AbortError`）→ 前端把状态行改成「诊断已取消」（`frontend/src/views/Diagnosis.vue:117-124`）；后端在 `CancelledError / GeneratorExit` 且 run 仍处于 `running`/`approved` 时把 run 标为 failed，错误文案「诊断连接已取消，已停止选择后续检查」（`src/agent/aiops/graph.py:427-434`）。
 - **不做断线续传**：事件流没有 `Last-Event-ID` 游标，也不能从第 k 步重放（`docs/aiops-run-store.md:55`）。
 
 **权限**：任意登录用户都能提交诊断；没有配额、没有并发上限，只打指标 `AIOPS_ACTIVE_DIAGNOSES`（`src/api/routers/aiops.py:58`）。
@@ -171,7 +172,7 @@ stateDiagram-v2
 
 **三态**：已实现、已启用、已验证（15 轮真实诊断均从该端点进入，`docs/aiops-goal-handover-20261108.md:48-64`）。
 
-**basis**：`observed`　**锚点**：`src/api/routers/aiops.py:32-56,76-94`、`src/agent/aiops/graph.py:341-345,364-369,427-434`、`frontend/src/views/AIOps.vue:816-819`
+**basis**：`observed`　**锚点**：`src/api/routers/aiops.py:32-56,76-94`、`src/agent/aiops/graph.py:341-345,364-369,427-434`、`frontend/src/views/Diagnosis.vue:117-124`
 
 ---
 
@@ -205,15 +206,15 @@ stateDiagram-v2
 - **契约红线**：JSON 字段必须与历史版本逐字段兼容，新增字段必须可选（`docs/aiops-events.md:6`）。改字段要同步 `events.py` + 本文档 + `tests/test_aiops_events.py` + 全量离线测试（`docs/aiops-events.md:80-83`）。
 - `complete` 的四个元数据数组缺省为 `[]`（`make_complete_event`，`src/agent/aiops/events.py:282-309`）。
 
-**用户实际看到**：前端 `handleEvent` 只写了 8 个 `case`（plan/step_complete/status/report/complete/evidence/error/pending_terminal_approval），**没有 `draft` 和 `pending_review` 两个分支**，落到 `default: break` 被静默忽略（`frontend/src/views/AIOps.vue:715-792`）。另：`usage` 帧前端也不渲染（`frontend/src/views/AIOps.vue` 全文无 `usage`/`cost_cny` 消费点）。
+**用户实际看到**：前端 `onEvent` 覆盖全部关键 `case`——`plan`/`step_complete`/`status`/`evidence`/`draft`+`report`/`pending_terminal_approval`/`pending_review`/`complete`/`error`，并在函数开头先截获 `usage`（`frontend/src/views/Diagnosis.vue:141-231`，其中 `:142` 截获 `usage`、`:183-184` 处理 `draft`/`report`、`:195-204` 处理 `pending_review`）。`usage` 帧本身被 `:679` 传给 `DiagnosisWorkspace`，后者只在报告头部展示「用时 N 秒」（`frontend/src/components/DiagnosisWorkspace.vue:234`），**不显示 token 数与费用**。
 
-**异常与恢复**：`error` 事件会清掉挂起卡，但 `resume_conflict` / `terminal_approval_invalid` 两个 stage 例外——保留挂起卡，让用户重试（`frontend/src/views/AIOps.vue:775-778`）。
+**异常与恢复**：`error` 事件会清掉挂起卡，但 `resume_conflict` / `terminal_approval_invalid` 两个 stage 例外——保留挂起卡，让用户重试（`frontend/src/views/Diagnosis.vue:205-213`）。
 
 **版本条件**：`draft` / `pending_review` 只在 `ENABLE_HITL=true` 时出现（且 `state` 里没有 `investigation_failure`，`src/agent/aiops/graph.py:590`）；`pending_terminal_approval` 只在 `TERMCP_ENABLED=true` 且命中终端命令时出现；`evidence` 只在真采到现场证据时出现。
 
 **三态**：11 种事件**已实现**；默认配置下实际会出现的是 7 种（plan / step_complete / status / report / complete / error / usage）；`draft`、`pending_review`、`pending_terminal_approval`、`evidence` 默认不出现。
 
-**basis**：`observed`　**锚点**：`src/agent/aiops/events.py:66-86,282-309,316-320`、`src/api/routers/aiops.py:45-53,113-116`、`src/agent/aiops/graph.py:396-407`、`docs/aiops-events.md:6,18-27,80-83`、`frontend/src/views/AIOps.vue:715-792`
+**basis**：`observed`　**锚点**：`src/agent/aiops/events.py:66-86,282-309,316-320`、`src/api/routers/aiops.py:45-53,113-116`、`src/agent/aiops/graph.py:396-407`、`docs/aiops-events.md:6,18-27,80-83`、`frontend/src/views/Diagnosis.vue:141-231`
 
 ---
 
@@ -268,7 +269,7 @@ stateDiagram-v2
 - 计划生成用 `temperature=0`（`src/agent/aiops/planner.py:380-385`）。
 - `PROBE_ENABLED=true` 时 planner 会**确定性先行**调 `probe_inventory` / `probe_list_evidence` 各一次（各 15s 超时），把结果当上下文（`src/agent/aiops/planner.py:332-359`）。
 
-**用户实际看到**：`plan` 事件里最多 6 条；前端把 `[并行]` 前缀剥掉转成小标签（`frontend/src/views/AIOps.vue:718-730`）。
+**用户实际看到**：`plan` 事件里最多 6 条；前端把 `[并行]` 前缀剥掉转成小标签（`frontend/src/views/Diagnosis.vue`）。
 
 **三态**：已实现、已启用、已验证（15 轮均走 planner）。
 
@@ -437,7 +438,7 @@ stateDiagram-v2
 
 **知识库引用单独成段**：输出 `## 参考知识库`，并注明"以上内容仅用于排查方向参考，现场指标、日志和变更证据优先"（`src/agent/aiops/evidence_sources.py:129-176`）；只认 `data_source=='knowledge_base'` 的结果，正文截 1200 字、最多 6 条（`src/agent/aiops/evidence_sources.py:179-229`）。
 
-**用户实际看到**：报告末尾的证据源卡片，每张带状态；`GET /evidence` 也可单独刷新（`frontend/src/views/AIOps.vue:392-397`）。
+**用户实际看到**：报告末尾的证据源卡片，每张带状态；`GET /evidence` 也可单独刷新（`frontend/src/views/Diagnosis.vue:687-700`）。
 
 **三态**：已实现、已启用（默认配置下只有 metrics/logs/changes/knowledge 四个来源参与展示，probe 与 host_probe 都因开关关闭而不出现）。
 
@@ -488,13 +489,13 @@ stateDiagram-v2
 - 其它动作无 `instruction` → 兜底计划「补充更多诊断信息 / 交叉验证当前假设」（`src/agent/aiops/human_review.py:20,47`）。
 - 挂起时 `run.status = pending_review`、`report` 字段存草稿（`src/agent/aiops/graph.py:410-416`）。
 
-**三个硬缺口（必须写清，否则会误导验收）**
+**两个真实缺口（必须写清，否则会误导验收）**
 
-1. **没有 HTTP 审批端点**。`src/api/routers/aiops.py` 全文没有任何 `POST .../approve` 或 `POST .../reject`；唯一的 HTTP 恢复入口是 `/runs/{thread_id}/continue`，而它遇到 `pending_review` 直接 409「此诊断等待的不是 Termcp 命令审批」（`src/api/routers/aiops.py:157-158`）。
-2. **`AiopsApproval` 表永远没有写入方**：`add_approval` 无调用点（`src/agent/aiops/run_store.py:114-131`），`mark_approved` / `mark_rejected` 也无调用点（`src/agent/aiops/run_store.py:98-103`）。
+1. **HTTP 审批端点已实现**：`POST /api/v1/aiops/runs/{thread_id}/review`（`src/api/routers/aiops.py:250-259`，请求体 `ReviewRequest` 见 `:187-198`）接受 `action=approve|reject` + 可选 `instruction`（≤4000 字）+ 必填 `expected_updated_at`；状态非 `pending_review` → 409「诊断当前不处于报告待审状态」；版本过期 → 409「报告版本已变化，请重新读取并复核新草稿」。`/runs/{thread_id}/continue` 仍只处理 Termcp 命令审批，遇到 `pending_review` 返回 409「此诊断等待的不是 Termcp 命令审批」（`src/api/routers/aiops.py:157-158`）。
+2. **`mark_approved` / `mark_rejected` 无调用点**（`src/agent/aiops/run_store.py:115-120`）：审批结论写入 `aiops_approvals`（`add_approval` 调用点 `src/agent/aiops/graph.py:618-620`），但 run 状态不经过 `approved` / `rejected`，而是由 `claim_resume`（`src/agent/aiops/graph.py:613`）把 `pending_review` 直接改成 `running`，跑完再 `mark_completed`。→ `specs/questions.md` Q-31。
 3. **`HITL_TTL_SECONDS = 600` 在 `src/` 下没有任何消费者**（声明见 `src/settings.py:189`，注释承诺"超时自动落库为'已出草稿、未人工确认'"）→ 挂起不会超时自愈，会一直保持 `pending_review`。
 
-**前端表现**：`handleEvent` 没有 `pending_review` 分支（`frontend/src/views/AIOps.vue:715-792`），也没有审批卡片（`frontend/src/views/AIOps.vue` 里唯一的审批卡 `approval-card` 是给 Termcp 命令用的，绑定 `pendingApproval`，见 `:76-78`）。→ **打开 `ENABLE_HITL` 后，页面会停在"报告草稿已生成"之后什么也不发生**。
+**前端表现**：`frontend/src/views/Diagnosis.vue` 已有「报告待人工复核」面板（`:665-673`，含复核意见 textarea 与「通过报告 / 退回补查」两键），`handleEvent` 有 `pending_review`（`:183-199`）、`draft`、`usage`（`:142`）分支；审批提交走 `continueRun(action)` → `/aiops/runs/{id}/review`（`:457-480`）。另有独立的 Termcp 命令审批卡绑定 `pendingApproval`。→ 打开 `ENABLE_HITL` 后页面可挂起并接受人工复核。
 
 **恢复（仅测试脚本可用）**：`AIOpsService.resume(thread_id, decision)` 接受 `{"action":"approve"|"reject","instruction":null|str}`（`src/agent/aiops/graph.py:443-452,454-462`），并有 `_resume_locks` 防重复提交，重复时返回 `error(stage="resume_conflict")`「诊断正在续跑，请勿重复提交」（`src/agent/aiops/graph.py:446-449`）。
 
@@ -502,7 +503,7 @@ stateDiagram-v2
 
 **三态**：已实现、**默认未启用**、未验证（15 轮验收未覆盖 HITL 分支）。
 
-**basis**：`observed`　**锚点**：`src/agent/aiops/human_review.py:20-52`、`src/agent/aiops/graph.py:230-254,410-416,443-462`、`src/api/routers/aiops.py:146-166`、`src/agent/aiops/run_store.py:98-131`、`src/settings.py:187-189`、`frontend/src/views/AIOps.vue:76-78,715-792`
+**basis**：`observed`　**锚点**：`src/agent/aiops/human_review.py:20-52`、`src/agent/aiops/graph.py:230-254,410-416,443-462`、`src/api/routers/aiops.py:146-166`、`src/agent/aiops/run_store.py:98-131`、`src/settings.py:187-189`、`frontend/src/views/Diagnosis.vue:656-661,715-792`
 
 ---
 
@@ -542,7 +543,7 @@ stateDiagram-v2
 
 **注意：`/continue` 没有 reject 语义**。它不读请求体，decision 写死为 approve（`src/api/routers/aiops.py:156`）——驳回只能发生在 Termcp UI 侧，之后由校验第 7 条兜住。
 
-**用户实际看到**：审批卡显示待执行命令（`frontend/src/views/AIOps.vue:76-78`），"继续诊断"按钮走 `/continue`（`frontend/src/views/AIOps.vue:829-854`）；刷新后靠 `localStorage.aiops_pending_thread` + `GET /runs/{id}` 恢复审批卡（`frontend/src/views/AIOps.vue:856-890`）。
+**用户实际看到**：审批卡显示待执行命令（`frontend/src/views/Diagnosis.vue:656-661`），"继续诊断"按钮走 `/continue`（`frontend/src/views/Diagnosis.vue:232-303`）；刷新后靠 `localStorage.aiops_pending_thread` + `GET /runs/{id}` 恢复审批卡（`frontend/src/views/Diagnosis.vue:340-425`）。
 
 **审批通过后的证据形态**：执行结果被包装成 `data_source: "termcp_approved_target"`、`target_id = settings.TERMCP_SSH_PROFILE`（`src/agent/aiops/graph.py:183-195`）。
 
@@ -550,7 +551,7 @@ stateDiagram-v2
 
 **三态**：已实现、**默认未启用**、未验证（15 轮验收未覆盖终端审批）。
 
-**basis**：`observed`　**锚点**：`src/agent/aiops/termcp_tools.py:36-83,133-221`、`src/agent/aiops/graph.py:167-173,183-195,347,396-407`、`src/api/routers/aiops.py:55-56,146-166`、`src/settings.py:212-216`、`frontend/src/views/AIOps.vue:76-78,829-890`
+**basis**：`observed`　**锚点**：`src/agent/aiops/termcp_tools.py:36-83,133-221`、`src/agent/aiops/graph.py:167-173,183-195,347,396-407`、`src/api/routers/aiops.py:55-56,146-166`、`src/settings.py:212-216`、`frontend/src/views/Diagnosis.vue:656-661,829-890`
 
 ---
 
@@ -563,12 +564,12 @@ stateDiagram-v2
 **实际行为**
 - 每次诊断都在 finally 里推一帧 `usage`（`src/api/routers/aiops.py:103-116`），字段为 `llm_calls` / `input_tokens` / `output_tokens` / `total_tokens` / `by_model` / `cost_cny_estimated` / `count_errors` + 补一个 `elapsed_s`（`src/utils/token_meter.py:132-141`、`src/api/routers/aiops.py:107`）。
 - 计量失败只 `logger.warning`，**不影响诊断结果**（`src/api/routers/aiops.py:117-118`）。
-- **前端不渲染 `usage`**：`frontend/src/views/AIOps.vue` 全文没有 `usage` / `cost_cny` / `llm_calls` / `本次消耗` 的消费点，`handleEvent` 也没有对应 `case`（`frontend/src/views/AIOps.vue:715-792`）。→ 这个能力目前只对脚本/测试可见。
+- **前端只部分渲染 `usage`**：`frontend/src/views/Diagnosis.vue:142` 先截获 `usage` 存入 `usage.value`，`:679` 传给 `DiagnosisWorkspace`；后者仅在报告头部显示「用时 N 秒」（`frontend/src/components/DiagnosisWorkspace.vue:234`）。**`cost_cny_estimated`、token 数、`by_model` 都不上屏**，页面上没有「本次消耗」入口。→ 费用口径目前只对脚本/测试与 SSE 抓包可见。
 - 费用是**估算**：单价表 + 汇率折算（`src/utils/token_meter.py:23-29`）。真实付款口径不得引用文档里的"新增预留 9.611526 元"当账单（`docs/aiops-goal-handover-20261108.md:166-168`）。
 
 **三态**：已实现、已启用、已验证（15 轮验收的 `product-model/cost.json` 即由该计量产出，`docs/aiops-goal-handover-20261108.md:26-39`）。
 
-**basis**：`observed`　**锚点**：`src/api/routers/aiops.py:103-118`、`src/utils/token_meter.py:23-29,132-141`、`frontend/src/views/AIOps.vue:715-792`
+**basis**：`observed`　**锚点**：`src/api/routers/aiops.py:103-118`、`src/utils/token_meter.py:23-29,132-141`、`frontend/src/views/Diagnosis.vue:141-231`
 
 ---
 
@@ -581,13 +582,13 @@ stateDiagram-v2
 - 有提示且未确认时，“开始诊断”按钮禁用；输入非空并确认后按钮可用，`runDiagnose` 还有一次提交前守卫。该交互不替代后端授权或诊断结果校验。
 - 依赖请求非 2xx 或抛错时保持沉默，不设置提示，因此不因探测失败而阻止开始；Probe 状态可用时也不要求确认。
 
-**版本与运行证据**：基线源码 `frontend/src/views/AIOps.vue` 及 `frontend/src/views/AIOps.evidencePrecondition.test.js`；`docs/ui-review-fixes-20261111.md` §1 记载真实浏览器检查，配套 4 条前端测试覆盖 Probe 不可用、全部工具不可用、Probe 可用和依赖探测失败。该材料与测试说明当前实现及验证范围，不构成独立产品目标批准。
+**版本与运行证据**：基线源码 `frontend/src/views/Diagnosis.vue:117-124,621-635` 及 `frontend/src/views/Diagnosis.test.js`；`docs/ui-review-fixes-20261111.md` §1 记载真实浏览器检查，配套前端测试覆盖 Probe 不可用、全部工具不可用、Probe 可用和依赖探测失败。该材料与测试说明当前实现及验证范围，不构成独立产品目标批准。
 
 **部署适用范围**：依赖 `/api/v1/health/dependencies` 返回的 `services.probe`、`services.mcp_monitor`、`services.mcp_cls` 状态；只适用于该 AIOps Web 页面路径。未据此推断 API/CLI 客户端有相同保护。
 
 **三态**：已实现；部署状态随依赖返回变化；已验证（本地真实浏览器记录及四条组件测试，非本轮重跑）。
 
-**basis**：`observed`　**锚点**：`frontend/src/views/AIOps.vue:28-38,62-65,418-420,814-848`、`frontend/src/views/AIOps.evidencePrecondition.test.js:1-99`、`docs/ui-review-fixes-20261111.md:7-27,58-67`
+**basis**：`observed`　**锚点**：`frontend/src/views/Diagnosis.vue:621-635,62-65,418-420,814-848`、`frontend/src/views/Diagnosis.test.js:327-338`、`docs/ui-review-fixes-20261111.md:7-27,58-67`
 
 ---
 
@@ -610,7 +611,7 @@ stateDiagram-v2
 | 受管运行（建 run + sqlite checkpoint） | 是 | **否**（三开关全关） | 是（在受管配置下跑过） |
 | 默认配置跨重启恢复 | **否**（MemorySaver） | — | — |
 | HITL 挂起 | 是 | **否** | 否 |
-| HITL 审批（HTTP） | **否**（无端点、无写入方） | — | — |
+| HITL 审批（HTTP） | 是（`POST /runs/{thread_id}/review`） | **否**（默认 `ENABLE_HITL=false`） | 否 |
 | HITL 挂起超时（`HITL_TTL_SECONDS`） | **否**（无消费者） | — | — |
 | Termcp 命令审批 8 条校验 | 是 | **否** | 否 |
 | `/continue` 驳回语义 | **否**（decision 写死 approve） | — | — |
@@ -624,15 +625,15 @@ stateDiagram-v2
 ## 5. 未决与缺口（汇总到 `specs/questions.md`）
 
 1. **`HITL_TTL_SECONDS` 无消费者**（`src/settings.py:189`）：注释承诺的"超时自动落库为已出草稿、未人工确认"没有实现。用户可观察：打开 `ENABLE_HITL` 后 run 永远停在 `pending_review`。→ Q-13。
-2. **HITL 没有 HTTP 审批端点**（`src/api/routers/aiops.py` 全文无审批写入；`/continue` 对 `pending_review` 返回 409，`src/api/routers/aiops.py:157-158`）。→ Q-15 关联。
-3. **`AiopsApproval` 表无写入方**（`src/agent/aiops/run_store.py:114-131` 无调用点）：`approved` / `rejected` 状态不可达。→ 新缺口，建议 Q-31。
+2. **HITL 审批端点已实现，但默认关闭**：`POST /api/v1/aiops/runs/{thread_id}/review`（`src/api/routers/aiops.py:250-259`）支持 `approve` / `reject`，带 `expected_updated_at` 版本校验（不匹配 409）；`/continue` 对 `pending_review` 仍返回 409（`src/api/routers/aiops.py:157-158`），它只处理 Termcp 命令审批。前端入口在 `frontend/src/views/Diagnosis.vue:665-673`「报告待人工复核」面板。
+3. **`mark_approved` / `mark_rejected` 无调用点**（`src/agent/aiops/run_store.py:115-120`）：审批结论写在 `aiops_approvals`（`src/agent/aiops/graph.py:618-620`），但 `approved` / `rejected` 两个状态常量不可达，状态机实际是 `pending_review → running → completed`。→ Q-31。
 4. **事件类型文档与实际不符**：路由 docstring 5 种（`src/api/routers/aiops.py:45-53`）vs 实际 11 种；`docs/aiops-events.md:18-27` 表缺 `evidence`。→ Q-16。
 5. **`evidence` 事件不带 `raw_hash`**：`make_evidence_event` 收了这个参数但没写进事件体（`src/agent/aiops/events.py:316-320`）。→ Q-17。
 6. **`models.py` 状态注释漏 `pending_terminal`**（`src/database/models.py:276` 对照 `src/agent/aiops/run_store.py:27`）。→ Q-18。
 7. **`docs/aiops-run-store.md` 与代码冲突**：文档说"仅 `ENABLE_HITL=true` 时建 run"，代码是三开关任一（`docs/aiops-run-store.md:47` 对照 `src/agent/aiops/graph.py:348`）。→ 新缺口，建议 Q-32。
 8. **默认配置不可跨重启恢复，且审计端点因此 404**（`src/agent/aiops/graph.py:106,348`）。→ Q-15。
 9. **`/continue` 没有 reject 分支**（`src/api/routers/aiops.py:156` 写死 `{"action":"approve"}`）：Termcp 侧驳回后只能由校验第 7 条兜住，无法在平台内表达"我要驳回"。→ 新缺口，建议 Q-33。
-10. **前端不渲染 `usage` 与 `draft`/`pending_review`**（`frontend/src/views/AIOps.vue:715-792`）：费用与 HITL 挂起在 UI 不可见。→ 新缺口，建议 Q-34。
+10. **前端不渲染 `usage` 与 `draft`/`pending_review`**（`frontend/src/views/Diagnosis.vue:141-231`）：费用与 HITL 挂起在 UI 不可见。→ 新缺口，建议 Q-34。
 11. **判定稳定性不成立**：分阶段 10/15、7/11、6/9、0/1（`docs/aiops-goal-handover-20261108.md:161-163`）。不得写成"稳定复现"。→ Q-25。
 12. **费用口径**：9.611526 元是新增预留，不是账单（`docs/aiops-goal-handover-20261108.md:166-168`）。→ Q-26。
 13. **原始 SSE 未留证**（`raw_sse_frames_persisted=false`，`docs/aiops-goal-handover-20261108.md:171-172`）：无法用 SSE 原文当验收证据。→ Q-27。
@@ -661,7 +662,7 @@ stateDiagram-v2
 - 终端审批：`src/agent/aiops/termcp_tools.py:36-95,133-221`
 - 配置项：`src/settings.py:132,137,141-142,146,150,154,162,174-181,185-191,203-225,305-329`
 - 运行记录（写入侧）：`src/agent/aiops/run_store.py:3,25-31,75-111,151-169,223-242`、`src/database/models.py:267-282,299-311,346-363`
-- 前端：`frontend/src/views/AIOps.vue:13-78,392-415,454,512-516,622-686,715-890`
+- 前端：`frontend/src/views/Diagnosis.vue:608-661,392-415,454,512-516,622-686,715-890`
 - 验收现状与门禁：`docs/aiops-goal-handover-20261108.md:9-22,48-107,114-180,186-200,202-257`、`.github/workflows/tests.yml:46-47`、`tests/test_recorded_round_replay.py:1`
 
 ## 7. 2026-11-11 增量证据与产品差距

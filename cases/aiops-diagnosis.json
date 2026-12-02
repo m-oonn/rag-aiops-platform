@@ -214,15 +214,15 @@
       "evaluation_mode": "binary",
       "comparison_dimensions": ["步骤列表状态迁移", "[并行] 前缀是否剥除", "费用措辞是否出现", "报告卡片是否出现"],
       "evidence": [
-        "frontend/src/views/AIOps.vue:718-730",
-        "frontend/src/views/AIOps.vue:745-763",
-        "frontend/src/views/AIOps.vue:794-827"
+        "frontend/src/views/Diagnosis.vue:289-299",
+        "frontend/src/views/Diagnosis.vue:158-173",
+        "frontend/src/views/Diagnosis.vue:214-229"
       ],
       "execution_kind": "live_ui",
       "required_actions": ["浏览器打开 /aiops 并提交一次诊断"],
       "required_capabilities": ["浏览器", "已登录会话", "模型服务可达"],
       "resource_requirements": ["会产生模型费用", "需要模型配额与付费授权"],
-      "resource_refs": ["frontend/src/views/AIOps.vue:454-527", "docs/aiops-goal-handover-20261108.md:48-66"],
+      "resource_refs": ["frontend/src/views/Diagnosis.vue:1-140", "docs/aiops-goal-handover-20261108.md:48-66"],
       "dependencies": ["后端已启动", "前端已启动", "模型服务可达"],
       "timeout_seconds": 600,
       "readonly_retry_max": 0,
@@ -836,13 +836,13 @@
       "evidence": [
         "逐状态浏览器截图或录屏，包含告警、checkbox 与按钮状态",
         "docs/ui-review-fixes-20261111.md:7-27,58-67",
-        "frontend/src/views/AIOps.evidencePrecondition.test.js:1-99"
+        "frontend/src/views/Diagnosis.test.js:327-338"
       ],
       "execution_kind": "controlled_fixture",
       "required_actions": ["打开 AIOps 页面", "观察各依赖状态交互", "不提交诊断"],
       "required_capabilities": ["可登录的 AIOps Web 页面", "可控制或模拟依赖健康接口的返回状态"],
       "resource_requirements": ["无需模型调用或费用；仅核对前端页面状态"],
-      "resource_refs": ["frontend/src/views/AIOps.vue", "frontend/src/views/AIOps.evidencePrecondition.test.js"],
+      "resource_refs": ["frontend/src/views/Diagnosis.vue:117-124,621-635", "frontend/src/views/Diagnosis.test.js"],
       "dependencies": ["GET /api/v1/health/dependencies 的响应状态"],
       "timeout_seconds": 120,
       "readonly_retry_max": 1,

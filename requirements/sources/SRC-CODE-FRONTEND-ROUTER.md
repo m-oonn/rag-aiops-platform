@@ -10,6 +10,7 @@
 | `source_id` | `SRC-CODE-FRONTEND-ROUTER` |
 | 类型 | `code`（源码） |
 | 位置 | `frontend/src/router/index.js` |
+| 现行路径 | `frontend/src/router.js`（该文件已在 `98d1d4e` 前端重构中改名，现 13 条路由、导航常量在 `:4-32`、守卫在 `:119-129`） |
 | 可用状态 | `available` |
 | 采集时间 | `2026-11-11T09:26:00+08:00` |
 | 依据等级 | `observed` |

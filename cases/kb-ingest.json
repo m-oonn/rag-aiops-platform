@@ -437,8 +437,8 @@
       "required_capabilities": ["browser", "authenticated_session", "multipart_upload"],
       "resource_requirements": ["一个 ≥3 页、≥3000 字的 PDF", "embedding 服务可用（hybrid 路径）"],
       "resource_refs": [
-        "frontend/src/views/KnowledgeBase.vue:61-101",
-        "frontend/src/views/KnowledgeBase.vue:77-93",
+        "frontend/src/views/KnowledgeBases.vue:184-238",
+        "frontend/src/views/KnowledgeBases.vue:205-217",
         "src/worker/tasks.py:95-107",
         "src/processors/text_chunker.py:9-16"
       ],
@@ -484,7 +484,7 @@
       "resource_requirements": [],
       "resource_refs": [
         "src/worker/tasks.py:122-128",
-        "frontend/src/utils/status.js:30"
+        "frontend/src/lib/ui.js:78-92"
       ],
       "dependencies": [],
       "timeout_seconds": 120,
@@ -620,7 +620,7 @@
         "步骤2/3 的响应 JSON（id、status、created_by、qa_type）",
         "步骤4 的响应头原文",
         "下载得到的 .md 文件",
-        "注意：前端另存名是 qa_pairs_{docId}.md，与服务端 filename 不同（frontend/src/views/KnowledgeBaseDetail.vue:499-516），需一并记录"
+        "注意：前端另存名是 qa_pairs_{docId}.md，与服务端 filename 不同（frontend/src/views/KnowledgeDetail.vue:262-274），需一并记录"
       ],
       "execution_kind": "live_api",
       "required_actions": [
@@ -633,7 +633,7 @@
       "resource_refs": [
         "src/api/routers/knowledge_base.py:575-602",
         "src/api/routers/knowledge_base.py:650-679",
-        "frontend/src/views/KnowledgeBaseDetail.vue:499-516"
+        "frontend/src/views/KnowledgeDetail.vue:262-274"
       ],
       "dependencies": [],
       "timeout_seconds": 90,

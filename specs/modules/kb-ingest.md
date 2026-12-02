@@ -15,24 +15,24 @@
 
 | 用户动作 | 页面/元素 | 接口 | 方法 | source |
 |---|---|---|---|---|
-| 创建知识库 | `/knowledge-bases` →「创建知识库」按钮 | `/api/v1/knowledge-bases/` | POST | `frontend/src/views/KnowledgeBase.vue:5`、`src/api/routers/knowledge_base.py:219` |
-| 查看我的知识库 | `/knowledge-bases` 卡片列表 | `/api/v1/knowledge-bases/` | GET | `frontend/src/views/KnowledgeBase.vue:190-197`、`src/api/routers/knowledge_base.py:239` |
-| 改库 | 卡片右上编辑圆钮 | `/api/v1/knowledge-bases/{kb_id}` | PUT | `frontend/src/views/KnowledgeBase.vue:41-54,224-233`、`src/api/routers/knowledge_base.py:285` |
-| 删库 | 卡片右上删除圆钮 | `/api/v1/knowledge-bases/{kb_id}` | DELETE | `frontend/src/views/KnowledgeBase.vue:235-244`、`src/api/routers/knowledge_base.py:248` |
-| 上传文件 | `/knowledge-bases/:id` →「批量上传」 | `/api/v1/knowledge-bases/{kb_id}/upload` | POST | `frontend/src/views/KnowledgeBaseDetail.vue:23-36`、`src/api/routers/knowledge_base.py:311` |
-| 看文档列表/进度 | 文档表格 | `/api/v1/knowledge-bases/{kb_id}/documents` | GET | `frontend/src/views/KnowledgeBaseDetail.vue:303-328,492` |
-| 单条重试 | 行内「重试」（仅 status=3 显示） | `/api/v1/knowledge-bases/documents/{doc_id}/retry` | POST | `frontend/src/views/KnowledgeBaseDetail.vue:103,395-403`、`src/api/routers/knowledge_base.py:459` |
-| 批量重试 | 工具栏「批量重试」 | `/api/v1/knowledge-bases/documents/batch-retry` | POST | `frontend/src/views/KnowledgeBaseDetail.vue:38,372-381`、`src/api/routers/knowledge_base.py:413` |
-| 批量删除 | 工具栏「批量删除」 | `/api/v1/knowledge-bases/documents/batch-delete` | DELETE | `frontend/src/views/KnowledgeBaseDetail.vue:39,383-393`、`src/api/routers/knowledge_base.py:436` |
-| 本地关键词检索 | bm25 库顶部检索区「检索手册」 | `/api/v1/knowledge-bases/{kb_id}/search` | POST | `frontend/src/views/KnowledgeBaseDetail.vue:9-20,277-291`、`src/api/routers/knowledge_base.py:507` |
-| 生成 QA | 行内「生成 QA」 | `/api/v1/knowledge-bases/documents/{doc_id}/generate-qa?num_pairs=N` | POST | `frontend/src/views/KnowledgeBaseDetail.vue:96,405-439`、`src/api/routers/knowledge_base.py:521` |
-| 手建 QA | QA 对话框「新增 QA 对」 | `/api/v1/knowledge-bases/documents/{doc_id}/qa-pairs` | POST | `frontend/src/views/KnowledgeBaseDetail.vue:152,575` |
-| 改/删 QA | QA 对话框 | `/api/v1/knowledge-bases/qa-pairs/{qa_id}` | PUT / DELETE | `frontend/src/views/KnowledgeBaseDetail.vue:469-497`、`src/api/routers/knowledge_base.py:604,632` |
-| 下载 QA | QA 对话框「下载 MD」 | `/api/v1/knowledge-bases/documents/{doc_id}/qa-pairs/download` | GET | `frontend/src/views/KnowledgeBaseDetail.vue:499-516`、`src/api/routers/knowledge_base.py:650` |
-| 看分片 | 行内「分片」 | `/api/v1/knowledge-bases/documents/{doc_id}/chunks` | GET | `frontend/src/views/KnowledgeBaseDetail.vue:101,518-526`、`src/api/routers/knowledge_base.py:681` |
-| 重新切分 | 行内「重新切分」 | `/api/v1/knowledge-bases/documents/{doc_id}/reprocess` | POST | `frontend/src/views/KnowledgeBaseDetail.vue:102,543-609`、`src/api/routers/knowledge_base.py:698` |
-| 预览原文 | 行内「预览」/检索结果「查看引用原文」 | `/api/v1/knowledge-bases/documents/{doc_id}/preview` | GET | `frontend/src/views/KnowledgeBaseDetail.vue:528-541`、`src/api/routers/knowledge_base.py:735` |
-| 查 QA 列表 | 行内「管理 QA」 | `/api/v1/knowledge-bases/documents/{doc_id}/qa-pairs` | GET | `frontend/src/views/KnowledgeBaseDetail.vue:441-450`、`src/api/routers/knowledge_base.py:755` |
+| 创建知识库 | `/knowledge-bases` →「创建知识库」按钮 | `/api/v1/knowledge-bases/` | POST | `frontend/src/views/KnowledgeBases.vue:121-127`、`src/api/routers/knowledge_base.py:219` |
+| 查看我的知识库 | `/knowledge-bases` 卡片列表 | `/api/v1/knowledge-bases/` | GET | `frontend/src/views/KnowledgeBases.vue:48-52`、`src/api/routers/knowledge_base.py:239` |
+| 改库 | 卡片右上编辑圆钮 | `/api/v1/knowledge-bases/{kb_id}` | PUT | `frontend/src/views/KnowledgeBases.vue:220-233,224-233`、`src/api/routers/knowledge_base.py:285` |
+| 删库 | 卡片右上删除圆钮 | `/api/v1/knowledge-bases/{kb_id}` | DELETE | `frontend/src/views/KnowledgeBases.vue:100-117`、`src/api/routers/knowledge_base.py:248` |
+| 上传文件 | `/knowledge-bases/:id` →「批量上传」 | `/api/v1/knowledge-bases/{kb_id}/upload` | POST | `frontend/src/views/KnowledgeDetail.vue:329-331`、`src/api/routers/knowledge_base.py:311` |
+| 看文档列表/进度 | 文档表格 | `/api/v1/knowledge-bases/{kb_id}/documents` | GET | `frontend/src/views/KnowledgeDetail.vue:67-75,492` |
+| 单条重试 | 行内「重试」（仅 status=3 显示） | `/api/v1/knowledge-bases/documents/{doc_id}/retry` | POST | `frontend/src/views/KnowledgeDetail.vue:439-444,395-403`、`src/api/routers/knowledge_base.py:459` |
+| 批量重试 | 工具栏「批量重试」 | `/api/v1/knowledge-bases/documents/batch-retry` | POST | `frontend/src/views/KnowledgeDetail.vue:379-380,372-381`、`src/api/routers/knowledge_base.py:413` |
+| 批量删除 | 工具栏「批量删除」 | `/api/v1/knowledge-bases/documents/batch-delete` | DELETE | `frontend/src/views/KnowledgeDetail.vue:381-386,383-393`、`src/api/routers/knowledge_base.py:436` |
+| 本地关键词检索 | bm25 库顶部检索区「检索手册」 | `/api/v1/knowledge-bases/{kb_id}/search` | POST | `frontend/src/views/KnowledgeDetail.vue:350-359,277-291`、`src/api/routers/knowledge_base.py:507` |
+| 生成 QA | 行内「生成 QA」 | `/api/v1/knowledge-bases/documents/{doc_id}/generate-qa?num_pairs=N` | POST | `frontend/src/views/KnowledgeDetail.vue:418-459,405-439`、`src/api/routers/knowledge_base.py:521` |
+| 手建 QA | QA 对话框「新增 QA 对」 | `/api/v1/knowledge-bases/documents/{doc_id}/qa-pairs` | POST | `frontend/src/views/KnowledgeDetail.vue:463-490,575` |
+| 改/删 QA | QA 对话框 | `/api/v1/knowledge-bases/qa-pairs/{qa_id}` | PUT / DELETE | `frontend/src/views/KnowledgeDetail.vue:223-261`、`src/api/routers/knowledge_base.py:604,632` |
+| 下载 QA | QA 对话框「下载 MD」 | `/api/v1/knowledge-bases/documents/{doc_id}/qa-pairs/download` | GET | `frontend/src/views/KnowledgeDetail.vue:262-274`、`src/api/routers/knowledge_base.py:650` |
+| 看分片 | 行内「分片」 | `/api/v1/knowledge-bases/documents/{doc_id}/chunks` | GET | `frontend/src/views/KnowledgeDetail.vue:398-406,518-526`、`src/api/routers/knowledge_base.py:681` |
+| 重新切分 | 行内「重新切分」 | `/api/v1/knowledge-bases/documents/{doc_id}/reprocess` | POST | `frontend/src/views/KnowledgeDetail.vue:445-451,543-609`、`src/api/routers/knowledge_base.py:698` |
+| 预览原文 | 行内「预览」/检索结果「查看引用原文」 | `/api/v1/knowledge-bases/documents/{doc_id}/preview` | GET | `frontend/src/views/KnowledgeDetail.vue:189-200`、`src/api/routers/knowledge_base.py:735` |
+| 查 QA 列表 | 行内「管理 QA」 | `/api/v1/knowledge-bases/documents/{doc_id}/qa-pairs` | GET | `frontend/src/views/KnowledgeDetail.vue:463-490`、`src/api/routers/knowledge_base.py:755` |
 
 统一前缀 `/api/v1`（`src/settings.py:12`），挂载点 `src/main.py:257`。
 
@@ -49,7 +49,7 @@
 | 3 | 单条重试 / 批量重试 | `0`（error_msg 清空） | `src/api/routers/knowledge_base.py:425-426,478-480` |
 | 2/3 | 重新切分 | `0` | `src/api/routers/knowledge_base.py:719-721` |
 
-状态字面量映射：`0 上传中 / 1 处理中 / 2 已完成 / 3 失败`（`frontend/src/utils/status.js:30`、`src/database/models.py:53`）。
+状态字面量映射：`0 上传中 / 1 处理中 / 2 已完成 / 3 失败`（`frontend/src/lib/ui.js:78-92`、`src/database/models.py:53`）。
 
 ### 1.3 功能单元（FEAT-KB-\*，供 `cases/kb-ingest.json` 的 `feature_id` 解析）
 
@@ -133,8 +133,8 @@
 - **要求**：`config = doc.chunking_config or kb.chunking_config`，`chunk_size` 默认 1000、`chunk_overlap` 默认 200。
 - **适用条件**：`process_document` 的 hybrid 与 bm25 两条路径。
 - **可观察**：用不同 `chunk_size` 建档并上传同一文件，`GET .../chunks` 返回的条数与 `chunk_count` 随之变化。
-- **反例（必须记录）**：前端的 `method`（recursive/fixed/separator/semantic）与 `separator` **不参与切分**，只读写 `chunk_size`/`chunk_overlap`/`retrieval_mode`。改 `method` 不改变切分结果。
-- **source**：`src/worker/tasks.py:95-107`、`src/processors/text_chunker.py:9-16`、`frontend/src/views/KnowledgeBase.vue:77-93`
+- **反例（必须记录）**：前端新建库的 `method` 只有 recursive/fixed 两项、重新切分弹窗还有 `separator`，两者**都不参与切分**，后端只读写 `chunk_size`/`chunk_overlap`/`retrieval_mode`。改 `method` 不改变切分结果。
+- **source**：`src/worker/tasks.py:95-107`、`src/processors/text_chunker.py:9-16`、`frontend/src/views/KnowledgeBases.vue:205-217`
 - **requirement_refs**：REQ-KB-004　**basis**：observed
 
 ### RULE-KB-010 PDF 用真实页码切分，非 PDF 用正则启发式
@@ -191,7 +191,7 @@
 - **要求**：body 为 `List[int]`；逐条查文档所属 kb 校验 `owner_id`，仅命中的重置为 `status=0`/`error_msg=None` 并派发；返回 `Restarted {n} documents`，**不报告被跳过的 id**。
 - **适用条件**：`POST /knowledge-bases/documents/batch-retry`。
 - **可观察**：响应 message 中的 n ≤ 请求 id 数；无权的文档状态不变。
-- **source**：`src/api/routers/knowledge_base.py:413-434`、`frontend/src/views/KnowledgeBaseDetail.vue:372-381`
+- **source**：`src/api/routers/knowledge_base.py:413-434`、`frontend/src/views/KnowledgeDetail.vue:141-153`
 - **requirement_refs**：REQ-KB-006　**basis**：observed
 
 ### RULE-KB-018 重新切分可改配置，非法 retrieval_mode 返回 422
@@ -226,7 +226,7 @@
 - **要求**：响应 `media_type="text/markdown"`，`Content-Disposition: attachment; filename=qa_pairs_{doc.filename}.md`，正文含 `# QA Pairs for {filename}` 与每对 `## Question {i} ({qa_type})` + `**Q:**` + `**A:**`。
 - **适用条件**：owner 的 `GET /documents/{doc_id}/qa-pairs/download`。
 - **可观察**：响应头 MIME 与文件名；下载内容可按上述结构解析。
-- **已知不一致**：前端另存为 `qa_pairs_{docId}.md`（`frontend/src/views/KnowledgeBaseDetail.vue:499-516`），与服务端文件名不同。
+- **已知不一致**：前端另存为 `qa_pairs_{docId}.md`（`frontend/src/views/KnowledgeDetail.vue:262-274`），与服务端文件名不同。
 - **source**：`src/api/routers/knowledge_base.py:650-679`
 - **requirement_refs**：REQ-KB-008　**basis**：observed
 
@@ -265,11 +265,11 @@
 - **source**：`src/api/routers/knowledge_base.py:239-246,272-283`
 - **requirement_refs**：REQ-KB-010　**basis**：observed
 
-### RULE-KB-028 进度只可轮询，无推送无取消
-- **要求**：系统不得提供任务进度查询端点（`src/api/routers/tasks.py` 未挂载）也不提供取消端点；前端只能每 3000ms 轮询 `GET /knowledge-bases/{kb_id}/documents`。
+### RULE-KB-028 进度只可手动刷新，无推送无取消
+- **要求**：系统不得提供任务进度查询端点（`src/api/routers/tasks.py` 未挂载）也不提供取消端点；前端不得自动轮询文档列表——`useLoad(load)` 不传 `interval`，只有上传成功、单条重试、批量重试、重新切分之后才各主动 `refresh()` 一次。
 - **适用条件**：所有上传/重试/重处理。
-- **可观察**：`GET /api/v1/tasks/*` 返回 404；前端 Network 面板可见约 3 秒一次 documents 请求，且仅当存在 status 0/1 的文档时持续。
-- **source**：`src/main.py:255-265`、`frontend/src/views/KnowledgeBaseDetail.vue:316-328`、`frontend/src/composables/usePolling.js:8`
+- **可观察**：`GET /api/v1/tasks/*` 返回 404；停在知识库详情页 Network 面板**不会**周期性出现 documents 请求；点「上传」「重试」「批量重试」「重新切分」后各出现一次 `GET /knowledge-bases/{kb_id}/documents`。
+- **source**：`src/main.py:255-265`、`frontend/src/views/KnowledgeDetail.vue:67-75,101-153,303-322`、`frontend/src/lib/ui.js:28-57`
 - **requirement_refs**：REQ-KB-003　**basis**：observed
 
 ---

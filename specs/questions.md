@@ -1,7 +1,7 @@
 # 冲突、缺口与待澄清（specs/questions.md）
 
 > 本文件只登记**冲突与影响**，不代替任何正文。每条给出：现状证据、影响面、需要的决定、当前处理方式（资料里怎么写的）。
-> 基线提交：`bf789d9e4fff51b7a2c0b661046f9e5c72b6e483`。状态：`open` 未决 / `resolved_in_docs` 资料内已按某口径处理但需产品确认 / `spec_gap` 资料缺口。
+> 基线提交：`bf789d9e4fff51b7a2c0b661046f9e5c72b6e483`。状态：`open` 未决 / `resolved_in_docs` 资料内已按某口径处理但需产品确认 / `resolved` 代码已修复且资料已同步 / `spec_gap` 资料缺口。
 > 类型：`conflict` 口径冲突 / `gap` 缺依据 / `risk` 实现风险 / `todo` 待补材料。
 
 ---
@@ -47,11 +47,12 @@
 - 资料处理：作为 RULE-RAG 的一条明确规则写出"这些配置项当前不生效"；标 `observed`。
 - 状态：`resolved_in_docs`
 
-## Q-07 助手 `rag_config` 写入但从不被读取
-- 证据：`src/api/routers/chat.py:138` 把 `assistant.rag_config` 透传给 `rag_service.query(assistant_config=...)`；`src/services/rag_service.py:84-103` 只读 `system_prompt/agent_ids/agents/llm_model/temperature/memory_config`，**从不读 `rag_config`**。
-- 影响：助手里配的 `top_k` / `enable_rerank` 全部无效；用户会以为调优生效了。
-- 资料处理：assistant-agent 模块正文与 unresolved 清单双写。
-- 状态：`resolved_in_docs`（资料已写明），但**是否要修是产品决定** → `open`
+## Q-07 助手 `rag_config`：`top_k`/`enable_rerank` 已接线，`hybrid_weight`/`rerank_top_n` 仍不生效
+- 证据（2026-12-02 复核）：`src/api/routers/chat.py:133-150` 把 `assistant.rag_config` 透传给 `rag_service.query(assistant_config=...)`；`src/services/rag_service.py:135-140` 现在会读它，`top_k` 按「请求 > 助手 > 默认 5」回退（`_resolve_top_k`，`src/services/rag_service.py:52-71`），`enable_rerank` 缺省回落 `settings.ENABLE_RERANK`，三条检索路径（`:228-241`/`:256-264`/`:292-314`/`:362-394`）都改用解析后的 `rerank`；`ChatRequest.top_k` 默认值已由 5 改为 `None`（`src/api/routers/chat.py:27`），聊天页留空即不发送（`frontend/src/views/Chat.vue:111-112`）。
+- 仍不生效：`rag_config.hybrid_weight` 与 `rerank_top_n`——`HybridRetriever.retrieve`（`src/retrieval/hybrid_retriever.py:151-158`）没有该参数，`DashScopeReranker.rerank`（`src/retrieval/reranker.py:12-18`）的 top_n 取自 `settings.RERANK_TOP_N`，`src/` 内零读取点。
+- 影响：改助手「检索数量」现在真的会改变来源条数；但改 `hybrid_weight` / `rerank_top_n` 仍无效果。
+- 资料处理：assistant-agent 与 rag-qa 模块正文、RULE-AGENT-010/011、RULE-RAG-018、ASRT-AGENT-010、ASRT-RAG-017/018 均已按新口径改写。
+- 状态：`resolved_in_docs`；`hybrid_weight`/`rerank_top_n` 的取舍（接线 vs 下线）仍是产品决定 → 该子项 `open`
 
 ## Q-08 长期记忆是空实现
 - 证据：`src/services/memory_service.py:71-73` `add_long_term_memory` 函数体只有 `pass`；`:75-76` 的读取实为对 `rag_documents_v2` 做通用向量检索（返回的是文档片段，不是用户画像）；`src/services/rag_service.py:100-103` 的 `enable_long_term` 分支只打一条 logger.info，`long_term_context` 恒为空串。
@@ -59,17 +60,17 @@
 - 资料处理：标 `observed` 事实 + 明确"未实现"。
 - 状态：`resolved_in_docs`
 
-## Q-09 对象存储下载/预览在前端会 401（真实可用性缺口）
-- 证据：`frontend/src/views/Monitor.vue:309,329` 用 `window.open` / `iframe` 直连 download/preview；`src/api/routers/storage.py:63,99` 两端点都 `Depends(get_current_user)`。浏览器无法给 `window.open` 附加 Authorization 头。
-- 影响：文件下载与预览在真实浏览器里很可能直接 401 —— 这是**前端可用性缺陷**，不是后端 bug。
-- 资料处理：storage-queue 正文"异常/恢复"单列；用例用 `controlled_fixture` 或 `static_review` 记录；标 `observed`。
-- 状态：`open`（需产品决定修法：带 token 的临时 URL / cookie 会话 / fetch+blob）
+## Q-09 对象存储下载/预览曾在前端 401（已修复）
+- 证据（2026-12-02 复核）：旧实现用 `window.open` / `<iframe :src>` 直连后端 URL，浏览器无法附加 `Authorization` 头，而 `src/api/routers/storage.py:63,99` 两端点都 `Depends(get_current_user)` → 401。现实现改为 `request('/storage/download/...', { blob: true })` + `downloadBlob`（`frontend/src/views/Storage.vue:75-85`）与 `request('/storage/preview/...', { blob: true })` + `FilePreview` 本地渲染（`:86-98`、`:205`），token 由 `frontend/src/lib/api.js:15-16` 注入。修复提交：`c9610a1 feat(ui): add desktop charts and interactive diagnosis views`。
+- 影响：已消除。当前下载与预览都不再产生 401。
+- 资料处理：storage-queue 的 REQ-STORE-002/003 已按现状改写，§4-U1 保留为历史记录。
+- 状态：`resolved`（代码已修，未做浏览器端实测）
 
-## Q-10 monitor 删除任务前端传字符串，后端强制 int
-- 证据：`frontend/src/views/Monitor.vue:213,225` 传 `row.task_id`（可能为 Celery UUID 字符串）；`src/api/routers/monitor.py:116-119` 路径参数按 int 处理。
-- 影响：删除/批量删除可能 422。
-- 资料处理：登记为 risk；用例预期写"若 task_id 为 UUID 则 422（未核实实际值类型）"。
-- 状态：`open`（未核实后端 task_id 字段实际是 int 还是 str → 降级为 `unresolved`）
+## Q-10 monitor 删除任务前端传的参数与后端 `int()` 解析
+- 证据（2026-12-02 复核）：前端删除用 `row.doc_id`，不是 `row.task_id`——`frontend/src/views/Tasks.vue:87` 是 `request(\`/monitor/tasks/${encodeURIComponent(row.doc_id)}\`)`，批量删除在 `:110` 发 `selected.value.map(String)`，而 `selected` 绑定的 `v-model` 来自 `DataTable` 的 `row-key="doc_id"`（`:163`、`:166`），所以批量发的也是 doc_id。后端 `src/api/routers/monitor.py:198-222` 的 `delete_task` 与 `:224-239` 的 `batch_delete_tasks` 都 `int()` 解析，合法数字字符串可正常删除。
+- 影响：**Q-10 原判断（传 Celery UUID 字符串 → 400/422）已不成立**。剩余真实风险很窄：若 `doc_id` 缺失或非数字，才会 400 `'Invalid ID format'`。
+- 资料处理：storage-queue 的 §4-U2 与 REQ-STORE-009 需按现状收窄。
+- 状态：`resolved_in_docs`（原风险不成立，剩参数缺失的边界情形）
 
 ## Q-11 评测打分是自研 LLM-as-Judge，不是 RAGAS；无 Recall 维度
 - 证据：`src/services/evaluator.py:17-47` 自实现 prompt + JSON 解析，四维度 faithfulness/relevancy/context_precision/accuracy（各 0-10），**无 recall**；`src/` 内 grep 无 ragas 引用；`requirements.txt:159` 与 `scripts/run_ragas_eval.py:41-44` 才有 ragas（离线脚本用）。
@@ -180,9 +181,9 @@
 - 状态：`resolved_in_docs`
 
 ## Q-29 `assets` 类小缺口汇总（单条不值得建独立 issue）
-- `frontend/src/App.vue:105` 判断 `/register` 页，但 router 无该路由（只在 Login.vue 内 `isRegister` 切换）。
+- ~~`frontend/src/App.vue:105` 判断 `/register` 页，但 router 无该路由~~（2026-12-02 复核：新外壳按 `route.meta.public` 判定，该死分支已随前端重构消失）。
 - `src/api/routers/health.py` 的 `GET /models` 无鉴权，返回 `AVAILABLE_MODELS`（模型清单对外可见）。
-- `src/api/routers/loadfile.py`（Legacy `/upload`）与 `POST /agents/{id}/execute` **前端无任何调用方**。
+- `src/api/routers/loadfile.py`（Legacy `/upload`）**前端无任何调用方**；`POST /agents/{id}/execute` **已有前端调用方**——`frontend/src/views/Applications.vue:218` 的「试运行」弹窗（`:350-360` 入口、`:601-640` 弹窗）。
 - `src/api/middleware/`、`src/api/models/`、`src/api/dependencies/`（目录）为空，中间件全写在 `main.py`。
 - 注册端点无限流，只有登录限流 5/minute。
 - 全部 `observed`，资料处理为"已实现无入口/无边界的说明"，不写成缺陷结论。
@@ -196,12 +197,13 @@
 
 ---
 
-## Q-31 `AiopsApproval` 表无写入方 → `approved`/`rejected` 状态永不可达
-- 证据：`src/agent/aiops/run_store.py:98-131` 定义了 `mark_approved` / `mark_rejected` / `add_approval`，但全仓**无任何调用点**（`src/agent/aiops/graph.py` 只调 `create_run` / `mark_pending_*` / `mark_completed` / `mark_failed` / `get_run`）。
-- 影响：run 状态机里 `approved` / `rejected` 两个状态**无法进入**，`aiops_approvals` 表**永远为空**；用户可观察到的现象是状态永远停在 `pending_review` 或 `pending_terminal`。`POST /runs/{thread_id}/continue` 走的是 terminal 分支，不写 approvals 表。
-- 需要的决定：是否补 HITL 审批端点（写 approvals 表并推进状态）。属产品决定，不是缺陷修复。
-- 资料处理：`REQ-AUDIT-002`（运行状态 7 个）与 `REQ-DIAG-011`（HITL 无 HTTP 审批入口）双写；`REQ-AUDIT-009`「审计面四个空洞」把它列为空洞之一。
-- 状态：`open`（建议 critical）
+## Q-31 `mark_approved`/`mark_rejected` 无调用方 → `approved`/`rejected` 状态不可达
+- 证据（2026-12-02 复核，此前"审批端点/写入方全缺"的记录已过期）：`add_approval` **有调用点**——`src/agent/aiops/graph.py:618-620`（`if NODE_HUMAN_REVIEW in checkpoint.next and "reviewer_id" in decision`）；对外入口是 `POST /api/v1/aiops/runs/{thread_id}/review`（`src/api/routers/aiops.py:250-259`，请求体 `ReviewRequest` 在 `:187-198`，含 `action: Literal["approve","reject"]` 与 `expected_updated_at` 版本校验）。仍无调用方的是 `mark_approved`（`src/agent/aiops/run_store.py:115-116`）与 `mark_rejected`（`:119-120`）。
+- 影响：审批结论会写进 `aiops_approvals`，但 run 状态不经 `approved`/`rejected`，而是 `pending_review` →（`claim_resume`，`src/agent/aiops/run_store.py:186-188`）→ `running` → `completed`；`STATUS_APPROVED`/`STATUS_REJECTED`（`src/agent/aiops/run_store.py:31-32`）仍是死常量（仅被 `src/agent/aiops/graph.py:513,658` 当"可判失败"集合引用）。`docs/aiops-run-store.md:18` 写的 `→ approved/rejected →` 与实现不符。
+- 另一个可观察事实：`ENABLE_HITL` 默认 false（`src/settings.py`），默认配置下根本不会进入 `pending_review`，所以复核面板只在显式开启时出现。
+- 需要的决定：是让审批结论推进 run 状态（`/review` 后直接 `mark_approved`/`mark_rejected`），还是承认"审批只留痕、状态由续跑推进"并把 `approved`/`rejected` 从状态机与文档里删掉。属产品决定，不是缺陷修复。
+- 资料处理：`REQ-AUDIT-002`、`REQ-DIAG-011`、`REQ-AUDIT-009` 已按上述事实改写（2026-12-02）。
+- 状态：`open`（建议 high；原 critical 依据"端点全缺"已不成立）
 
 ## Q-32 `docs/aiops-run-store.md` 与代码对"何时建 run"的判定不一致
 - 证据：文档 `docs/aiops-run-store.md:23`、`:47` 说"仅在 `ENABLE_HITL=true` 时创建 run"；代码是 `managed_run = settings.ENABLE_HITL or settings.TERMCP_ENABLED or settings.PROBE_ENABLED`（`src/agent/aiops/graph.py:348`）三开关任一。
@@ -215,11 +217,11 @@
 - 资料处理：`REQ-DIAG-012` 写明"续跑只走 approve"；`ASRT-DIAG-*` 中涉及驳回的断言标 `controlled_fixture`。
 - 状态：`open`
 
-## Q-34 前端不渲染 `usage` / `draft` / `pending_review` 三类事件
-- 证据：`frontend/src/views/AIOps.vue:715-792` 的 `handleEvent` 无 `draft` / `pending_review` 分支（落入 default 静默忽略）；全文无 `usage` / `cost_cny` / `llm_calls` 渲染。
-- 影响：开启 `ENABLE_HITL` 后前端界面**完全没有挂起提示**；费用数据只存在于 SSE 帧里，用户看不到。是"刻意不展示"还是"未做"，未核实。
-- 资料处理：`REQ-DIAG-013` 标题即写"后端一定会推，前端一定不显示"；用例预期按"帧里有、界面没有"写。
-- 状态：`open`
+## Q-34 前端渲染了 `draft` / `pending_review`，但不渲染费用
+- 证据（2026-12-02 复核，原记录已过期）：`frontend/src/views/Diagnosis.vue:183-199` 处理 `draft` 与 `pending_review`，`:656-673` 渲染「终端命令待审批」与「报告待人工复核」两个面板（含复核意见 textarea 与「通过报告 / 退回补查」按钮），`:142` 处理 `usage` 帧但只把 `elapsed_s` 交给页脚显示。
+- 影响：开启 `ENABLE_HITL` 后界面**有**挂起提示与审批按钮（原记录"完全没有挂起提示"不成立）；`llm_calls` / `input_tokens` / `output_tokens` / `estimated_cost_cny` 仍不显示（`frontend/src/components/DiagnosisWorkspace.vue:234` 只有耗时）。
+- 资料处理：`REQ-DIAG-013` 已改为"后端推 usage，前端只把 `elapsed_s` 传给页脚"；用例预期按"帧里有、界面只有耗时"写。
+- 状态：`open`（范围收窄为"费用与 token 数不上屏"，属产品决定：是否要在报告头部展示 `cost_cny_estimated`）
 
 ## Q-35 `auditor` 角色不在模型注释里
 - 证据：`src/database/models.py:14` 的角色注释只写 `admin, user, editor`；但 `src/api/routers/aiops.py:190,198` 的判定集合是 `{"admin","auditor"}`。
@@ -275,9 +277,10 @@
 
 | 状态 | 条数 | 编号 |
 |---|---|---|
-| `open`（需产品决定/未核实） | 17 | Q-05, Q-09, Q-10, Q-12, Q-17, Q-22, Q-31, Q-33, Q-34, Q-35, Q-36, Q-37, Q-38, Q-39, Q-40, Q-41, Q-42 |
+| `open`（需产品决定/未核实） | 15 | Q-05, Q-12, Q-17, Q-22, Q-31, Q-33, Q-34, Q-35, Q-36, Q-37, Q-38, Q-39, Q-40, Q-41, Q-42 |
 | `spec_gap`（资料缺口） | 4 | Q-04, Q-20, Q-21, Q-23 |
-| `resolved_in_docs`（资料内已按代码口径处理） | 21 | Q-01, Q-02, Q-03, Q-06, Q-07, Q-08, Q-11, Q-13, Q-14, Q-15, Q-16, Q-18, Q-19, Q-24, Q-25, Q-26, Q-27, Q-28, Q-29, Q-30, Q-32 |
+| `resolved_in_docs`（资料内已按代码口径处理） | 22 | Q-01, Q-02, Q-03, Q-06, Q-07, Q-08, Q-10, Q-11, Q-13, Q-14, Q-15, Q-16, Q-18, Q-19, Q-24, Q-25, Q-26, Q-27, Q-28, Q-29, Q-30, Q-32 |
+| `resolved`（代码已修复，资料已同步） | 1 | Q-09 |
 
 **对读者最重要的一条**：本项目的文档（README/`docs/api.md`）与代码存在多处系统性偏差，**资料一律以提交 `bf789d9` 的源码为事实源**；文档只用于捕捉"作者意图/产品决定"，不用于捕捉"当前实现"。
 

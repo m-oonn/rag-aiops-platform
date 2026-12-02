@@ -288,7 +288,7 @@
       "requirement_refs": ["REQ-AGENT-003"],
       "rule_refs": ["RULE-AGENT-010", "RULE-AGENT-011"],
       "flow_refs": ["FLOW-ASSIST-EXEC"],
-      "applicability": "**会消耗模型费用**：需要两次真实问答（每次 1 次 LLM 调用，共 2 次）。断言的是'配置不生效'这一现状。若知识库为空，检索结果恒空会导致本用例无区分度，故必须准备有内容的 KB。readiness=draft 因为结论指向缺陷，待产品定性。",
+      "applicability": "**会消耗模型费用**：需要两次真实问答（每次 1 次 LLM 调用，共 2 次）。断言的是 2026-12-02 接线后的现状：助手 `rag_config.top_k` 与 `enable_rerank` 生效，`hybrid_weight` / `rerank_top_n` 仍不生效。若知识库为空，检索结果恒空会导致本用例无区分度，故必须准备有内容的 KB。",
       "preconditions": [
         "用户 A 已登录，名下有知识库 KB_A（至少 1 个 status=2 且 chunk_count>0 的文档，且能被默认检索命中）",
         "已创建一个助手 AS，kb_ids=[KB_A]，rag_config 初始为 {\"top_k\": 5, \"enable_rerank\": true}",
@@ -296,20 +296,22 @@
       ],
       "steps": [
         "1. A 发 PUT /api/v1/assistants/{AS}，body {\"rag_config\":{\"top_k\":1,\"enable_rerank\":false,\"hybrid_weight\":0.1,\"rerank_top_n\":1}}，记录状态码",
-        "2. A 发 POST /api/v1/chat/，body {\"query\":\"<一个 KB_A 能命中的问题>\",\"assistant_id\":AS}，记录 source_documents 条数 N1",
+        "2. A 发 POST /api/v1/chat/，body {\"query\":\"<一个 KB_A 能命中的问题>\",\"assistant_id\":AS}（**不传 top_k**，即聊天页「检索数量」留空），记录 source_documents 条数 N1",
         "3. A 发 PUT /api/v1/assistants/{AS}，body {\"rag_config\":{\"top_k\":20,\"enable_rerank\":true,\"hybrid_weight\":0.9,\"rerank_top_n\":20}}，记录状态码",
-        "4. A 用**同一个问题**再发 POST /api/v1/chat/（新 session 或同 session 均可，需注明），记录 source_documents 条数 N2",
-        "5. 记录服务端日志中两次请求实际使用的 top_k 与是否 rerank（若日志未打印，则用 grep 确认代码路径）"
+        "4. A 用**同一个问题**再发 POST /api/v1/chat/（同样不传 top_k），记录 source_documents 条数 N2",
+        "5. 再发一次 POST /api/v1/chat/，显式传 \"top_k\": 3，记录条数 N3（验证请求值优先于助手配置）",
+        "6. 记录服务端日志中三次请求实际使用的 top_k 与是否 rerank"
       ],
       "expected": [
         "步骤1：HTTP 200",
         "步骤3：HTTP 200",
-        "步骤2 与步骤4：N1 等于 N2（top_k 从 1 改到 20 未改变召回条数）",
-        "步骤5：日志显示的 top_k 与 `request.top_k` 的默认值一致，`rag_config` 未被读取（与 src/services/rag_service.py:84-103 一致）",
-        "补充：若把 settings.ENABLE_RERANK 全局改为 False 再重跑步骤4，重排行为会变化 —— 证明开关在全局而非助手级"
+        "步骤2 与步骤4：N1 ≠ N2，N2 随助手 rag_config.top_k=20 变大（助手配置生效）",
+        "步骤5：N3 ≤ 3，显式请求值覆盖助手配置",
+        "步骤6：日志显示步骤2 的 top_k=1、步骤4 的 top_k=20、步骤5 的 top_k=3；步骤2 未调用 reranker、步骤4 调用了 reranker（助手级开关生效，与全局 ENABLE_RERANK 无关）",
+        "补充：把 settings.ENABLE_RERANK 全局改 False 后重跑步骤4，仍是助手配置的 true 生效 —— 证明开关在助手级优先于全局"
       ],
       "evaluation_mode": "graded",
-      "comparison_dimensions": ["N1 与 N2 是否相等", "生效的是助手配置还是全局配置"],
+      "comparison_dimensions": ["N1/N2/N3 的条数关系", "生效的是助手配置还是全局配置"],
       "evidence": [
         "两次 PUT 的状态码与回读的 rag_config",
         "两次 /chat/ 响应的 source_documents 条数与内容",
@@ -561,22 +563,22 @@
       "requirement_refs": ["REQ-AGENT-006", "REQ-AGENT-007"],
       "rule_refs": ["RULE-AGENT-027", "RULE-AGENT-028", "RULE-AGENT-029", "RULE-AGENT-030"],
       "flow_refs": ["FLOW-ASSIST-EXEC"],
-      "applicability": "纯静态核对，不运行服务、不调模型、不联网。验证三件事：前端无 execute 调用方、前端不发 tools_config、助手只取 agents[0]。",
+      "applicability": "纯静态核对，不运行服务、不调模型、不联网。验证四件事：execute 只有一个前端调用点、前端不发 tools_config、助手只取 agents[0]、degradation 四种取值齐全。",
       "preconditions": [
         "工作目录为仓库根 D:\\\\ragPdfSystem++agent",
         "已 checkout 基线提交 bf789d9e4fff51b7a2c0b661046f9e5c72b6e483"
       ],
       "steps": [
-        "1. grep -n \"execute\" frontend/src/views/Agent.vue，记录所有命中行",
-        "2. grep -rn \"/agents/\" frontend/src/，记录是否存在含 execute 的 URL 拼接",
-        "3. 读 frontend/src/views/Agent.vue:375-416，确认 saveAgent 的 payload 构造中是否含 tools_config",
+        "1. grep -rn \"execute\" frontend/src/，记录所有命中行",
+        "2. grep -rn \"/agents/\" frontend/src/，记录 /agents/{id}/execute 的调用位置",
+        "3. 读 frontend/src/views/Applications.vue:114-130，确认 payload 构造中是否含 tools_config",
         "4. 读 src/services/rag_service.py:196-228，确认 agent 取自 agents[0]",
         "5. 读 src/services/agent_tool_service.py:118-256，确认 degradation 的四种取值分支都存在"
       ],
       "expected": [
-        "步骤1：命中仅出现在 'plan_execute' 字符串、execute_code 权限复选框文案、formatAgentType 映射，**无 HTTP 调用**",
-        "步骤2：frontend/src 内不存在 `${...}/agents/${...}/execute` 形式的 URL",
-        "步骤3：payload 中不含 tools_config 键（注释说明为避免 422 有意省略）",
+        "步骤1：命中含 Applications.vue:213-227 的 execute() 函数与 :350-360 的「试运行」按钮",
+        "步骤2：`/agents/{id}/execute` 的前端调用**恰好一处**，在 frontend/src/views/Applications.vue:218",
+        "步骤3：payload 中不含 tools_config 键（`:114-118` 只构造 knowledge_config）",
         "步骤4：`agent = agents[0]` 明确存在，无遍历其它 Agent 的代码",
         "步骤5：llm_fallback / tools_unavailable / tools_partial / None 四个赋值点全部存在"
       ],
@@ -590,15 +592,15 @@
       ],
       "execution_kind": "static_review",
       "required_actions": [
-        "grep frontend/src/views/Agent.vue",
-        "读取 frontend/src/views/Agent.vue:375-416",
+        "grep frontend/src/views/Applications.vue",
+        "读取 frontend/src/views/Applications.vue:114-130",
         "读取 src/services/rag_service.py:196-228",
         "读取 src/services/agent_tool_service.py:118-256"
       ],
       "required_capabilities": ["filesystem_access"],
       "resource_requirements": [],
       "resource_refs": [
-        "frontend/src/views/Agent.vue:383-399",
+        "frontend/src/views/Applications.vue:114-130",
         "src/services/rag_service.py:201",
         "src/services/agent_tool_service.py:249"
       ],

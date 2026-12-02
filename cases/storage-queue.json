@@ -229,7 +229,7 @@
       "requirement_refs": ["REQ-STORE-002", "REQ-STORE-003"],
       "rule_refs": ["RULE-STORE-005"],
       "flow_refs": ["FLOW-STORE"],
-      "applicability": "需要在浏览器里操作，验证前端 window.open / iframe 不带 Authorization 导致 401。这是本模块最关键的用户可见缺口。不触发模型调用。若环境无浏览器，可退化为 static_review：核对 frontend/src/api/index.js 只在 axios 层注入 token，而 Monitor.vue 用 window.open/iframe。",
+      "applicability": "需要在浏览器里操作，验证下载与预览都走带鉴权的 fetch + blob（不再有 401 缺口）。不触发模型调用。若环境无浏览器，可退化为 static_review：核对 frontend/src/views/Storage.vue 的 download/preview 用 request(..., { blob: true })，token 由 frontend/src/lib/api.js 注入。",
       "preconditions": [
         "MinIO 可用，用户 A 已登录前端（浏览器 localStorage 有 token）",
         "A 的存储区至少有 1 个文件（.pdf 或 .md 便于预览）",
@@ -237,30 +237,30 @@
         "已记录该对象的完整 object_name"
       ],
       "steps": [
-        "1. 浏览器访问 http://127.0.0.1:8200 对应前端页面，进入 /monitor，切到「MinIO 存储」页签",
+        "1. 浏览器访问前端页面，进入 /storage（文件管理）",
         "2. 打开 Network 面板，点某行的「下载」按钮",
-        "3. 记录新标签页的 HTTP 状态码，以及该请求是否带 Authorization 头",
+        "3. 记录该请求的 HTTP 状态码、是否带 Authorization 头、以及是否打开新标签页",
         "4. 回到列表，点某行的「预览」按钮",
-        "5. 记录 iframe 内请求的状态码与请求头中是否有 Authorization",
+        "5. 记录预览请求的状态码与请求头中是否有 Authorization，并观察内容是否在页面内渲染",
         "6. 用 curl 带上 A 的 token 请求同一 preview URL，记录状态码作为对照"
       ],
       "expected": [
-        "步骤3：新标签页显示 401（Unauthorized），请求头**无** Authorization",
-        "步骤5：iframe 内为 401 响应，请求头**无** Authorization",
-        "步骤6：带 token 的同一 URL 返回 HTTP 200（证明后端本身没问题，问题在前端调用方式）",
-        "补充观察：前端 axios 请求（如 GET /storage/files）正常带 Authorization 并返回 200，形成对照"
+        "步骤3：HTTP 200，请求头**含** Authorization，浏览器直接保存文件、不打开新标签页",
+        "步骤5：HTTP 200，请求头**含** Authorization，内容在页面内由 FilePreview 渲染，无 401",
+        "步骤6：带 token 的同一 URL 返回 HTTP 200（与界面行为一致）",
+        "补充观察：同页 GET /storage/files 请求同样带 Authorization 并返回 200"
       ],
       "evaluation_mode": "binary",
-      "comparison_dimensions": ["带 token 直连 vs 界面入口的状态码差异"],
+      "comparison_dimensions": ["界面入口 vs curl 直连的状态码与鉴权头一致性"],
       "evidence": [
         "两次界面操作的 Network 请求记录（含请求头）",
-        "新标签页与 iframe 的实际显示内容截图",
+        "下载保存的文件与页面内预览的截图",
         "步骤6 的 curl 输出",
         "对照：同页 /storage/files 请求的请求头含 Authorization"
       ],
       "execution_kind": "live_ui",
       "required_actions": [
-        "浏览器打开 /monitor 页",
+        "浏览器打开 /storage 页",
         "点击下载与预览",
         "GET /api/v1/storage/preview/{object_name}",
         "GET /api/v1/storage/download/{object_name}"
@@ -268,9 +268,9 @@
       "required_capabilities": ["browser", "authenticated_http_client", "minio_available"],
       "resource_requirements": ["可用的 MinIO 实例", "一个有浏览器环境的前端（端口 8200）"],
       "resource_refs": [
-        "frontend/src/views/Monitor.vue:306-335",
-        "frontend/src/views/Monitor.vue:137",
-        "frontend/src/api/index.js:7-13",
+        "frontend/src/views/Storage.vue:75-98",
+        "frontend/src/views/Storage.vue:86-98",
+        "frontend/src/lib/api.js:15-16",
         "src/api/routers/storage.py:62",
         "src/api/routers/storage.py:98"
       ],
@@ -466,7 +466,7 @@
       "requirement_refs": ["REQ-STORE-009"],
       "rule_refs": ["RULE-STORE-019", "RULE-STORE-020"],
       "flow_refs": ["FLOW-STORE"],
-      "applicability": "验证删除端点的参数类型契约。步骤1-3 用不存在的 id 做安全探测（不删任何真实数据）；步骤4-5 需一个可删除的测试文档，会改动数据但不触发模型调用。",
+      "applicability": "验证删除端点与前端调用方式：前端传 doc_id（非 Celery UUID），后端 int() 可正常解析。步骤1-3 用不存在的 id 做安全探测（不删任何真实数据）；步骤4-5 需一个可删除的测试文档，会改动数据但不触发模型调用。",
       "preconditions": [
         "用户 A 已登录",
         "A 名下有一个自建测试知识库 KB_T，其中有一个专供删除的测试文档 D1（记下其 doc id 与 task_id）"
@@ -515,50 +515,49 @@
       "feature_id": "FEAT-STORE-005",
       "role": "core-flow",
       "basis": "observed",
-      "readiness": "draft",
+      "readiness": "ready",
       "requirement_refs": ["REQ-STORE-009"],
       "rule_refs": ["RULE-STORE-021"],
       "flow_refs": ["FLOW-STORE"],
-      "applicability": "需要在浏览器中操作界面删除，验证前端传 task_id（UUID）与后端 int 契约冲突。需要 RabbitMQ 在线以让文档拥有 celery_task_id（否则 task_id 是数字串，反而能删成功）。readiness=draft 因两条前置条件不易同时满足。不触发模型调用。",
+      "applicability": "需要在浏览器中操作界面删除，验证前端传 doc_id（不是 Celery UUID task_id），后端 int() 可正常解析、删除成功。不触发模型调用。",
       "preconditions": [
-        "RabbitMQ 与 Celery worker 在线（保证文档有 celery_task_id）",
         "用户 A 已登录前端",
-        "A 的知识库里有一个由 Celery 处理的文档 D2（其 /monitor/ 行的 task_id 为 UUID 形态）",
-        "另有一个走同步回落的文档 D3（task_id 为数字字符串）用于对照组"
+        "A 的知识库里至少有一个文档 D2 可删除（记下其 doc_id）",
+        "可选：另有一个走同步回落的文档 D3 作对照"
       ],
       "steps": [
-        "1. 浏览器进入 /monitor 队列页签，确认 D2 行的 task_id 是 UUID（可通过先调 GET /api/v1/monitor/ 核对）",
+        "1. 浏览器进入 /monitor 文档任务页，确认表格行为 doc_id 驱动的删除按钮",
         "2. 点 D2 行的删除按钮，观察提示与 Network 面板中 DELETE 请求的 URL 与状态码",
-        "3. 记录后端返回的 detail",
-        "4. 点 D3 行的删除按钮，记录结果",
-        "5. 用 curl 直接 DELETE /api/v1/monitor/tasks/{D2 的 doc id 数字}，作为对照"
+        "3. 记录后端返回的 message",
+        "4. 勾选多项点批量删除，记录结果",
+        "5. 用 curl 直接 DELETE /api/v1/monitor/tasks/{D2 的 doc_id}，作为对照"
       ],
       "expected": [
-        "步骤2：前端弹出「删除失败」；Network 中 `DELETE /api/v1/monitor/tasks/<uuid>` 返回 400",
-        "步骤3：detail 等于 'Invalid ID format'",
-        "步骤4：D3 删除成功（task_id 是数字字符串，int() 可解析）",
-        "步骤5：HTTP 200，message 为 'Deleted'（证明后端能删，只是前端传错值）"
+        "步骤2：Network 中 `DELETE /api/v1/monitor/tasks/<数字 doc_id>` 返回 200，前端提示「任务已删除」",
+        "步骤3：message 等于 'Deleted'，列表刷新后该行消失",
+        "步骤4：批量删除返回 200，message 形如 'Deleted N tasks'",
+        "步骤5：HTTP 200，message 为 'Deleted'（与界面行为一致）"
       ],
       "evaluation_mode": "binary",
-      "comparison_dimensions": ["UUID 形态 task_id 的删除失败 vs 数字形态的成功"],
+      "comparison_dimensions": ["界面删除 vs curl 直连的成功与状态码一致性"],
       "evidence": [
         "步骤2 的 Network 请求 URL、状态码与响应体",
         "步骤4 的结果",
         "步骤5 的 curl 输出",
-        "步骤1 的 task_id 形态核对记录"
+        "步骤1 的 doc_id 核对记录"
       ],
       "execution_kind": "live_ui",
       "required_actions": [
-        "浏览器打开 /monitor 队列页签",
-        "点击行内删除",
+        "浏览器打开 /monitor 文档任务页",
+        "点击行内删除与批量删除",
         "DELETE /api/v1/monitor/tasks/{task_id}",
         "GET /api/v1/monitor/"
       ],
-      "required_capabilities": ["browser", "authenticated_http_client", "celery_worker_running"],
-      "resource_requirements": ["RabbitMQ + Celery worker 在线", "一个由 Celery 处理过的文档与一个同步回落的文档"],
+      "required_capabilities": ["browser", "authenticated_http_client"],
+      "resource_requirements": ["一个含可删除文档的知识库"],
       "resource_refs": [
-        "frontend/src/views/Monitor.vue:210-233",
-        "src/api/routers/monitor.py:108-132"
+        "frontend/src/views/Tasks.vue:76-117",
+        "src/api/routers/monitor.py:195-260"
       ],
       "dependencies": ["CASE-STORE-009"],
       "timeout_seconds": 180,
@@ -616,7 +615,7 @@
       "resource_requirements": ["可控启停的 RabbitMQ", "可重启的被测服务实例"],
       "resource_refs": [
         "src/api/routers/health.py:19-52",
-        "frontend/src/views/QueueMonitor.vue:90-113"
+        "frontend/src/views/Platform.vue:187-198"
       ],
       "dependencies": [],
       "timeout_seconds": 300,
@@ -689,52 +688,53 @@
       "requirement_refs": ["REQ-STORE-001", "REQ-STORE-005"],
       "rule_refs": ["RULE-STORE-029", "RULE-STORE-030"],
       "flow_refs": ["FLOW-STORE"],
-      "applicability": "纯前端交互与静态核对，验证 MinIO「登录」是假功能、且不存在版本管理端点。不触发模型调用、不需要 MinIO 在线（甚至不需要后端可用，因为登录不发请求）。",
+      "applicability": "纯前端交互与静态核对，验证存储页已无 MinIO 凭证登录入口（旧假登录已删除），且不存在版本管理端点。不触发模型调用、不需要 MinIO 在线。",
       "preconditions": [
-        "前端页面可访问（http://127.0.0.1:8200 对应前端）",
-        "浏览器可打开开发者工具 Network 面板",
-        "已登录前端（localStorage 有 token）"
+        "前端页面可访问",
+        "浏览器可打开开发者工具 Network 面板与控制台",
+        "已登录前端（有 token）"
       ],
       "steps": [
-        "1. 打开 /monitor 页，切到「MinIO 存储」页签，清空 localStorage 的 minio_auth_status",
-        "2. 打开 Network 面板并清空记录，在登录弹窗填入任意 accessKey/secretKey，点确定",
-        "3. 记录 Network 面板是否有任何新请求",
-        "4. 在控制台读 localStorage.getItem('minio_auth_status')，记录其值",
-        "5. 关闭浏览器标签页再重新打开 /monitor，观察是否还认为已连接",
+        "1. 打开 /storage 页，在控制台读 localStorage.getItem('minio_auth_status')",
+        "2. 打开 Network 面板并清空记录，观察页面上是否存在「登录 MinIO」入口",
+        "3. 记录 Network 面板中是否有与 MinIO 登录相关的新请求",
+        "4. 点一次下载或预览，检查请求头是否带 Authorization",
+        "5. 关闭标签页重开 /storage，确认无「已连接 MinIO」之类的本地状态提示",
         "6. 静态核对：grep -rn \"version\" src/api/routers/storage.py src/services/storage.py，确认无版本管理端点"
       ],
       "expected": [
-        "步骤3：Network 面板**无任何新请求**（纯前端模拟）",
-        "步骤4：值为 'connected'",
-        "步骤5：重新打开后仍显示已连接（本地存储持久），但实际权限仍只来自 JWT",
+        "步骤1：返回 null（该键不存在）",
+        "步骤2：页面上**没有** MinIO 登录按钮或弹窗",
+        "步骤3：Network 面板无 MinIO 登录请求",
+        "步骤4：请求头**含** Authorization（权限只来自 JWT）",
+        "步骤5：无本地「已连接」状态残留",
         "步骤6：grep 输出中无任何 @router 版本管理路由、无 MinIO 版本 API 调用（证明 README 声称的版本管理不存在）"
       ],
       "evaluation_mode": "binary",
       "comparison_dimensions": [],
       "evidence": [
-        "步骤3 的 Network 面板截图（空请求列表）",
-        "步骤4 的 localStorage 读取结果",
-        "步骤5 的界面状态",
+        "步骤1 的 localStorage 读取结果",
+        "步骤2 的页面截图（无登录入口）",
+        "步骤4 的请求头记录",
         "步骤6 的 grep 原始输出"
       ],
       "execution_kind": "live_ui",
       "required_actions": [
-        "浏览器打开 /monitor",
-        "点击 MinIO 登录",
+        "浏览器打开 /storage",
         "读 localStorage",
         "grep storage 相关源码"
       ],
       "required_capabilities": ["browser", "filesystem_access"],
       "resource_requirements": ["可访问的前端页面"],
       "resource_refs": [
-        "frontend/src/views/Monitor.vue:264-283",
+        "frontend/src/views/Storage.vue:1-53",
         "src/api/routers/storage.py:43-197",
         "src/services/storage.py:1-139"
       ],
       "dependencies": [],
       "timeout_seconds": 120,
       "readonly_retry_max": 0,
-      "cleanup": "localStorage.removeItem('minio_auth_status')，恢复浏览器状态"
+      "cleanup": "none（只读操作）"
     }
   ]
 }

@@ -187,7 +187,7 @@ stateDiagram-v2
 3. `fresh` 由 `fresh_until > now` 实时计算（`src/agent/aiops/run_store.py:254`），`fresh_until = collected_at + ttl_seconds`，默认 `ttl_seconds=180`（`src/agent/aiops/run_store.py:223`、`:238`）。
 4. 响应顶层带 `can_read_raw`（`src/api/routers/aiops.py:190`）。
 
-**用户实际看到**：只看到自己那次诊断的证据；每条有「新鲜 / 过期不可用」徽标（`frontend/src/views/AIOps.vue:413`）；列表 JSON 里**没有** `raw_ref` 字段。
+**用户实际看到**：只看到自己那次诊断的证据；每条有「新鲜 / 过期不可用」徽标（`frontend/src/views/Diagnosis.vue:703`）；列表 JSON 里**没有** `raw_ref` 字段。
 
 **三态**：已实现 是；已启用 是（但需 `PROBE_ENABLED=true` 才真有证据产生）；已验证 是（`docs/aiops-goal-handover-20261108.md:179` 记录"普通用户 can_read_raw=false"）。
 
@@ -205,11 +205,11 @@ stateDiagram-v2
 2. `run_store.get_evidence(..., include_raw=is_auditor)`（`:199`）：为真时把原始 JSON 读出来塞进 `result["raw"]`（`src/agent/aiops/run_store.py:274-278`），读失败则 `raw = None`（不抛错）。
 3. 非 auditor 再 `row.pop("raw_ref", None)`（`src/api/routers/aiops.py:204-205`），注释写明"Raw file paths remain hidden from normal operators"。
 
-**注意**：角色注释只写 `# admin, user, editor`（`src/database/models.py:14`），**`auditor` 不在注释里**，但代码判定集合包含它。前端按钮 `v-if="canReadRaw && item.raw_available"`、「查看现场证据（脱敏）」（`frontend/src/views/AIOps.vue:415`）。
+**注意**：角色注释只写 `# admin, user, editor`（`src/database/models.py:14`），**`auditor` 不在注释里**，但代码判定集合包含它。前端按钮 `v-if="canReadRaw && item.raw_available"`、「查看现场证据（脱敏）」（`frontend/src/views/Diagnosis.vue:690-710`）。
 
 **用户实际看到**：普通用户响应里无 `raw_ref`、无 `raw`；admin/auditor 响应里有 `raw_ref` 与 `raw`，且 `raw` 里的敏感字段已被替换为 `[REDACTED]`（脱敏发生在写入时，`src/agent/aiops/run_store.py:227`）。
 
-**三态**：已实现 是；已启用 是；已验证 是（`frontend/src/views/AIOps.test.js:253-281` 用 mock 覆盖了 auditor 与非 auditor 两条路径）。
+**三态**：已实现 是；已启用 是；已验证 是（`frontend/src/views/Diagnosis.test.js:203-236` 用 mock 覆盖了 auditor 与非 auditor 两条路径）。
 
 **basis**：observed　**锚点**：`src/api/routers/aiops.py:193-206`、`src/agent/aiops/run_store.py:260-281`、`src/database/models.py:14`
 
@@ -252,7 +252,7 @@ stateDiagram-v2
 2. `get_probe_target`（`src/agent/aiops/run_store.py:284-297`）实时算 `stale = not last_seen or not -30 <= (now - last_seen).total_seconds() <= 180`；`status = "stale" if row.status == "online" and stale else row.status`。
 3. 登记发生在探针 websocket `hello` 时：`upsert_probe_target(...)`（`mcp_servers/probe_gateway.py:78`、`:100`、`:118`），只存 hello 摘要，注释写明"Secrets are deliberately not persisted"（`src/database/models.py:315`）。
 
-**用户实际看到**：前端证据源卡片显示该 target 的状态；「刷新证据状态」按钮重新拉一次（`frontend/src/views/AIOps.vue:395-397`）。探针没起过 → 404「目标尚未注册」；起过但掉线 → `status` 为 `stale` 或 `offline`。
+**用户实际看到**：前端证据源卡片显示该 target 的状态；「刷新证据状态」按钮重新拉一次（`frontend/src/views/Diagnosis.vue:629-635`）。探针没起过 → 404「目标尚未注册」；起过但掉线 → `status` 为 `stale` 或 `offline`。
 
 **三态**：已实现 是；已启用 **否（`PROBE_ENABLED=false` 时不展示该证据源，见 REQ-AUDIT-009 的说明）**；已验证 是（`requirements/project-card.md` 场景 C）。
 
@@ -268,16 +268,16 @@ stateDiagram-v2
 
 | 空洞 | 事实 | 锚点 |
 |---|---|---|
-| 审批记录永不写入 | `aiops_approvals` 表与 `add_approval()` 都有，但**全仓无调用方**；`mark_approved`/`mark_rejected` 同样无调用方 | `src/agent/aiops/run_store.py:98-131`、`src/database/models.py:285-296` |
-| HITL 无 HTTP 审批端点 | 7 个 aiops 路由里没有任何 approve/reject 路由 | `src/api/routers/aiops.py:40-218` |
+| 审批结论不推进 run 状态 | `add_approval()` **有调用方**（`src/agent/aiops/graph.py:618-620`，经 `POST /runs/{thread_id}/review` 触发）；但 `mark_approved`/`mark_rejected` 仍无调用方，`approved`/`rejected` 两个常量不可达 | `src/agent/aiops/run_store.py:115-120`、`src/database/models.py:285-296` |
+| HITL 审批端点存在但默认关闭 | `POST /runs/{thread_id}/review` 支持 approve/reject + `expected_updated_at` 版本校验；`ENABLE_HITL` 默认 false，用户默认看不到 | `src/api/routers/aiops.py:187-198,250-259` |
 | HITL 挂起无超时 | `HITL_TTL_SECONDS=600` 在 `src/` 下无读取点 | `src/settings.py:188-189` |
-| 费用不落库 | `usage` 只随 SSE 帧一次性推出，不写表；前端也不渲染 | `src/api/routers/aiops.py:113-116`、`frontend/src/views/AIOps.vue:715-792` |
+| 费用不落库 | `usage` 只随 SSE 帧一次性推出，不写表；前端只在页脚显示 `elapsed_s`，不显示 token/费用 | `src/api/routers/aiops.py:113-116`、`frontend/src/components/DiagnosisWorkspace.vue:234` |
 | 不能断线续传 | 无 `Last-Event-ID` 游标，不能从第 k 步重放；文档列为"未做（展望）" | `docs/aiops-run-store.md:55` |
 | `degraded` 列恒空 | `aiops_runs.degraded` 只有建表定义，`src/` 下无写入方 | `src/database/models.py:280` |
 
-**用户实际看到**：`approved` / `rejected` 状态不可达；刷新页面后已经跑完的诊断只能靠 `localStorage.aiops_last_thread` 找回（`frontend/src/views/AIOps.vue:857`），换浏览器/换设备就丢；SSE 断了只能重新诊断（要再付费一次）。
+**用户实际看到**：`approved` / `rejected` 状态不可达（审批结论只落在 `aiops_approvals`）；刷新页面后历史诊断靠 `localStorage` 键 `aiops:runs:v2:{userId}` 找回（`frontend/src/lib/history.js:3`），换浏览器/换设备就丢；SSE 断了只能重新诊断（要再付费一次）。
 
-**三态**：已实现 **否**（前 3 项是缺能力，不是开关问题）；已启用 否；已验证 是（`specs/questions.md` Q-13/Q-27 已记录）。
+**三态**：已实现 **否**（其余项是缺能力，不是开关问题）；已启用 否；已验证 是（`specs/questions.md` Q-13/Q-27 已记录）。
 
 **basis**：observed　**锚点**：`src/agent/aiops/run_store.py:98-131`、`src/settings.py:189`、`docs/aiops-run-store.md:55`、`src/database/models.py:280`
 
@@ -308,6 +308,8 @@ stateDiagram-v2
 |---|---|---|---|
 | 运行记录落 `aiops_runs` | 是 | **否** —— 需 `ENABLE_HITL`/`TERMCP_ENABLED`/`PROBE_ENABLED` 任一为真 | 是（15 轮受管运行） |
 | 运行状态 7 个常量 | 是 | 部分（5 个可达，`approved`/`rejected` 无写入方） | 是 |
+
+> 状态可达性说明：`pending_review` → `running` 由 `POST /api/v1/aiops/runs/{thread_id}/review`（`src/api/routers/aiops.py:250-259`）落一条审批记录后经 `claim_resume`（`src/agent/aiops/run_store.py:186-188`）领取；但 `approved`/`rejected` 常量本身仍不可达，因为 `mark_approved`（`src/agent/aiops/run_store.py:115-116`）与 `mark_rejected`（`:119-120`）没有调用点。
 | `GET /runs/{id}` 归属校验 | 是 | 是（但默认配置下恒 404） | 是 |
 | `GET /runs/{id}` 读 checkpoint 详情 | 是 | 是（同上，依赖受管运行） | 是 |
 | `GET /runs/{id}/steps` 步快照 | 是 | **否** —— `ENABLE_STEP_SNAPSHOTS=false` | 是（实测 `total: 0`） |
@@ -318,7 +320,7 @@ stateDiagram-v2
 | `GET /targets/{id}/status` | 是 | 部分（需探针起过） | 是 |
 | 探针新鲜度 [-30s, 180s] | 是 | 是 | 是 |
 | 探针基线 24h 保留 | 是 | 是 | 未见于文档 |
-| HITL 审批记录写入 | **否** —— 表与函数在，无调用方 | 否 | — |
+| HITL 审批记录写入 | 是 —— `POST /runs/{thread_id}/review`（`src/api/routers/aiops.py:250-259`）经 `src/agent/aiops/graph.py:618-620` 写 `aiops_approvals`；但 `ENABLE_HITL=false` 时不会走到该节点 | 否 —— 默认 `ENABLE_HITL=false`（`src/settings.py:225`） | 是（`tests/test_review_revision.py`、`tests/test_aiops_continuity.py:502-529`） |
 | HITL 超时自愈 | **否** —— `HITL_TTL_SECONDS` 无消费者 | 否 | — |
 | 费用落库/展示 | **否** —— 只在 SSE 推一次 | 否 | — |
 | 断线续传 / 从第 k 步重放 | **否** —— 无 `Last-Event-ID` | 否 | — |
@@ -328,7 +330,7 @@ stateDiagram-v2
 
 ## 4. 未决与缺口
 
-1. **`approved` / `rejected` 状态不可达**：`mark_approved`/`mark_rejected` 与 `add_approval` 都是死代码。用户可观察表现：状态永远停在 `pending_review` / `pending_terminal`。是否要补审批端点未定，建议 `specs/questions.md` Q-31。
+1. **`approved` / `rejected` 状态不可达**：`mark_approved`（`src/agent/aiops/run_store.py:115-116`）/ `mark_rejected`（`:119-120`）无调用点。与 Q-31 原描述不同，`add_approval` **有**调用点（`src/agent/aiops/graph.py:618-620`），HTTP 审批端点 `POST /runs/{thread_id}/review` 也已存在（`src/api/routers/aiops.py:250-259`）；缺口仅在于审批结论不推进 run 状态——`pending_review` 经 `claim_resume` 直回 `running` → `completed`。用户可观察表现：审批记录能查、但状态机里看不到 `approved`/`rejected`。详见 `specs/questions.md` Q-31。
 2. **`HITL_TTL_SECONDS` 无消费者**（`src/settings.py:189`）：注释承诺"超时自动落库为'已出草稿、未人工确认'"，代码没有实现。用户可观察表现：挂起永久保留。→ Q-13。
 3. **`models.py` / `run_store.py` / `aiops-run-store.md` 三处状态机都漏 `pending_terminal`**。→ Q-18。
 4. **`docs/aiops-run-store.md:23` 说"仅 `ENABLE_HITL=true` 时创建 run"，与代码三开关不一致**：属文档陈旧，不是实现缺陷。建议 Q-32。
@@ -336,7 +338,7 @@ stateDiagram-v2
 6. **`aiops_runs.degraded` 列无写入方**（`src/database/models.py:280`）：列存在但恒 NULL，是历史遗留还是待实现，未核实。
 7. **证据与 run 无清理机制**：`data/aiops-evidence/` 与 `aiops_evidence` 行永久累积。是否要加保留策略未定。
 8. **`/steps` 端点存在但默认无数据**（`src/api/routers/aiops.py:169-181`）：这属于"开关默认关闭导致的能力缺席"，不应当在资料里写成"步快照可用"。→ Q-28。
-9. **`/continue` 只处理 Termcp、不处理 HITL**：审计视角下这意味着"平台内无法完成人工审批闭环"。→ Q-33。
+9. **`/continue` 只处理 Termcp、不处理 HITL**：`src/api/routers/aiops.py:323-341` 只在 `pending_terminal` 时构造 `{"action": "approve"}` 续跑，`pending_review` 一律 409「此诊断等待的不是 Termcp 命令审批」，因此报告的人工复核必须走 `/review`。审计视角下的实际影响是：审批闭环存在但被拆成两个端点、且 `/continue` 只有 approve 无 reject。→ Q-33。
 10. **探针网关无 `__main__`/`uvicorn.run`**（`mcp_servers/probe_gateway.py` 全文件）：必须外部启动，`/targets/{id}/status` 的数据来源因此可能整段为空。已在 `requirements/overview.md:112-127` 记录。
 
 ---
@@ -352,6 +354,6 @@ stateDiagram-v2
 - 表定义：`src/database/models.py:267-363`
 - 原始证据读取护栏：`src/agent/aiops/evidence_reader.py:13-19`、`:28-35`、`:38-79`、`:82-87`
 - 证据存储层：`src/probe/storage.py:7-45`、`src/probe/protocol.py:58-62`、`:114`
-- 前端消费：`frontend/src/views/AIOps.vue:392-420`、`:622-670`、`:856-890`、`frontend/src/utils/chat.js:16-21`
+- 前端消费：`frontend/src/views/Diagnosis.vue:687-713`、`:622-670`、`:856-890`、`frontend/src/lib/api.js:57-94`
 - 文档：`docs/aiops-run-store.md:6`、`:15`、`:23`、`:41-49`、`:55`、`docs/aiops-events.md:10-14`、`:71-74`、`:78`、`docs/aiops-goal-handover-20261108.md:26-39`、`:159-180`
 - 配置：`src/settings.py:154`、`:187`、`:189`、`:213`、`:217`、`:220`、`:221`、`:225`

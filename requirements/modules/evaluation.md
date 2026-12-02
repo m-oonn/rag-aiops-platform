@@ -58,7 +58,7 @@ flowchart TD
 
 **用户预期**：在评测页选一个知识库、填题目数，点一下就创建出一个"待生成"的评测任务，能立刻在历史列表里看到它。
 
-**入口与前提**：已登录（JWT）。页面 `/evaluation`（`frontend/src/router/index.js:11`）→「新建评测」Tab（`frontend/src/views/Evaluation.vue:238-250`）。接口 `POST /api/v1/evaluations/generate`（`src/api/routers/evaluation.py:283`），前缀 `/api/v1/evaluations` 挂载于 `src/main.py:264`。
+**入口与前提**：已登录（JWT）。页面 `/evaluation`（`frontend/src/router.js:85-89`）→「新建评测」Tab（`frontend/src/views/Evaluation.vue:238-250`）。接口 `POST /api/v1/evaluations/generate`（`src/api/routers/evaluation.py:283`），前缀 `/api/v1/evaluations` 挂载于 `src/main.py:264`。
 
 **字段与校验**（`EvalConfig`，`src/api/routers/evaluation.py:44-52`）
 
@@ -296,7 +296,7 @@ flowchart TD
 
 **用户预期**：历史里只看到我自己的评测任务；不想要的一次清掉。
 
-**列表**：`GET /api/v1/evaluations/tasks`（`src/api/routers/evaluation.py:484`），`outerjoin KnowledgeBase` 后按 `or_(KnowledgeBase.owner_id == 当前用户, EvaluationTask.created_by == 当前用户)` 过滤，`created_at desc`（`src/api/routers/evaluation.py:494-497`）。前端每 5000ms 轮询一次且**仅在「历史与报告」Tab 激活时**（`frontend/src/views/Evaluation.vue:441-445`，`POLL_SLOW=5000` 见 `frontend/src/composables/usePolling.js:9`）。
+**列表**：`GET /api/v1/evaluations/tasks`（`src/api/routers/evaluation.py:484`），`outerjoin KnowledgeBase` 后按 `or_(KnowledgeBase.owner_id == 当前用户, EvaluationTask.created_by == 当前用户)` 过滤，`created_at desc`（`src/api/routers/evaluation.py:494-497`）。前端用 `useLoad(..., { interval: 15000 })` **每 15 秒**轮询一次（`frontend/src/views/Evaluation.vue:76-84`），浏览器标签页隐藏时跳过（`frontend/src/lib/ui.js:47-50`）。
 
 **批量删除**：`DELETE /api/v1/evaluations/tasks/batch-delete`，body 是**裸 `List[int]`**（`task_ids: List[int] = Body(...)`，`src/api/routers/evaluation.py:462`）；逐 id `_check_task_ownership`，无权则 `continue` **跳过而不报错**（`src/api/routers/evaluation.py:472-473`）；对有权任务删 `EvaluationResult` → `EvaluationDatasetItem` → task（`src/api/routers/evaluation.py:476-478`）；返回 `f"Deleted {count} tasks"`（`src/api/routers/evaluation.py:482`）。
 
@@ -328,15 +328,15 @@ flowchart TD
 | 2 | Completed | 报告写完（`:269`） |
 | 3 | Failed + `error_msg` | 生成/执行外层异常（`:156-161`、`:272-277`） |
 
-**顺序是 0 → 4 → 1 → 2**，不是 0→1→2——`4` 在语义上插在 `1` 之前。前端用 `EVAL_STATUS.DATASET_READY=4`（`frontend/src/utils/status.js:13`），但 `EVAL_TEXT_MAP` **只有 0/1/2/3 的文案，没有 4**（`frontend/src/utils/status.js:36`），`getEvalStatusText` 对 4 会落到 `'未知'`（`frontend/src/utils/status.js:38-40`）。
+**顺序是 0 → 4 → 1 → 2**，不是 0→1→2——`4` 在语义上插在 `1` 之前。前端状态文案由 `frontend/src/lib/ui.js:109-111` 的 `evalStatus` 映射：`{0:"待处理",1:"执行中",2:"已完成",3:"失败",4:"待评测"}`，未知值回落 `"未知"`；阶段筛选的排序也是 `[0,4,1,2,3,'unknown']`（`frontend/src/views/Evaluation.vue:54-55`）。
 
-**进度**：`el-progress` 的百分比 = `completed_count / total_count`（`frontend/src/views/Evaluation.vue:122-129,428-431`，`total_count` 为 0 时返回 0）。`status===4` 时单独显示"数据集就绪 + total_count"（`frontend/src/views/Evaluation.vue:122-129`）。
+**进度**：列表「进度」列直接渲 `<progress :value="completed_count" :max="total_count">` 并显示 `completed / total`（`frontend/src/views/Evaluation.vue:366-370`），`total_count` 为 0 时该列留空。
 
 **用户看不到什么**：无 WebSocket/SSE，无推送；错误原因只有 `error_msg` 字段（`EvalTaskOut` 不含它，`src/api/routers/evaluation.py:54-64`）→ **失败任务在界面上只有一个红色状态，看不到原因**。
 
 **三态**：状态机已实现、已启用；进度展示已实现；"失败原因可见"**未实现**。
 
-**basis**：`observed`　**锚点**：`src/database/models.py:123-141`、`frontend/src/utils/status.js:13-40`、`frontend/src/views/Evaluation.vue:122-129,428-431`
+**basis**：`observed`　**锚点**：`src/database/models.py:123-141`、`frontend/src/lib/ui.js:78-122`、`frontend/src/views/Evaluation.vue:122-129,428-431`
 
 ---
 
@@ -385,5 +385,5 @@ flowchart TD
 - 同类脆弱解析旁证：`src/services/question_analyzer.py:45-57`
 - 依赖服务：`src/services/rag_service.py:75-114,174-263`、`src/api/routers/chat.py:133-150`
 - 模型与状态：`src/database/models.py:123-167`
-- 前端：`frontend/src/views/Evaluation.vue:22-36,65-92,122-129,183-204,238-295,297-371,382-451`、`frontend/src/utils/status.js:13-40`、`frontend/src/composables/usePolling.js:8-9`、`frontend/src/router/index.js:11`
+- 前端：`frontend/src/views/Evaluation.vue:22-36,65-92,122-129,183-204,238-295,297-371,382-451`、`frontend/src/lib/ui.js:78-122`、`frontend/src/lib/ui.js:28`、`frontend/src/router.js:85-89`
 - 挂载与前缀：`src/main.py:264`、`src/settings.py:12`

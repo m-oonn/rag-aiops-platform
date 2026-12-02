@@ -18,7 +18,7 @@
 |---|---|---|---|---|
 | 新建评测（非 custom） | `/evaluation` →「新建评测」→「开始生成」 | `/api/v1/evaluations/generate` | POST | `frontend/src/views/Evaluation.vue:271-295`、`src/api/routers/evaluation.py:283` |
 | 新建 + 上传自定义集 | 同上，勾选自定义数据集 | `/generate` + `/evaluations/{task_id}/upload-dataset` | POST ×2 | `frontend/src/views/Evaluation.vue:276-281`、`src/api/routers/evaluation.py:337` |
-| 看历史列表 |「历史与报告」Tab（5000ms 轮询） | `/api/v1/evaluations/tasks` | GET | `frontend/src/views/Evaluation.vue:395-405,441-445`、`src/api/routers/evaluation.py:484` |
+| 看历史列表 |「评测任务」表格（15000ms 轮询，标签页隐藏时跳过） | `/api/v1/evaluations/tasks` | GET | `frontend/src/views/Evaluation.vue:76-84,343-391`、`frontend/src/lib/ui.js:45-51`、`src/api/routers/evaluation.py:484` |
 | 看数据集 | 行内「查看数据集」（仅 status=4 可点） | `/api/v1/evaluations/{task_id}/dataset` | GET | `frontend/src/views/Evaluation.vue:183-184,297-307`、`src/api/routers/evaluation.py:405` |
 | 改一条题 | 弹窗内「保存」 | `/api/v1/evaluations/dataset-items/{item_id}` | PUT | `frontend/src/views/Evaluation.vue:309-332`、`src/api/routers/evaluation.py:417` |
 | 删一条题 | 弹窗内删除 | `/api/v1/evaluations/dataset-items/{item_id}` | DELETE | `frontend/src/views/Evaluation.vue:333-342`、`src/api/routers/evaluation.py:438` |
@@ -43,7 +43,7 @@
 | 1 | 报告写完 | `2` Completed | `src/api/routers/evaluation.py:268-269` |
 | 1 | 执行外层异常 | `3` + error_msg | `src/api/routers/evaluation.py:272-277` |
 
-顺序是 **0 → 4 → 1 → 2**；`4` 在语义上早于 `1`。前端 `EVAL_TEXT_MAP` 无 `4` 的文案（`frontend/src/utils/status.js:36`）。
+顺序是 **0 → 4 → 1 → 2**；`4` 在语义上早于 `1`。前端 `evalStatus` 对五态分别给「待处理 / 执行中 / 已完成 / 失败 / 待评测」（`frontend/src/lib/ui.js:109-111`），阶段筛选排序同序（`frontend/src/views/Evaluation.vue:54-55`）。
 
 ### 1.3 数据落点
 
@@ -225,18 +225,18 @@
 - **source**：`src/api/routers/evaluation.py:27-42,347,397,472-473`
 - **requirement_refs**：REQ-EVAL-009, REQ-EVAL-004　**basis**：observed
 
-### RULE-EVAL-023 状态五态与前端文案缺口
-- **要求**：`status` 取值只能是 0/1/2/3/4；`4` 表示"数据集就绪"且发生在 `1` 之前；前端 `EVAL_TEXT_MAP` 不提供 4 的文案。
+### RULE-EVAL-023 状态五态与前端文案
+- **要求**：`status` 取值只能是 0/1/2/3/4；`4` 表示"数据集就绪"且发生在 `1` 之前；前端 `evalStatus` 对五态分别给「待处理 / 执行中 / 已完成 / 失败 / 待评测」，未知值回落「未知」。
 - **适用条件**：全生命周期。
-- **可观察**：新建非 custom 任务在生成完成后 `status==4`（而非 2）；前端状态标签对 4 显示 `未知`。
-- **source**：`src/database/models.py:130`、`frontend/src/utils/status.js:13,36-40`
+- **可观察**：新建非 custom 任务在生成完成后 `status==4`（而非 2），列表状态标签显示「待评测」。
+- **source**：`src/database/models.py:130`、`frontend/src/lib/ui.js:109-111`
 - **requirement_refs**：REQ-EVAL-010　**basis**：observed
 
 ### RULE-EVAL-024 进度只能靠 completed_count/total_count 轮询
-- **要求**：系统不得提供评测进度的推送通道（无 WS/SSE）；前端必须每 5000ms 且仅在「历史与报告」Tab 激活时轮询 `GET /tasks`；进度百分比 = `round(completed/total*100)`，`total==0` 时为 0。
+- **要求**：系统不得提供评测进度的推送通道（无 WS/SSE）；前端必须每 15000ms 轮询 `GET /tasks`，浏览器标签页隐藏时跳过该次请求（`document.hidden`），页面卸载时清除定时器；进度百分比 = `round(completed/total*100)`，`total==0` 时为 0。
 - **适用条件**：所有运行中任务。
-- **可观察**：Network 面板在 history Tab 可见约 5 秒一次 `/tasks` 请求；切到「新建评测」Tab 后轮询停止。
-- **source**：`frontend/src/views/Evaluation.vue:428-431,441-445`、`frontend/src/composables/usePolling.js:9`
+- **可观察**：Network 面板约 15 秒一次 `/evaluations/tasks` 请求；切到其它浏览器标签页后该请求停止，切回后恢复。
+- **source**：`frontend/src/views/Evaluation.vue:76-84`、`frontend/src/lib/ui.js:28-57`
 - **requirement_refs**：REQ-EVAL-010　**basis**：observed
 
 ### RULE-EVAL-025 失败原因不对外暴露
@@ -290,10 +290,10 @@
 | ASRT-EVAL-022 | 用户 B 提交 `[A的任务id, B的任务id]` → **200**，body 为 `Deleted 1 tasks`；A 的任务仍在 | RULE-EVAL-020 | REQ-EVAL-009 | observed |
 | ASRT-EVAL-023 | `DELETE /evaluations/tasks/batch-delete` body 为 `{"task_ids":[1]}` → **422**；body 为 `[1]` → 200 | RULE-EVAL-021 | REQ-EVAL-009 | observed |
 | ASRT-EVAL-024 | 用户 B 对用户 A 的 custom 任务调 `POST /{task_id}/run` → **403** detail `无权操作该评估任务` | RULE-EVAL-022 | REQ-EVAL-009, REQ-EVAL-004 | observed |
-| ASRT-EVAL-025 | 非 custom 任务在生成完成后 `GET /{task_id}` 的 `status` 为 **4**；前端状态标签文本为 `未知`（`EVAL_TEXT_MAP` 无 4） | RULE-EVAL-023 | REQ-EVAL-010 | observed |
+| ASRT-EVAL-025 | 非 custom 任务在生成完成后 `GET /{task_id}` 的 `status` 为 **4**；列表状态标签显示「待评测」 | RULE-EVAL-023 | REQ-EVAL-010 | observed |
 | ASRT-EVAL-026 | `GET /tasks` 响应项**不含** `error_msg` 键；对一个 `status=3` 的任务，接口只暴露状态码 3 | RULE-EVAL-025 | REQ-EVAL-010 | observed |
 | ASRT-EVAL-027 | 让某一道题的 RAG 调用抛错 → 该题结果行 `error_msg` 非空、无 `scores`；任务最终 `status=2`（不是 3） | RULE-EVAL-026 | REQ-EVAL-006 | observed |
-| ASRT-EVAL-028 | 在 `/evaluation` 页切到「历史与报告」Tab，5 秒内至少发出 2 次 `GET /evaluations/tasks`；切到「新建评测」Tab 后 10 秒内 `/tasks` 请求数为 0 | RULE-EVAL-024 | REQ-EVAL-010 | observed |
+| ASRT-EVAL-028 | 停在 `/evaluation` 页，Network 面板约 15 秒出现一次 `GET /evaluations/tasks`；切到另一个浏览器标签页后该请求停止，切回后恢复 | RULE-EVAL-024 | REQ-EVAL-010 | observed |
 | ASRT-EVAL-029 | 10 题全部成功的报告「典型案例分析」恰含 3 条题目；若所有题延迟都为 0，报告中没有 P50–P95 分位数表 | RULE-EVAL-027 | REQ-EVAL-008 | observed |
 | ASRT-EVAL-030 | 未登录（无 Authorization 头）调 10 个端点中任意一个（如 `GET /evaluations/tasks`）→ **401** | RULE-EVAL-022 | REQ-EVAL-001, REQ-EVAL-009 | observed |
 

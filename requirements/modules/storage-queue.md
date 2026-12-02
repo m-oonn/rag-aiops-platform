@@ -15,8 +15,9 @@
 ```mermaid
 flowchart LR
     subgraph 前端
-        MV["Monitor.vue<br/>队列监控 / MinIO 存储两页签"]
-        QM["QueueMonitor.vue<br/>只读队列页"]
+        MV["Tasks.vue<br/>文档任务（队列）"]
+        SV["Storage.vue<br/>文件管理（含 FilePreview 预览）"]
+        PL["Platform.vue<br/>队列页签"]
     end
 
     subgraph 后端
@@ -37,10 +38,10 @@ flowchart LR
         TMP["系统临时目录"]
     end
 
-    MV -- "axios + Bearer：/storage/files, /upload, /batch-delete" --> SR
-    MV -- "window.open / iframe 直连（不带 Bearer）" --> SR
-    MV -- "axios + Bearer：/monitor/" --> MR
-    QM -- "axios + Bearer：/health/queues" --> HR
+    SV -- "fetch + Bearer：/storage/files, /upload, /batch-delete" --> SR
+    SV -- "fetch + Bearer 取 blob：/storage/download, /storage/preview" --> SR
+    MV -- "fetch + Bearer：/monitor/" --> MR
+    PL -- "fetch + Bearer：/health/queues, /health/dependencies" --> HR
 
     SR -- "list/upload/delete/presign" --> SS
     SR -- "download：get_file_stream 分块" --> SS
@@ -68,10 +69,10 @@ flowchart LR
 ### REQ-STORE-001 浏览我名下的对象
 
 - **用户预期**：在「MinIO 存储」页签看到自己的文件列表，能按关键字搜索、按修改时间/大小/名称排序。
-- **入口与前提**：前端 `/monitor` 页的「MinIO 存储」页签（`frontend/src/views/Monitor.vue:11-31` 为队列卡，存储区在模板后半）；接口 `GET /api/v1/storage/files`（`src/api/routers/storage.py:43`）。前提是已登录、MinIO 可用。
+- **入口与前提**：前端 `/monitor` 页的「MinIO 存储」页签（`frontend/src/views/Tasks.vue:59-75` 为队列卡，存储区在模板后半）；接口 `GET /api/v1/storage/files`（`src/api/routers/storage.py:43`）。前提是已登录、MinIO 可用。
 - **字段与校验**：查询参数 `prefix`（可空）、`sort_by` 默认 `last_modified`、`order` 默认 `desc`、`search_query`（可空）。服务端强制把前缀拼成 `user_{user.id}/{prefix}`（`src/api/routers/storage.py:18-20`、`:52`），用户无法越过自己的目录。
 - **正常操作与反馈**：返回 `{"files": [...]}`，每项含 `object_name` / `size` / `last_modified` / `etag`（`src/services/storage.py:69-74`）。排序在后端做：`last_modified` / `size` / `name`（`src/services/storage.py:77-83`），`search_query` 在 object_name 上做子串匹配（`src/services/storage.py:66-67`）。
-- **异常与恢复**：MinIO 不可用时 `list_files` 返回空列表 `[]`，接口 200 且 `files=[]`（`src/services/storage.py:56-58`、`:88`），前端只看到空列表、**没有"存储不可用"的提示**（`frontend/src/views/Monitor.vue:285-304` 只在异常时提示"获取 MinIO 文件失败"）。服务端异常 500。
+- **异常与恢复**：MinIO 不可用时 `list_files` 返回空列表 `[]`，接口 200 且 `files=[]`（`src/services/storage.py:56-58`、`:88`），前端只看到空列表、**没有"存储不可用"的提示**（`frontend/src/views/Storage.vue:42-53` 只在异常时提示"获取 MinIO 文件失败"）。服务端异常 500。
 - **权限**：所有 6 个端点都挂 `Depends(get_current_user)`；对象名经 `_safe_object_name` 二次加固（`src/api/routers/storage.py:23-40`）：`..` 被剥离、前导 `/` 被剥掉、已带本人前缀直接放行、带他人 `user_` 前缀的会先剥掉再拼回本人前缀。
 - **数据影响**：只读。
 - **可观察结果**：`GET /storage/files` 返回的 `object_name` 全部以 `user_<我的 id>/` 开头。
@@ -82,21 +83,21 @@ flowchart LR
 ### REQ-STORE-002 下载文件
 
 - **用户预期**：点"下载"就能拿到文件。
-- **入口与前提**：`GET /api/v1/storage/download/{object_name:path}`（`src/api/routers/storage.py:62`）；前端 `downloadFile`（`frontend/src/views/Monitor.vue:306-315`）。
+- **入口与前提**：`GET /api/v1/storage/download/{object_name:path}`（`src/api/routers/storage.py:62`）；前端 `downloadFile`（`frontend/src/views/Storage.vue:75-85`）。
 - **字段与校验**：对象名上做 `_safe_object_name`；`get_file_stream` 返回 None 则 404 `'File not found'`（`src/api/routers/storage.py:70-72`）。
 - **正常操作与反馈**：`StreamingResponse` 以 32KB 分块输出，`media_type="application/octet-stream"`，响应头带 `Content-Disposition: attachment; filename*=UTF-8''<urlencoded>`（`src/api/routers/storage.py:89-93`），文件名取 object_name 最后一段（`:85`）。
-- **异常与恢复**：**前端用 `window.open(url, '_blank')` 直连（`frontend/src/views/Monitor.vue:309-310`），不经 axios，因此不带 `Authorization` 头；而后端强制鉴权 → 实际打开的新标签页会 401。** 这是可用性缺口，见 §4-U1。
+- **异常与恢复**：前端 `download(file)` 用 `request('/storage/download/...', { blob: true })` 取回字节再 `downloadBlob` 触发保存（`frontend/src/views/Storage.vue:75-85`），token 由 `frontend/src/lib/api.js:15-16` 统一注入，**不会出现浏览器直连导致的 401**（该缺口已于提交 `c9610a1` 修复，见 §4-U1 的历史记录）。失败时 `fail(e)` 弹出错误文案；后端 404/500 由 `request` 抛错。
 - **权限**：登录态 + 前缀隔离（同上）。
 - **数据影响**：只读。
-- **可观察结果**：用带 token 的 HTTP 客户端请求同一 URL → 200 且收到完整字节；用浏览器从界面点下载 → 401。
-- **三态**：后端已实现·已启用；**前端调用方式有缺陷**。
+- **可观察结果**：用带 token 的 HTTP 客户端请求同一 URL → 200 且收到完整字节；从界面点下载 → 浏览器直接保存文件，不跳转新标签页、不出现 401。
+- **三态**：已实现·已启用·未验证（前端已改为 blob 下载）。
 - **basis**：observed。
-- **锚点**：`src/api/routers/storage.py:62-96`、`frontend/src/views/Monitor.vue:306-315`、`frontend/src/api/index.js:7-13`。
+- **锚点**：`src/api/routers/storage.py:62-96`、`frontend/src/views/Storage.vue:75-85`、`frontend/src/lib/api.js:15-16,96-103`。
 
 ### REQ-STORE-003 在线预览文件
 
 - **用户预期**：不下载就能看内容，PDF/Markdown/纯文本/Word/Excel 都要能看。
-- **入口与前提**：`GET /api/v1/storage/preview/{object_name:path}`（`src/api/routers/storage.py:98`）；前端把 URL 塞进 `<iframe>`（`frontend/src/views/Monitor.vue:137`、`:317-335`）。
+- **入口与前提**：`GET /api/v1/storage/preview/{object_name:path}`（`src/api/routers/storage.py:98`）；前端 `preview(file)` 用 `request(..., { blob: true })` 取回字节，写入 `previewBlob` 交给 `FilePreview` 组件本地渲染（`frontend/src/views/Storage.vue:86-98`、`:205`；`frontend/src/components/FilePreview.vue`）。
 - **字段与校验**：按对象名后缀决定预览方式，无后缀按 `.txt` 处理（`src/api/routers/storage.py:114-116`）。
 - **正常操作与反馈**：服务端先把对象流式写到 `tempfile.mkstemp` 临时文件（32KB 分块，`src/api/routers/storage.py:118-129`），再调 `get_preview_response(tmp_path, suffix)`（`src/api/routers/storage.py:131`）。分派规则（`src/utils/preview_utils.py:56-183`）：
   - `pdf` → `FileResponse` inline；
@@ -106,12 +107,12 @@ flowchart LR
   - `xlsx`/`xls` → `pd.read_excel` + `df.to_html(escape=True)`；
   - 其它 → 以 `application/octet-stream` + attachment 返回。
 - **异常与恢复**：DOCX/Excel 解析异常时返回纯文本 `'Error previewing DOCX: ...'` / `'Error previewing Excel: ...'`（`src/utils/preview_utils.py:106-146`、`:148-172`），HTTP 仍 200。**临时文件在响应后不删除**（代码里无 cleanup），长期运行会累积。
-- **权限**：同 REQ-STORE-001。前端 iframe 同样不带 Authorization → 401（与 REQ-STORE-002 同源缺口）。
+- **权限**：同 REQ-STORE-001。前端改走 `request` 后 token 由 `frontend/src/lib/api.js:15-16` 注入，**不再有 iframe 直连的 401 缺口**（该缺口已于提交 `c9610a1` 修复，见 §4-U1 的历史记录）。
 - **数据影响**：只读源对象；在系统临时目录留下副本（潜在信息泄露面：临时文件名随机但内容未加密）。
-- **可观察结果**：PDF 在 iframe 内内联渲染；Markdown 的 `<script>` 被剥离；HTML 白名单外的标签被 `strip=True` 去掉内容（`src/utils/preview_utils.py:19-53`）；无 bleach 环境下退化为正则剥 `script/iframe/object/embed` 与三种 `on*` 写法（`src/utils/preview_utils.py:45` 起）。
-- **三态**：已实现·已启用；前端 iframe 鉴权缺口同上。
+- **可观察结果**：PDF/图片由 `FilePreview` 用 `URL.createObjectURL(blob)` 在页面内渲染；Markdown/HTML 由 `blob.text()` 取出后经 DOMPurify 净化再注入；Markdown 的 `<script>` 被剥离；HTML 白名单外的标签被 `strip=True` 去掉内容（`src/utils/preview_utils.py:19-53`）；无 bleach 环境下退化为正则剥 `script/iframe/object/embed` 与三种 `on*` 写法（`src/utils/preview_utils.py:45` 起）。
+- **三态**：已实现·已启用·未验证（前端已改为 blob 预览）。
 - **basis**：observed。
-- **锚点**：`src/api/routers/storage.py:98-135`、`src/utils/preview_utils.py:12-183`。
+- **锚点**：`src/api/routers/storage.py:98-135`、`src/utils/preview_utils.py:12-183`、`frontend/src/views/Storage.vue:86-98`、`frontend/src/components/FilePreview.vue`。
 
 ### REQ-STORE-004 上传文件到我的存储区
 
@@ -172,58 +173,58 @@ flowchart LR
 ### REQ-STORE-008 查看队列中的文档处理任务
 
 - **用户预期**：看到自己知识库下正在处理/排队/失败的文档任务、进度和报错。
-- **入口与前提**：前端 `/monitor` 的「队列监控」页签（`frontend/src/views/Monitor.vue:11-71`）；接口 `GET /api/v1/monitor/`（`src/api/routers/monitor.py:32`）与 `GET /api/v1/monitor/stats`（`:91`）。
+- **入口与前提**：前端 `/monitor` 的「队列监控」页签（`frontend/src/views/Tasks.vue:59-207`）；接口 `GET /api/v1/monitor/`（`src/api/routers/monitor.py:32`）与 `GET /api/v1/monitor/stats`（`:91`）。
 - **字段与校验**：`status_filter` 可空或 `processing`/`pending`/`failed`（`src/api/routers/monitor.py:41-46`）；join `KnowledgeBase` 过滤 `owner_id == current_user.id`；按 `created_at` 倒序取前 50 条（`:48`）。
 - **正常操作与反馈**：每行含 `task_id` / `doc_id` / `filename` / `kb_name` / `status` / `progress` / `message` / `created_at`（`src/api/routers/monitor.py:76-85`）。`task_id` 取 `celery_task_id or str(doc.id)`（`:53`）——**这是字符串，可能是 Celery 的 UUID，也可能是数字 id 的字符串形式**。进度规则：有 `celery_task_id` 且 `status==1` 时用 `AsyncResult(...).state` 覆盖状态，并按 PENDING=10 / STARTED=50 / SUCCESS|FAILURE=100 给值（`:58-70`）；否则 `status==1 → 50`、`status==2 → 100`（`:71-74`）。状态文案 0 PENDING / 1 PROCESSING / 2 SUCCESS / 3 FAILURE（`:165-167`）。
-- **异常与恢复**：`AsyncResult` 查询异常被 `pass` 吞掉（没连上 broker 时降级为本地状态值）（`:69-70`）。前端 3 秒轮询且只在队列页签生效（`frontend/src/views/Monitor.vue:193-201`）。
+- **异常与恢复**：`AsyncResult` 查询异常被 `pass` 吞掉（没连上 broker 时降级为本地状态值）（`:69-70`）。前端 3 秒轮询且只在队列页签生效（`frontend/src/views/Tasks.vue:59-75`）。
 - **权限**：登录态 + `KnowledgeBase.owner_id` 过滤。
 - **数据影响**：只读。
 - **可观察结果**：表格 50 行上限、进度条百分比、状态 tag 颜色。
 - **三态**：已实现·已启用·未验证。
 - **basis**：observed。
-- **锚点**：`src/api/routers/monitor.py:14-103`、`frontend/src/views/Monitor.vue:11-71`、`:170-201`。
+- **锚点**：`src/api/routers/monitor.py:14-103`、`frontend/src/views/Tasks.vue:59-207`、`:170-201`。
 
 ### REQ-STORE-009 删除队列任务
 
 - **用户预期**：把卡住或失败的任务从列表里删掉。
-- **入口与前提**：表格行内删除按钮（`frontend/src/views/Monitor.vue:210-220`）与批量删除（`:222-233`）；接口 `DELETE /api/v1/monitor/tasks/{task_id}`（`src/api/routers/monitor.py:108`）、`POST /api/v1/monitor/tasks/batch-delete`（`:134`）。
-- **字段与校验**：单条端点的 `task_id` 声明为 `str`，但内部执行 `doc_id = int(task_id)`，转换失败 → 400 `'Invalid ID format'`（`src/api/routers/monitor.py:110`、`:117-119`）。批量端点 body 为 `{"task_ids": [...]}`，逐个 `int(tid)`，失败的直接 `pass` 跳过（`:141-146`），全部无效时返回 `{"message": "No valid IDs provided"}`（`:148-149`）。
-- **正常操作与反馈**：逐条校验知识库归属后删除文档行，返回 `{"message": "Deleted"}`（单条 `:132`）或 `f"Deleted {count} tasks"`（批量 `:163`）。
-- **异常与恢复**：**前端传的是 `row.task_id`（`frontend/src/views/Monitor.vue:213`、`:225`），而 `task_id` 可能是 Celery 的 UUID 字符串 → 后端 `int()` 抛 ValueError → 400 `'Invalid ID format'`，前端只显示"删除失败"。** 这是"有端点但界面删不掉"的缺口，见 §4-U2。
-- **权限**：登录态 + `kb.owner_id` 校验，不匹配 403 `'Not authorized'`（`:125-127`）。
+- **入口与前提**：表格行内删除按钮（`frontend/src/views/Tasks.vue:76-95`）与批量删除（`:96-117`）；接口 `DELETE /api/v1/monitor/tasks/{task_id}`（`src/api/routers/monitor.py:198`）、`POST /api/v1/monitor/tasks/batch-delete`（`:224`）。
+- **字段与校验**：单条端点路径参数声明为 `str`，内部 `doc_id = int(task_id)`，转换失败 → 400 `'Invalid ID format'`（`src/api/routers/monitor.py:206-209`）。批量端点 body 为 `{"task_ids": [...]}`，逐个 `int(tid)`，失败的直接 `pass` 跳过（`:230-236`），全部无效时返回 `{"message": "No valid IDs provided"}`（`:238-239`）。
+- **正常操作与反馈**：逐条校验知识库归属后删除文档行，返回 `{"message": "Deleted"}`（单条 `:222`）或 `f"Deleted {count} tasks"`（批量）。
+- **异常与恢复**：前端传的是 **`row.doc_id`**（`frontend/src/views/Tasks.vue:87`，`encodeURIComponent(row.doc_id)`），批量删除发的是 `selected.value.map(String)`（`:110`），而 `selected` 经 `DataTable` 的 `row-key="doc_id"` 绑定（`:163`、`:166`）——传的也是 doc_id，**不是 Celery 的 UUID task_id**。因此后端 `int()` 能正常解析，原「界面删不掉」的缺口不成立（历史判断见 §4-U2）。剩余边界：`doc_id` 缺失或非数字时才 400。
+- **权限**：登录态 + `kb.owner_id` 校验，不匹配 403 `'Not authorized'`（`:215-217`）。
 - **数据影响**：删除 `knowledge_documents` 行；**不撤销已提交的 Celery 任务**（代码里无 `AsyncResult.revoke`），也不删已产生的 chunk/向量。
 - **可观察结果**：删除后 `GET /monitor/` 不再出现该行；`GET /monitor/stats` 计数下降。
-- **三态**：后端已实现·已启用；**前端调用参数类型不匹配**。
+- **三态**：已实现·已启用·未验证。
 - **basis**：observed。
-- **锚点**：`src/api/routers/monitor.py:105-163`、`frontend/src/views/Monitor.vue:210-233`。
+- **锚点**：`src/api/routers/monitor.py:195-260`、`frontend/src/views/Tasks.vue:76-117`。
 
 ### REQ-STORE-010 查看 Celery worker 侧队列统计
 
 - **用户预期**：看到 worker 上正在跑/已预留/已排期的任务数，以及各 worker 的池配置。
-- **入口与前提**：前端 `/queue-monitor` 页面（`frontend/src/router/index.js:16`、`frontend/src/views/QueueMonitor.vue:99`）；接口 `GET /api/v1/health/queues`（`src/api/routers/health.py:19`），**需要鉴权**。
+- **入口与前提**：前端 `/queue-monitor` 页面（`frontend/src/router.js:105`、`frontend/src/views/Platform.vue:51`）；接口 `GET /api/v1/health/queues`（`src/api/routers/health.py:19`），**需要鉴权**。
 - **字段与校验**：无参数。实现用 `celery_app.control.inspect()` 拉 `active()` / `reserved()` / `scheduled()` / `stats()`（`src/api/routers/health.py:23-30`）。
-- **正常操作与反馈**：返回 `{"status": "ok", "summary": {active_tasks, reserved_tasks, scheduled_tasks}, "details": {active, reserved, scheduled, worker_stats}}`（`src/api/routers/health.py:37-50`）；前端渲染三张计数卡与 per-worker 表格（`frontend/src/views/QueueMonitor.vue:28-78`），5 秒轮询（`:113`）。
-- **异常与恢复**：三种失败形态都要注意——① 检查器不可用返回 `{"error": "Could not connect to Celery inspector"}`，**HTTP 仍是 200 且无 `status` 键**（`src/api/routers/health.py:24-25`），前端因 `res.data.status === 'error'` 判断不到，会走到渲染分支拿到 undefined；② 抛异常时返回 `{"status": "error", "message": ...}`，**HTTP 同样 200**（`:51-52`），前端能识别并显示 message（`frontend/src/views/QueueMonitor.vue:100-101`）；③ 网络层失败则前端显示 `'获取队列统计失败'`（`:106`）。
+- **正常操作与反馈**：返回 `{"status": "ok", "summary": {active_tasks, reserved_tasks, scheduled_tasks}, "details": {active, reserved, scheduled, worker_stats}}`（`src/api/routers/health.py:37-50`）；前端渲染三张计数卡与 per-worker 表格（`frontend/src/views/Platform.vue:155-198`），5 秒轮询（`:113`）。
+- **异常与恢复**：三种失败形态都要注意——① 检查器不可用返回 `{"error": "Could not connect to Celery inspector"}`，**HTTP 仍是 200 且无 `status` 键**（`src/api/routers/health.py:24-25`），前端因 `res.data.status === 'error'` 判断不到，会走到渲染分支拿到 undefined；② 抛异常时返回 `{"status": "error", "message": ...}`，**HTTP 同样 200**（`:51-52`），前端能识别并显示 message（`frontend/src/views/Platform.vue:1-10`）；③ 网络层失败则前端显示 `'获取队列统计失败'`（`:106`）。
 - **权限**：登录态（任意登录用户都能看，不区分角色）。
 - **数据影响**：只读，但 `inspect()` 会向 broker 广播查询。
 - **可观察结果**：RabbitMQ 关闭时 `GET /health/queues` 返回 200 + `{"error": "Could not connect to Celery inspector"}`。
 - **三态**：已实现·已启用·未验证。
 - **basis**：observed。
-- **锚点**：`src/api/routers/health.py:19-52`、`frontend/src/views/QueueMonitor.vue:90-113`。
+- **锚点**：`src/api/routers/health.py:19-52`、`frontend/src/views/Platform.vue:187-198`。
 
 ### REQ-STORE-011 查看外部依赖健康状态
 
 - **用户预期**：一眼看出 RabbitMQ / Redis / Milvus / MinIO / LLM / 两个 MCP 服务是否可达。
-- **入口与前提**：`GET /api/v1/health/dependencies`（`src/api/routers/health.py:155`），需要鉴权。**当前前端没有页面调用它**（`frontend/src/views/Monitor.vue` 与 `QueueMonitor.vue` 都未引用该路径）。
+- **入口与前提**：`GET /api/v1/health/dependencies`（`src/api/routers/health.py:155`），需要鉴权。**前端已有三个调用点**：`frontend/src/views/Platform.vue:55`、`frontend/src/views/Dashboard.vue:62`、`frontend/src/views/Diagnosis.vue:118`。
 - **字段与校验**：无参数，固定探测 7 项，顺序为 `mcp_monitor` / `mcp_cls` / `rabbitmq` / `redis` / `milvus` / `minio` / `llm`（`src/api/routers/health.py:161-170`），`asyncio.gather` 并发。
 - **正常操作与反馈**：返回 `{"services": [...], "overall": "ok"|"degraded"}`，任一项不是 ok 则 `degraded`（`src/api/routers/health.py:172-173`）。每项含 `name` / `status`（`ok` 或 `unavailable`）/ `error`（截断 80 字）。
 - **异常与恢复**：各探测器独立超时——HTTP 探测 3s、RabbitMQ 3s、Redis 3s、Milvus 3s、MinIO 3s、LLM 5s（且要求 HTTP 200，否则 `HTTP <code>`）。`_check_http` 注释明确"任何 HTTP 响应都算可达，不要求 200"（`src/api/routers/health.py:59-67`），与 LLM 探测口径不同。
 - **权限**：登录态；`GET /api/v1/health`（:14）与 `GET /api/v1/health/models`（:176）**不需要鉴权**，但 `/queues` 与 `/dependencies` 需要。
 - **数据影响**：只读。
 - **可观察结果**：关掉 MinIO 后该次返回中 `minio.status == "unavailable"` 且 `overall == "degraded"`。
-- **三态**：已实现·已启用·**前端未接线**·未验证。
+- **三态**：已实现·已启用·未验证。
 - **basis**：observed。
-- **锚点**：`src/api/routers/health.py:59-173`。
+- **锚点**：`src/api/routers/health.py:59-173`、`frontend/src/views/Platform.vue:55`、`frontend/src/views/Dashboard.vue:62`、`frontend/src/views/Diagnosis.vue:117-124`。
 
 ### REQ-STORE-012 Celery 与 broker 缺席时的降级
 
@@ -244,25 +245,25 @@ flowchart LR
 | 需求 | 已实现 | 已启用 | 已验证 | basis |
 | --- | --- | --- | --- | --- |
 | REQ-STORE-001 文件列举 | 是 | 是 | 否 | observed |
-| REQ-STORE-002 下载 | 后端是 / 前端方式有缺陷 | 是 | 否 | observed |
-| REQ-STORE-003 预览 | 后端是 / 前端方式有缺陷 | 是 | 否 | observed |
+| REQ-STORE-002 下载 | 是 | 是 | 否 | observed |
+| REQ-STORE-003 预览 | 是 | 是 | 否 | observed |
 | REQ-STORE-004 上传 | 是 | 是 | 否 | observed |
 | REQ-STORE-005 批量删除与预签名 | 是 | 是 | 否 | observed |
 | REQ-STORE-006 MinIO 缺席降级 | 是 | 是 | 否 | observed |
 | REQ-STORE-007 KB 上传的 MinIO 备份 | 是（尽力而为） | 是 | 否 | observed |
 | REQ-STORE-008 队列列表 | 是 | 是 | 否 | observed |
-| REQ-STORE-009 删除队列任务 | 后端是 / 前端参数不匹配 | 后端是 | 否 | observed |
+| REQ-STORE-009 删除队列任务 | 是 | 是 | 否 | observed |
 | REQ-STORE-010 worker 队列统计 | 是 | 是 | 否 | observed |
-| REQ-STORE-011 依赖健康 | 是 | 是（无前端） | 否 | observed |
+| REQ-STORE-011 依赖健康 | 是 | 是（三处前端调用） | 否 | observed |
 | REQ-STORE-012 Celery 缺席降级 | 是 | 是 | 否 | observed |
 
 ## 4. 未决与缺口
 
-- **U1（可用性缺口，高）**：前端下载与预览用 `window.open` / `<iframe :src>` 直连后端 URL，不经 axios 拦截器，因此不带 `Authorization` 头；后端两个端点都要求 `Depends(get_current_user)` → 401。证据：`frontend/src/views/Monitor.vue:309-310`、`:329`、`:137` 对比 `src/api/routers/storage.py:62`、`:98`，以及 `frontend/src/api/index.js:7-13`（token 只在 axios 层注入）。修法有两条路（改成 axios blob 下载 / 后端支持一次性签名 URL），需产品与实现共同决定。已登记 `specs/questions.md` Q-09。
-- **U2（可用性缺口，高）**：队列删除传 `row.task_id`（可能是 Celery UUID 字符串），后端强制 `int()` → 400 `'Invalid ID format'`。证据：`frontend/src/views/Monitor.vue:213`、`:225` 对比 `src/api/routers/monitor.py:117-119`、`:141-146`。已登记 Q-10。
+- **U1（已修复，历史记录）**：旧版前端下载与预览用 `window.open` / `<iframe :src>` 直连后端 URL，不带 `Authorization` → 401。提交 `c9610a1` 已改为 `request(..., { blob: true })` + `downloadBlob` / `FilePreview` 本地渲染（`frontend/src/views/Storage.vue:75-98`、`:205`），token 由 `frontend/src/lib/api.js:15-16` 注入。后端两个端点仍要求 `Depends(get_current_user)`（`src/api/routers/storage.py:63`、`:99`），但前端不再直连。见 `specs/questions.md` Q-09（状态 resolved）。
+- **U2（已澄清，历史记录）**：队列删除旧判断为「传 `row.task_id`（可能是 Celery UUID）→ 后端 `int()` 400」。实际前端传的是 `row.doc_id`（`frontend/src/views/Tasks.vue:87`），批量也绑 `row-key="doc_id"`（`:163`、`:166`）→ 数字字符串可正常删除。剩余边界仅 `doc_id` 缺失/非数字。见 Q-10。
 - **U3（文档失真，高）**：README 声称的"MinIO 版本管理"**没有任何端点实现**——`src/api/routers/storage.py` 全文无版本相关路由，`src/services/storage.py` 也无版本 API 调用。需求口径应按"无版本管理"写，README 需修正。已登记 `specs/questions.md`（文档冲突表）。
-- **U4（前端假功能，中）**：`frontend/src/views/Monitor.vue:264-283` 的"MinIO 登录"是纯前端模拟：只校验输入非空，然后往 `localStorage` 写 `minio_auth_status=connected`，**不发任何请求**，也不参与后端认证。用户以为登录了 MinIO，实际权限完全来自 JWT。是否保留该交互需产品决定。
-- **U5（响应契约隐患，中）**：`GET /health/queues` 在"检查器不可用"时返回 `{"error": ...}`（无 `status` 键，HTTP 200，`src/api/routers/health.py:24-25`），在"抛异常"时返回 `{"status":"error","message":...}`（HTTP 200，`:51-52`）。前端只识别后者（`frontend/src/views/QueueMonitor.vue:100-101`），前者会渲染出空统计而不报警。
+- **U4（已移除，历史记录）**：旧 `Monitor.vue` 的"MinIO 登录"是纯前端模拟（只写 `localStorage.minio_auth_status`，不发请求）。现 `frontend/src/views/Storage.vue` 为 `<script setup>` 组件式实现，**该假登录交互已整体删除**，无 `minio_auth_status`、无登录弹窗；权限完全来自 JWT。是否恢复该交互无需决定。
+- **U5（响应契约隐患，中）**：`GET /health/queues` 在"检查器不可用"时返回 `{"error": ...}`（无 `status` 键，HTTP 200，`src/api/routers/health.py:24-25`），在"抛异常"时返回 `{"status":"error","message":...}`（HTTP 200，`:51-52`）。前端只识别后者（`frontend/src/views/Platform.vue:1-10`），前者会渲染出空统计而不报警。
 - **U6（资源泄漏，中）**：预览端点把对象落成临时文件后不删除（`src/api/routers/storage.py:118-131` 无 `os.unlink`/`finally` 清理），长期运行会在系统临时目录累积文件副本。
 - **U7（写入无边界，中）**：`POST /storage/upload` 无扩展名白名单、无体积上限（对比知识库上传的 50MB 与 10 种扩展名）。是否需要限制需产品决定。
 - **U8（删除语义不完整，低）**：`DELETE /monitor/tasks/{id}` 只删数据库行，不 `revoke` 已提交的 Celery 任务、不清理 chunk 与向量（`src/api/routers/monitor.py:130`）。"删除任务"到底应停止任务还是仅清列表，需产品定性。
@@ -287,6 +288,7 @@ flowchart LR
 - `src/api/routers/knowledge_base.py:356-383`（落盘 + MinIO 尽力备份）
 - `src/utils/preview_utils.py:19-53`（HTML 净化）
 - `src/utils/preview_utils.py:56-183`（按类型预览分派）
-- `frontend/src/views/Monitor.vue:11-71`、`:170-233`、`:264-335`（队列与存储页签、假登录、下载预览）
-- `frontend/src/views/QueueMonitor.vue:90-113`（worker 统计轮询）
-- `frontend/src/api/index.js:7-13`（token 仅注入 axios）
+- `frontend/src/views/Tasks.vue:59-207`（文档任务队列与删除）
+- `frontend/src/views/Storage.vue:75-98`（blob 下载与预览）、`:205`（FilePreview 挂载）
+- `frontend/src/views/Platform.vue:155-198`（队列页签与 worker 统计）
+- `frontend/src/lib/api.js:15-16`（Bearer 注入的唯一入口）

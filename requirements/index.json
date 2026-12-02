@@ -553,16 +553,16 @@
       "source_anchors": [
         "frontend/src/views/Login.vue:53-54",
         "frontend/src/App.vue:103",
-        "frontend/src/api/index.js:7-13",
-        "frontend/src/utils/auth.js:4-11",
-        "frontend/src/utils/sse.js:15",
-        "frontend/src/views/KnowledgeBaseDetail.vue:268-270",
-        "frontend/src/api/index.js:15-24",
-        "frontend/src/utils/auth.js:13-24",
-        "frontend/src/utils/auth.test.js:39-67",
-        "frontend/src/views/Login.test.js:31-52",
-        "frontend/src/api/index.js:3-24",
-        "frontend/src/utils/auth.js:4-24",
+        "frontend/src/lib/api.js:15-16",
+        "frontend/src/lib/api.js:15-16",
+        "frontend/src/lib/api.js:57",
+        "frontend/src/views/KnowledgeDetail.vue:6",
+        "frontend/src/lib/api.js:41-44",
+        "frontend/src/lib/api.js:41-44",
+        "frontend/src/lib/api.test.js:34-62",
+        "frontend/src/views/Login.vue:19-30",
+        "frontend/src/lib/api.js:10-55",
+        "frontend/src/lib/api.js:15-16",
         "src/settings.py:20"
       ]
     },
@@ -599,7 +599,7 @@
     {
       "requirement_id": "REQ-AUTH-005",
       "module_id": "auth-console",
-      "title": "前端守卫只判\"有没有\"，不判\"好不好\"",
+      "title": "前端守卫：只判 token 是否存在，另加 session 加载与管理员拦截",
       "doc_path": "requirements/modules/auth-console.md",
       "doc_line": 188,
       "basis": "observed",
@@ -613,9 +613,9 @@
         "FLOW-AUTH"
       ],
       "source_anchors": [
-        "frontend/src/router/index.js:24-31",
-        "frontend/src/router/index.js:4-17",
-        "frontend/src/api/index.js:15-24"
+        "frontend/src/router.js:119-129",
+        "frontend/src/router.js:36-116",
+        "frontend/src/lib/api.js:41-44"
       ]
     },
     {
@@ -677,7 +677,7 @@
     {
       "requirement_id": "REQ-AUTH-008",
       "module_id": "auth-console",
-      "title": "控制台骨架：12 条路由、9 个导航项、两处已核实的口径裂缝",
+      "title": "控制台骨架：13 条路由、12 个导航项（3 组）、按角色隐藏管理员入口",
       "doc_path": "requirements/modules/auth-console.md",
       "doc_line": 260,
       "basis": "observed",
@@ -695,12 +695,12 @@
         "frontend/src/App.vue:56",
         "frontend/src/App.vue:105",
         "frontend/src/App.vue:11-43",
-        "frontend/src/router/index.js:4-17",
-        "frontend/src/views/Monitor.vue:306-310",
-        "frontend/src/views/Monitor.vue:321-329",
+        "frontend/src/router.js:36-116",
+        "frontend/src/views/Storage.vue:75-81",
+        "frontend/src/views/Storage.vue:89-92",
         "src/api/routers/storage.py:63",
-        "frontend/src/views/KnowledgeBaseDetail.vue:268-270",
-        "frontend/src/views/Monitor.vue:213",
+        "frontend/src/views/KnowledgeDetail.vue:6",
+        "frontend/src/views/Tasks.vue:76-95",
         "src/api/routers/monitor.py:116-119",
         "frontend/src/views/Dashboard.vue:120-151",
         "frontend/src/views/Dashboard.vue:105-113",
@@ -715,14 +715,14 @@
         "tests/test_security.py:13-58",
         "tests/test_auth_functional.py:80-98",
         "tests/test_health.py:16-26",
-        "frontend/src/views/Login.test.js:31-52",
-        "frontend/src/utils/auth.test.js:39-67",
+        "frontend/src/views/Login.vue:19-30",
+        "frontend/src/lib/api.test.js:34-62",
         "tests/test_storage_security.py:32-100",
         "frontend/src/App.vue:126-130",
         "src/main.py:223-230",
         "src/api/routers/auth.py:69",
-        "frontend/src/views/Monitor.vue:306-329",
-        "frontend/src/router/index.js:24-31",
+        "frontend/src/views/Storage.vue:75-98",
+        "frontend/src/router.js:119-129",
         "src/api/routers/auth.py:15-28",
         "src/api/routers/auth.py:40-59",
         "src/api/routers/auth.py:61-76",
@@ -737,13 +737,13 @@
         "src/api/routers/storage.py:18-55",
         "src/api/routers/aiops.py:123-129",
         "src/api/routers/aiops.py:184-205",
-        "frontend/src/router/index.js:4-31",
-        "frontend/src/api/index.js:3-24",
-        "frontend/src/utils/auth.js:4-36",
-        "frontend/src/utils/sse.js:12-24",
+        "frontend/src/router.js:36-129",
+        "frontend/src/lib/api.js:10-55",
+        "frontend/src/lib/api.js:15-16",
+        "frontend/src/lib/api.js:57-94",
         "frontend/src/views/Login.vue:35-63",
         "frontend/src/App.vue:3-56",
-        "frontend/src/utils/constants.js:5-7"
+        "frontend/src/lib/api.js:31"
       ]
     },
     {
@@ -763,24 +763,24 @@
         "FLOW-KB-INGEST"
       ],
       "source_anchors": [
-        "frontend/src/views/KnowledgeBase.vue:5",
-        "frontend/src/views/KnowledgeBase.vue:61",
+        "frontend/src/views/KnowledgeBases.vue:121-127",
+        "frontend/src/views/KnowledgeBases.vue:184",
         "src/api/routers/knowledge_base.py:219",
         "src/main.py:257",
         "src/api/routers/knowledge_base.py:46",
         "src/api/routers/knowledge_base.py:49",
         "src/api/routers/knowledge_base.py:51-56",
         "src/api/routers/knowledge_base.py:64",
-        "frontend/src/views/KnowledgeBase.vue:166-176",
+        "frontend/src/views/KnowledgeBases.vue:19-27",
         "src/worker/tasks.py:95-107",
         "src/api/routers/knowledge_base.py:66-76",
-        "frontend/src/views/KnowledgeBase.vue:199-208",
-        "frontend/src/views/KnowledgeBase.vue:207",
+        "frontend/src/views/KnowledgeBases.vue:68-99",
+        "frontend/src/views/KnowledgeBases.vue:94-96",
         "src/api/routers/knowledge_base.py:232",
         "src/database/models.py:24-41",
         "src/api/routers/knowledge_base.py:226-233",
         "src/api/routers/knowledge_base.py:45-56",
-        "frontend/src/views/KnowledgeBase.vue:61-101"
+        "frontend/src/views/KnowledgeBases.vue:184-238"
       ]
     },
     {
@@ -800,7 +800,7 @@
         "FLOW-KB-INGEST"
       ],
       "source_anchors": [
-        "frontend/src/views/KnowledgeBaseDetail.vue:23-36",
+        "frontend/src/views/KnowledgeDetail.vue:329-331",
         "src/api/routers/knowledge_base.py:315-316",
         "src/api/routers/knowledge_base.py:197-215",
         "src/api/routers/knowledge_base.py:145-148",
@@ -808,7 +808,7 @@
         "src/api/routers/knowledge_base.py:159-194",
         "src/api/routers/knowledge_base.py:404",
         "src/api/routers/knowledge_base.py:411",
-        "frontend/src/views/KnowledgeBaseDetail.vue:44-56",
+        "frontend/src/views/KnowledgeDetail.vue:591-610",
         "src/api/routers/knowledge_base.py:339",
         "src/api/routers/knowledge_base.py:382-383",
         "src/api/routers/knowledge_base.py:363-364",
@@ -845,9 +845,9 @@
         "src/api/routers/knowledge_base.py:29-41",
         "src/api/routers/knowledge_base.py:405-411",
         "src/worker/celery_app.py:23-24",
-        "frontend/src/views/KnowledgeBaseDetail.vue:345-357",
-        "frontend/src/composables/usePolling.js:8",
-        "frontend/src/views/KnowledgeBaseDetail.vue:316-328",
+        "frontend/src/views/KnowledgeDetail.vue:101-129",
+        "frontend/src/lib/ui.js:28",
+        "frontend/src/views/KnowledgeDetail.vue:67-75",
         "src/worker/tasks.py:65",
         "src/main.py:255-265",
         "src/worker/celery_app.py:15-24"
@@ -886,14 +886,14 @@
         "src/worker/tasks.py:95-107",
         "src/processors/text_chunker.py:51",
         "src/worker/tasks.py:119",
-        "frontend/src/views/KnowledgeBaseDetail.vue:79",
+        "frontend/src/views/KnowledgeDetail.vue:62",
         "src/worker/tasks.py:122-128",
         "src/worker/tasks.py:106-107",
         "src/processors/multi_doc_parser.py:14-36",
         "src/processors/pdf_parser.py:58-63",
         "src/processors/text_chunker.py:12-95",
         "src/worker/tasks.py:84-128",
-        "frontend/src/views/KnowledgeBase.vue:77-84"
+        "frontend/src/views/KnowledgeBases.vue:205-209"
       ]
     },
     {
@@ -957,16 +957,16 @@
       "source_anchors": [
         "src/worker/tasks.py:208-229",
         "src/worker/tasks.py:220-224",
-        "frontend/src/utils/status.js:30",
-        "frontend/src/views/KnowledgeBaseDetail.vue:59-106",
+        "frontend/src/lib/ui.js:78-92",
+        "frontend/src/views/KnowledgeDetail.vue:392-460",
         "src/api/routers/knowledge_base.py:78-89",
-        "frontend/src/views/KnowledgeBaseDetail.vue:103",
+        "frontend/src/views/KnowledgeDetail.vue:439-444",
         "src/api/routers/knowledge_base.py:474-490",
-        "frontend/src/views/KnowledgeBaseDetail.vue:38",
+        "frontend/src/views/KnowledgeDetail.vue:379-380",
         "src/api/routers/knowledge_base.py:413-434",
-        "frontend/src/views/KnowledgeBaseDetail.vue:102",
+        "frontend/src/views/KnowledgeDetail.vue:445-451",
         "src/api/routers/knowledge_base.py:698-733",
-        "frontend/src/views/KnowledgeBaseDetail.vue:543-560",
+        "frontend/src/views/KnowledgeDetail.vue:303-322",
         "src/worker/tasks.py:106-107",
         "src/api/routers/knowledge_base.py:448-452"
       ]
@@ -988,15 +988,15 @@
         "FLOW-KB-INGEST"
       ],
       "source_anchors": [
-        "frontend/src/views/KnowledgeBaseDetail.vue:9-20",
+        "frontend/src/views/KnowledgeDetail.vue:350-359",
         "src/api/routers/knowledge_base.py:507-519",
         "src/api/routers/knowledge_base.py:120-122",
-        "frontend/src/views/KnowledgeBaseDetail.vue:283",
-        "frontend/src/views/KnowledgeBaseDetail.vue:278",
+        "frontend/src/views/KnowledgeDetail.vue:275-302",
+        "frontend/src/views/KnowledgeDetail.vue:275-302",
         "src/api/routers/knowledge_base.py:516-519",
-        "frontend/src/views/KnowledgeBaseDetail.vue:14-19",
+        "frontend/src/views/KnowledgeDetail.vue:546-566",
         "src/api/routers/knowledge_base.py:512-513",
-        "frontend/src/views/KnowledgeBaseDetail.vue:13",
+        "frontend/src/views/KnowledgeDetail.vue:390-391",
         "src/retrieval/knowledge_bm25.py:7-19"
       ]
     },
@@ -1023,7 +1023,7 @@
         "src/api/routers/knowledge_base.py:546",
         "src/services/qa_generator.py:28",
         "src/services/qa_generator.py:55-57",
-        "frontend/src/views/KnowledgeBaseDetail.vue:429",
+        "frontend/src/views/KnowledgeDetail.vue:426-431",
         "src/api/routers/knowledge_base.py:560",
         "src/services/qa_generator.py:10",
         "src/api/routers/knowledge_base.py:561",
@@ -1032,7 +1032,7 @@
         "src/api/routers/knowledge_base.py:632-648",
         "src/api/routers/knowledge_base.py:755-769",
         "src/api/routers/knowledge_base.py:650-679",
-        "frontend/src/views/KnowledgeBaseDetail.vue:499-516",
+        "frontend/src/views/KnowledgeDetail.vue:262-274",
         "src/api/routers/knowledge_base.py:537-538",
         "src/api/routers/knowledge_base.py:521-679",
         "src/services/qa_generator.py:10-57"
@@ -1057,11 +1057,11 @@
       "source_anchors": [
         "src/api/routers/knowledge_base.py:681-696",
         "src/api/routers/knowledge_base.py:111-117",
-        "frontend/src/views/KnowledgeBaseDetail.vue:199-205",
+        "frontend/src/views/KnowledgeDetail.vue:615-628",
         "src/api/routers/knowledge_base.py:735-753",
         "src/utils/preview_utils.py:56-183",
         "src/api/routers/knowledge_base.py:750-751",
-        "frontend/src/views/KnowledgeBaseDetail.vue:534",
+        "frontend/src/views/KnowledgeDetail.vue:189-200",
         "src/utils/preview_utils.py:113",
         "src/utils/preview_utils.py:145-146"
       ]
@@ -1090,10 +1090,10 @@
         "src/api/routers/knowledge_base.py:239-309",
         "src/database/models.py:39-40",
         "src/database/vector_db.py:206-218",
-        "frontend/src/views/KnowledgeBase.vue:77-84",
+        "frontend/src/views/KnowledgeBases.vue:205-209",
         "src/worker/tasks.py:106-107",
         "src/api/routers/knowledge_base.py:78-89",
-        "frontend/src/views/KnowledgeBase.vue:166-176",
+        "frontend/src/views/KnowledgeBases.vue:19-27",
         "src/worker/tasks.py:95-107",
         "src/api/routers/knowledge_base.py:436-457",
         "src/api/routers/knowledge_base.py:226-233",
@@ -1108,10 +1108,10 @@
         "src/embedding/dashscope_embedding.py:9-52",
         "src/retrieval/knowledge_bm25.py:7-19",
         "src/utils/preview_utils.py:19-183",
-        "frontend/src/views/KnowledgeBase.vue:5-244",
-        "frontend/src/views/KnowledgeBaseDetail.vue:9-618",
-        "frontend/src/composables/usePolling.js:8",
-        "frontend/src/utils/status.js:30-33",
+        "frontend/src/views/KnowledgeBases.vue:1-242",
+        "frontend/src/views/KnowledgeDetail.vue:1-678",
+        "frontend/src/lib/ui.js:28",
+        "frontend/src/lib/ui.js:78-92",
         "src/database/models.py:24-93"
       ]
     },
@@ -1386,10 +1386,10 @@
         "src/api/routers/chat.py:83",
         "src/api/routers/chat.py:84-86",
         "src/api/routers/chat.py:89-94",
-        "frontend/src/api/index.js:7-10",
-        "frontend/src/router/index.js:24-31",
+        "frontend/src/lib/api.js:15-16",
+        "frontend/src/router.js:119-129",
         "src/api/routers/chat.py:74-94",
-        "frontend/src/api/index.js:4-19"
+        "frontend/src/lib/api.js:10-55"
       ]
     },
     {
@@ -1445,8 +1445,8 @@
         "src/settings.py:56",
         "src/services/memory_service.py:12-76",
         "frontend/src/views/Chat.vue:24-27",
-        "frontend/src/api/index.js:4-19",
-        "frontend/src/utils/chat.js:8",
+        "frontend/src/lib/api.js:10-55",
+        "frontend/src/lib/api.js:57",
         "src/database/models.py:169-203"
       ]
     },
@@ -1475,9 +1475,9 @@
         "src/api/routers/aiops.py:54",
         "src/api/routers/aiops.py:55-56",
         "src/agent/aiops/graph.py:341-343",
-        "frontend/src/views/AIOps.vue:715-792",
+        "frontend/src/views/Diagnosis.vue:141-231",
         "src/api/routers/aiops.py:86-94",
-        "frontend/src/views/AIOps.vue:816-819",
+        "frontend/src/views/Diagnosis.vue:117-124",
         "src/agent/aiops/graph.py:427-434",
         "docs/aiops-run-store.md:55",
         "src/api/routers/aiops.py:58",
@@ -1513,8 +1513,8 @@
         "docs/aiops-events.md:6",
         "docs/aiops-events.md:80-83",
         "src/agent/aiops/events.py:282-309",
-        "frontend/src/views/AIOps.vue:715-792",
-        "frontend/src/views/AIOps.vue:775-778",
+        "frontend/src/views/Diagnosis.vue:141-231",
+        "frontend/src/views/Diagnosis.vue:205-213",
         "src/agent/aiops/graph.py:590",
         "src/agent/aiops/events.py:66-86"
       ]
@@ -1578,7 +1578,7 @@
         "src/agent/aiops/planner.py:41-55",
         "src/agent/aiops/planner.py:380-385",
         "src/agent/aiops/planner.py:332-359",
-        "frontend/src/views/AIOps.vue:718-730"
+        "frontend/src/views/Diagnosis.vue:289-299"
       ]
     },
     {
@@ -1754,7 +1754,7 @@
         "src/agent/aiops/evidence_sources.py:105-115",
         "src/agent/aiops/evidence_sources.py:129-176",
         "src/agent/aiops/evidence_sources.py:179-229",
-        "frontend/src/views/AIOps.vue:392-397"
+        "frontend/src/views/Diagnosis.vue:687-700"
       ]
     },
     {
@@ -1816,7 +1816,7 @@
         "src/agent/aiops/run_store.py:114-131",
         "src/agent/aiops/run_store.py:98-103",
         "src/settings.py:189",
-        "frontend/src/views/AIOps.vue:715-792",
+        "frontend/src/views/Diagnosis.vue:141-231",
         "src/agent/aiops/graph.py:443-452",
         "src/agent/aiops/graph.py:446-449",
         "src/agent/aiops/graph.py:230-254",
@@ -1824,7 +1824,7 @@
         "src/api/routers/aiops.py:146-166",
         "src/agent/aiops/run_store.py:98-131",
         "src/settings.py:187-189",
-        "frontend/src/views/AIOps.vue:76-78"
+        "frontend/src/views/Diagnosis.vue:656-661"
       ]
     },
     {
@@ -1856,9 +1856,9 @@
         "src/api/routers/aiops.py:146-166",
         "src/api/routers/aiops.py:150-155",
         "src/api/routers/aiops.py:156",
-        "frontend/src/views/AIOps.vue:76-78",
-        "frontend/src/views/AIOps.vue:829-854",
-        "frontend/src/views/AIOps.vue:856-890",
+        "frontend/src/views/Diagnosis.vue:656-661",
+        "frontend/src/views/Diagnosis.vue:232-303",
+        "frontend/src/views/Diagnosis.vue:340-425",
         "src/agent/aiops/graph.py:183-195",
         "src/settings.py:213",
         "src/settings.py:215",
@@ -1889,7 +1889,7 @@
         "src/utils/token_meter.py:132-141",
         "src/api/routers/aiops.py:107",
         "src/api/routers/aiops.py:117-118",
-        "frontend/src/views/AIOps.vue:715-792",
+        "frontend/src/views/Diagnosis.vue:141-231",
         "src/utils/token_meter.py:23-29",
         "docs/aiops-goal-handover-20261108.md:166-168",
         "docs/aiops-goal-handover-20261108.md:26-39",
@@ -1914,8 +1914,8 @@
         "FLOW-DIAG-RESUME"
       ],
       "source_anchors": [
-        "frontend/src/views/AIOps.vue:28-38",
-        "frontend/src/views/AIOps.evidencePrecondition.test.js:1-99",
+        "frontend/src/views/Diagnosis.vue:621-635",
+        "frontend/src/views/Diagnosis.test.js:327-338",
         "docs/ui-review-fixes-20261111.md:7-27",
         "src/settings.py:189",
         "src/api/routers/aiops.py:157-158",
@@ -1929,7 +1929,7 @@
         "src/agent/aiops/graph.py:348",
         "src/agent/aiops/graph.py:106",
         "src/api/routers/aiops.py:156",
-        "frontend/src/views/AIOps.vue:715-792",
+        "frontend/src/views/Diagnosis.vue:141-231",
         "docs/aiops-goal-handover-20261108.md:161-163",
         "docs/aiops-goal-handover-20261108.md:166-168",
         "docs/aiops-goal-handover-20261108.md:171-172",
@@ -1960,7 +1960,7 @@
         "src/settings.py:132",
         "src/agent/aiops/run_store.py:3",
         "src/database/models.py:267-282",
-        "frontend/src/views/AIOps.vue:13-78",
+        "frontend/src/views/Diagnosis.vue:608-661",
         "docs/aiops-goal-handover-20261108.md:9-22",
         ".github/workflows/tests.yml:46-47",
         "tests/test_recorded_round_replay.py:1"
@@ -2101,7 +2101,7 @@
         "src/agent/aiops/run_store.py:254",
         "src/agent/aiops/run_store.py:223",
         "src/api/routers/aiops.py:190",
-        "frontend/src/views/AIOps.vue:413",
+        "frontend/src/views/Diagnosis.vue:703",
         "docs/aiops-goal-handover-20261108.md:179",
         "src/api/routers/aiops.py:184-190",
         "src/agent/aiops/run_store.py:245-257"
@@ -2129,9 +2129,9 @@
         "src/agent/aiops/run_store.py:274-278",
         "src/api/routers/aiops.py:204-205",
         "src/database/models.py:14",
-        "frontend/src/views/AIOps.vue:415",
+        "frontend/src/views/Diagnosis.vue:690-710",
         "src/agent/aiops/run_store.py:227",
-        "frontend/src/views/AIOps.test.js:253-281",
+        "frontend/src/views/Diagnosis.test.js:203-236",
         "src/api/routers/aiops.py:193-206",
         "src/agent/aiops/run_store.py:260-281"
       ]
@@ -2190,7 +2190,7 @@
         "src/agent/aiops/run_store.py:284-297",
         "mcp_servers/probe_gateway.py:78",
         "src/database/models.py:315",
-        "frontend/src/views/AIOps.vue:395-397",
+        "frontend/src/views/Diagnosis.vue:629-635",
         "src/database/models.py:314-328"
       ]
     },
@@ -2217,10 +2217,10 @@
         "src/api/routers/aiops.py:40-218",
         "src/settings.py:188-189",
         "src/api/routers/aiops.py:113-116",
-        "frontend/src/views/AIOps.vue:715-792",
+        "frontend/src/views/Diagnosis.vue:141-231",
         "docs/aiops-run-store.md:55",
         "src/database/models.py:280",
-        "frontend/src/views/AIOps.vue:857",
+        "frontend/src/views/Diagnosis.vue:340-360",
         "src/settings.py:189"
       ]
     },
@@ -2267,8 +2267,8 @@
         "src/agent/aiops/evidence_reader.py:13-19",
         "src/probe/storage.py:7-45",
         "src/probe/protocol.py:58-62",
-        "frontend/src/views/AIOps.vue:392-420",
-        "frontend/src/utils/chat.js:16-21",
+        "frontend/src/views/Diagnosis.vue:687-713",
+        "frontend/src/lib/api.js:57-94",
         "docs/aiops-run-store.md:6",
         "docs/aiops-events.md:10-14",
         "docs/aiops-goal-handover-20261108.md:26-39",
@@ -2292,7 +2292,7 @@
         "FLOW-EVAL"
       ],
       "source_anchors": [
-        "frontend/src/router/index.js:11",
+        "frontend/src/router.js:85-89",
         "frontend/src/views/Evaluation.vue:238-250",
         "src/api/routers/evaluation.py:283",
         "src/main.py:264",
@@ -2542,7 +2542,7 @@
         "src/api/routers/evaluation.py:484",
         "src/api/routers/evaluation.py:494-497",
         "frontend/src/views/Evaluation.vue:441-445",
-        "frontend/src/composables/usePolling.js:9",
+        "frontend/src/lib/ui.js:28",
         "src/api/routers/evaluation.py:462",
         "src/api/routers/evaluation.py:472-473",
         "src/api/routers/evaluation.py:476-478",
@@ -2573,13 +2573,13 @@
       "source_anchors": [
         "src/database/models.py:130",
         "src/api/routers/evaluation.py:316-323",
-        "frontend/src/utils/status.js:13",
-        "frontend/src/utils/status.js:36",
-        "frontend/src/utils/status.js:38-40",
+        "frontend/src/lib/ui.js:109-111",
+        "frontend/src/lib/ui.js:109-111",
+        "frontend/src/lib/ui.js:109-111",
         "frontend/src/views/Evaluation.vue:122-129",
         "src/api/routers/evaluation.py:54-64",
         "src/database/models.py:123-141",
-        "frontend/src/utils/status.js:13-40",
+        "frontend/src/lib/ui.js:78-122",
         "src/api/routers/evaluation.py:417-458",
         "src/api/routers/evaluation.py:199",
         "src/services/rag_service.py:230-263",
@@ -2597,8 +2597,8 @@
         "src/api/routers/chat.py:133-150",
         "src/database/models.py:123-167",
         "frontend/src/views/Evaluation.vue:22-36",
-        "frontend/src/composables/usePolling.js:8-9",
-        "frontend/src/router/index.js:11",
+        "frontend/src/lib/ui.js:28",
+        "frontend/src/router.js:85-89",
         "src/main.py:264",
         "src/settings.py:12"
       ]
@@ -2620,9 +2620,9 @@
         "FLOW-ASSIST-EXEC"
       ],
       "source_anchors": [
-        "frontend/src/router/index.js:12",
+        "frontend/src/router.js:73-78",
         "src/api/routers/assistant.py:59",
-        "frontend/src/router/index.js:24-31",
+        "frontend/src/router.js:119-129",
         "src/api/routers/assistant.py:18",
         "src/settings.py:77-79",
         "src/api/routers/assistant.py:19",
@@ -2657,15 +2657,15 @@
         "FLOW-ASSIST-EXEC"
       ],
       "source_anchors": [
-        "frontend/src/views/Assistant.vue:481-527",
+        "frontend/src/views/Applications.vue:163-195",
         "src/api/routers/assistant.py:172",
         "src/api/routers/assistant.py:195",
         "src/api/routers/assistant.py:185-189",
-        "frontend/src/views/Assistant.vue:502-517",
-        "frontend/src/views/Assistant.vue:529-548",
+        "frontend/src/views/Applications.vue:163-195",
+        "frontend/src/views/Applications.vue:160-200",
         "src/database/models.py:203-212",
         "src/api/routers/assistant.py:172-212",
-        "frontend/src/views/Assistant.vue:481-560"
+        "frontend/src/views/Applications.vue:163-200"
       ]
     },
     {
@@ -2685,8 +2685,8 @@
         "FLOW-ASSIST-EXEC"
       ],
       "source_anchors": [
-        "frontend/src/views/Assistant.vue:80-94",
-        "frontend/src/views/Assistant.vue:302-311",
+        "frontend/src/views/Applications.vue:114-130",
+        "frontend/src/views/Applications.vue:38-52",
         "src/api/routers/assistant.py:24",
         "src/api/routers/chat.py:138",
         "src/services/rag_service.py:84-103",
@@ -2714,7 +2714,7 @@
         "FLOW-ASSIST-EXEC"
       ],
       "source_anchors": [
-        "frontend/src/views/Assistant.vue:55-61",
+        "frontend/src/views/Applications.vue:120-127",
         "src/api/routers/assistant.py:22",
         "src/services/rag_service.py:90-92",
         "src/services/rag_service.py:95-96",
@@ -2744,7 +2744,7 @@
         "FLOW-ASSIST-EXEC"
       ],
       "source_anchors": [
-        "frontend/src/router/index.js:13",
+        "frontend/src/router.js:79-84",
         "src/api/routers/agent.py:176",
         "src/api/routers/agent.py:135-139",
         "src/database/models.py:220",
@@ -2821,12 +2821,12 @@
         "src/api/routers/chat.py:125-142",
         "src/api/routers/chat.py:138",
         "src/services/rag_service.py:84-103",
-        "frontend/src/views/Agent.vue:383-385",
+        "frontend/src/views/Applications.vue:114-118",
         "src/services/execution_log_service.py:28-36",
         "src/api/routers/agent.py:135-139",
         "src/database/models.py:220",
         "src/api/routers/assistant.py:24",
-        "frontend/src/views/Assistant.vue:302-311",
+        "frontend/src/views/Applications.vue:38-52",
         "src/api/routers/assistant.py:22",
         "src/services/rag_service.py:91",
         "src/agent/mcp_client.py:149-200",
@@ -2839,8 +2839,8 @@
         "src/services/execution_log_service.py:18-44",
         "src/services/memory_service.py:18-76",
         "src/database/models.py:169-264",
-        "frontend/src/views/Assistant.vue:55-94",
-        "frontend/src/views/Agent.vue:375-428"
+        "frontend/src/views/Applications.vue:99-130",
+        "frontend/src/views/Applications.vue:99-200"
       ]
     },
     {
@@ -2860,14 +2860,14 @@
         "FLOW-STORE"
       ],
       "source_anchors": [
-        "frontend/src/views/Monitor.vue:11-31",
+        "frontend/src/views/Tasks.vue:59-75",
         "src/api/routers/storage.py:43",
         "src/api/routers/storage.py:18-20",
         "src/services/storage.py:69-74",
         "src/services/storage.py:77-83",
         "src/services/storage.py:66-67",
         "src/services/storage.py:56-58",
-        "frontend/src/views/Monitor.vue:285-304",
+        "frontend/src/views/Storage.vue:42-53",
         "src/api/routers/storage.py:23-40",
         "src/api/routers/storage.py:18-60",
         "src/services/storage.py:56-88"
@@ -2891,12 +2891,12 @@
       ],
       "source_anchors": [
         "src/api/routers/storage.py:62",
-        "frontend/src/views/Monitor.vue:306-315",
+        "frontend/src/views/Storage.vue:75-85",
         "src/api/routers/storage.py:70-72",
         "src/api/routers/storage.py:89-93",
-        "frontend/src/views/Monitor.vue:309-310",
+        "frontend/src/views/Storage.vue:77-81",
         "src/api/routers/storage.py:62-96",
-        "frontend/src/api/index.js:7-13"
+        "frontend/src/lib/api.js:15-16"
       ]
     },
     {
@@ -2917,7 +2917,7 @@
       ],
       "source_anchors": [
         "src/api/routers/storage.py:98",
-        "frontend/src/views/Monitor.vue:137",
+        "frontend/src/views/Storage.vue:86-98",
         "src/api/routers/storage.py:114-116",
         "src/api/routers/storage.py:118-129",
         "src/api/routers/storage.py:131",
@@ -3051,11 +3051,11 @@
         "FLOW-STORE"
       ],
       "source_anchors": [
-        "frontend/src/views/Monitor.vue:11-71",
+        "frontend/src/views/Tasks.vue:59-207",
         "src/api/routers/monitor.py:32",
         "src/api/routers/monitor.py:41-46",
         "src/api/routers/monitor.py:76-85",
-        "frontend/src/views/Monitor.vue:193-201",
+        "frontend/src/views/Tasks.vue:59-75",
         "src/api/routers/monitor.py:14-103"
       ]
     },
@@ -3076,12 +3076,12 @@
         "FLOW-STORE"
       ],
       "source_anchors": [
-        "frontend/src/views/Monitor.vue:210-220",
+        "frontend/src/views/Tasks.vue:76-95",
         "src/api/routers/monitor.py:108",
         "src/api/routers/monitor.py:110",
-        "frontend/src/views/Monitor.vue:213",
+        "frontend/src/views/Tasks.vue:76-95",
         "src/api/routers/monitor.py:105-163",
-        "frontend/src/views/Monitor.vue:210-233"
+        "frontend/src/views/Tasks.vue:76-117"
       ]
     },
     {
@@ -3101,16 +3101,16 @@
         "FLOW-STORE"
       ],
       "source_anchors": [
-        "frontend/src/router/index.js:16",
-        "frontend/src/views/QueueMonitor.vue:99",
+        "frontend/src/router.js:105",
+        "frontend/src/views/Platform.vue:51",
         "src/api/routers/health.py:19",
         "src/api/routers/health.py:23-30",
         "src/api/routers/health.py:37-50",
-        "frontend/src/views/QueueMonitor.vue:28-78",
+        "frontend/src/views/Platform.vue:155-198",
         "src/api/routers/health.py:24-25",
-        "frontend/src/views/QueueMonitor.vue:100-101",
+        "frontend/src/views/Platform.vue:1-10",
         "src/api/routers/health.py:19-52",
-        "frontend/src/views/QueueMonitor.vue:90-113"
+        "frontend/src/views/Platform.vue:187-198"
       ]
     },
     {
@@ -3159,14 +3159,13 @@
         "src/api/routers/knowledge_base.py:29-41",
         "src/worker/celery_app.py:15-25",
         "src/worker/celery_app.py:6-25",
-        "frontend/src/views/Monitor.vue:309-310",
+        "frontend/src/views/Storage.vue:77-81",
         "src/api/routers/storage.py:62",
-        "frontend/src/api/index.js:7-13",
-        "frontend/src/views/Monitor.vue:213",
+        "frontend/src/lib/api.js:15-16",
+        "frontend/src/views/Tasks.vue:76-95",
         "src/api/routers/monitor.py:117-119",
-        "frontend/src/views/Monitor.vue:264-283",
         "src/api/routers/health.py:24-25",
-        "frontend/src/views/QueueMonitor.vue:100-101",
+        "frontend/src/views/Platform.vue:1-10",
         "src/api/routers/storage.py:118-131",
         "src/api/routers/monitor.py:130",
         "src/settings.py:96-100",
@@ -3184,8 +3183,8 @@
         "src/api/routers/knowledge_base.py:356-383",
         "src/utils/preview_utils.py:19-53",
         "src/utils/preview_utils.py:56-183",
-        "frontend/src/views/Monitor.vue:11-71",
-        "frontend/src/views/QueueMonitor.vue:90-113"
+        "frontend/src/views/Tasks.vue:59-207",
+        "frontend/src/views/Platform.vue:187-198"
       ]
     }
   ]

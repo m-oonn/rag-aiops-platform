@@ -141,7 +141,7 @@ LLM（DashScope 兼容接口，可回退 DeepSeek）、Embedding（DashScope 或
 | module_id | 职责 | 主要入口 | 文档 |
 |---|---|---|---|
 | `platform` | 启动、配置、安全面、CI 门禁、依赖与降级纪律 | `src/main.py` | `requirements/modules/platform.md` |
-| `auth-console` | 注册登录、JWT 携带、对象级越权边界、前端路由与控制台 | `src/api/routers/auth.py`、`frontend/src/router/index.js` | `requirements/modules/auth-console.md` |
+| `auth-console` | 注册登录、JWT 携带、对象级越权边界、前端路由与控制台 | `src/api/routers/auth.py`、`frontend/src/router.js` | `requirements/modules/auth-console.md` |
 | `kb-ingest` | 建库、上传、异步解析切分向量化、重试/重处理、QA 对生成 | `POST /api/v1/knowledge-bases/{kb_id}/upload` | `requirements/modules/kb-ingest.md` |
 | `rag-qa` | 意图路由、混合检索、rerank、生成与溯源、会话与短期记忆 | `POST /api/v1/chat/`、`POST /api/v1/chat/stream` | `requirements/modules/rag-qa.md` |
 | `aiops-diagnosis` | 诊断提交、图执行、证据取证、判定收敛、报告生成、SSE 推送 | `POST /api/v1/aiops` | `requirements/modules/aiops-diagnosis.md` |
@@ -210,7 +210,7 @@ flowchart TD
 | `FLOW-KB-INGEST` | 全链路已接通，但"Celery 异步"在 bm25 库与 broker 不可用时会退化为进程内/同步 | 已实现·已启用 |
 | `FLOW-RAG-QUERY` | 全链路已接通；rerank 失败会静默降级为截断，`RAG_MIN_SCORE` 从不生效 | 已实现·已启用 |
 | `FLOW-DIAG` | 全链路已接通；但默认配置下 `managed_run=false`（不建 run 记录、不用持久 checkpointer），HITL/Termcp/Probe 三条高级链路全关 | 已实现·**部分未启用**·有历史与受控运行证据；不汇总总体通过率 |
-| `FLOW-DIAG-RESUME` | **HITL 无 HTTP 审批端点**；唯一 HTTP 恢复入口只处理 Termcp 命令审批 | 已实现（仅 Termcp 路径）·默认未启用 |
+| `FLOW-DIAG-RESUME` | **HITL 有 HTTP 审批端点** `POST /runs/{thread_id}/review`（approve/reject，须带 `expected_updated_at` 版本校验）；`/continue` 只处理 Termcp 命令审批 | 已实现·默认未启用（`ENABLE_HITL=false`） |
 | `FLOW-EVAL` | 全链路已接通；打分是自研 LLM-as-Judge，**不是 RAGAS**，且无 Recall 维度 | 已实现·已启用 |
 | `FLOW-STORE` | 后端 6 端点齐全；**前端下载/预览不带 Authorization 头 → 401** | 已实现·**前端有可用性缺口** |
 
@@ -232,4 +232,4 @@ flowchart TD
 | MinIO 提供"版本管理"（`README.md`） | storage 6 端点中无任何 version 端点 | 采信代码，登记缺失 |
 | 评测"召回率/基于 RAGAS"（`README.md`） | 自研 LLM-as-Judge，四维度，无 Recall；`src/` 零 ragas 引用 | 采信代码，登记冲突 |
 | "离线 137 / 集成 98 个测试"（`README.md`） | 与 handover 的"全量 2071 passed/37 failed"口径不同；均未运行核实 | 两者都登记为 `unresolved` |
-| "无独立 HTTP 审批端点"（`README.md`） | **属实**：HITL 无 HTTP 端点，只有 Termcp 命令审批有 `/runs/{id}/continue` | 一致，无冲突 |
+| "无独立 HTTP 审批端点"（`README.md`） | **与代码不符**：`POST /api/v1/aiops/runs/{thread_id}/review` 于 `6499741` 引入（`src/api/routers/aiops.py:250-259`），可 approve/reject 报告草稿 | 采信代码，登记文档陈旧 |

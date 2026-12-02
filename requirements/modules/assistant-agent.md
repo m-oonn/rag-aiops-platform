@@ -16,7 +16,7 @@
 sequenceDiagram
     autonumber
     participant U as 用户
-    participant FE as 前端 Assistant.vue / Agent.vue
+    participant FE as 前端 Applications.vue（助手/智能体同页）
     participant AR as assistant.py / agent.py
     participant DB as SQLite
     participant CH as chat.py
@@ -51,14 +51,14 @@ sequenceDiagram
     ATS-->>AR: {query, answer, tool_calls, degradation}
 ```
 
-链路名：`FLOW-ASSIST-EXEC`（配置 → 版本 → 执行）。该链路的前半段（配置/版本）在前端有界面；后半段（`POST /agents/{id}/execute`）**前端没有任何调用方**，见 §4-U2。
+链路名：`FLOW-ASSIST-EXEC`（配置 → 版本 → 执行）。前半段（配置/版本）在 `/assistants` 与 `/agents` 两个路由共用的 `Applications.vue` 里；后半段 `POST /agents/{id}/execute` 由同一页的「试运行」弹窗触发（`frontend/src/views/Applications.vue:213-227`、`:601-640`），但试运行是同步一次性返回，无流式与过程可见性（见 §4-U2）。
 
 ## 2. 需求条目
 
 ### REQ-AGENT-001 创建与维护助手配置
 
 - **用户预期**：能新建一个助手，设定名称、模型、温度、系统提示、开场白、绑定知识库、记忆配置、检索配置、可调用 Agent 列表；能改、能删、能查。
-- **入口与前提**：前端 `/assistants` 页面（`frontend/src/router/index.js:12`）；接口 `POST /api/v1/assistants/`（`src/api/routers/assistant.py:59`）。前提是已登录并持有 JWT，路由守卫只校验 `localStorage` 里 token 是否存在（`frontend/src/router/index.js:24-31`）。
+- **入口与前提**：前端 `/assistants` 页面（`frontend/src/router.js:73-78`）；接口 `POST /api/v1/assistants/`（`src/api/routers/assistant.py:59`）。前提是已登录并持有 JWT，路由守卫只校验 `localStorage` 里 token 是否存在（`frontend/src/router.js:119-129`）。
 - **字段与校验**：
   - `name` 必填；`description` / `system_prompt` / `greeting_message` 可空。
   - `llm_model` 默认取 `settings.LLM_MODEL`，不硬编码（`src/api/routers/assistant.py:18`）；当前可选值只有一项（`src/settings.py:77-79`）。
@@ -78,36 +78,37 @@ sequenceDiagram
 ### REQ-AGENT-002 助手版本快照
 
 - **用户预期**：改配置前先存一版，改坏了能回滚。
-- **入口与前提**：前端 `/assistants` 详情里"保存版本/恢复版本"（`frontend/src/views/Assistant.vue:481-527`、`:550-560`）；接口 `POST /api/v1/assistants/{id}/versions`（`src/api/routers/assistant.py:172`）与 `GET .../versions`（`src/api/routers/assistant.py:195`）。
+- **入口与前提**：前端 `/assistants` 详情里"保存版本/恢复版本"（`frontend/src/views/Applications.vue:163-195`、`:550-560`）；接口 `POST /api/v1/assistants/{id}/versions`（`src/api/routers/assistant.py:172`）与 `GET .../versions`（`src/api/routers/assistant.py:195`）。
 - **字段与校验**：请求体是裸 `dict` 取 `version` 与 `config`（`src/api/routers/assistant.py:185-189`），**无 Pydantic schema**：`version` 可缺失、`config` 缺失时存 `{}`、`version` 不要求唯一、不复核是否是合法配置。
-- **正常操作与反馈**：写一行 `AssistantVersion` 后返回 `{"message": "Version saved"}`；列表按 `created_at` 倒序。前端"保存版本"实际是两次请求：先 `PUT /assistants/{id}` 落当前配置，再 `POST .../versions` 存快照（`frontend/src/views/Assistant.vue:502-517`）。
-- **异常与恢复**：助手不存在 → 404；他人助手 → 403。版本号由前端按十进制进位自增（patch≥10→minor，minor≥10→major，`frontend/src/views/Assistant.vue:529-548`），后端不校验，因此并发或手工调用可能产生重复版本号。
+- **正常操作与反馈**：写一行 `AssistantVersion` 后返回 `{"message": "Version saved"}`；列表按 `created_at` 倒序。前端"保存版本"实际是两次请求：先 `PUT /assistants/{id}` 落当前配置，再 `POST .../versions` 存快照（`frontend/src/views/Applications.vue:163-195`）。
+- **异常与恢复**：助手不存在 → 404；他人助手 → 403。版本号由前端按十进制进位自增（patch≥10→minor，minor≥10→major，`frontend/src/views/Applications.vue:160-200`），后端不校验，因此并发或手工调用可能产生重复版本号。
 - **权限**：同 REQ-AGENT-001。
 - **数据影响**：写 `assistant_versions` 表（`config` 列非空，`src/database/models.py:203-212`）；删助手时一并删除。
 - **可观察结果**：`assistant_versions` 行数、`GET /assistants/{id}/versions` 的 `version` 与 `config`。
 - **三态**：已实现·已启用·未验证。
 - **basis**：observed。
-- **锚点**：`src/api/routers/assistant.py:172-212`、`frontend/src/views/Assistant.vue:481-560`。
+- **锚点**：`src/api/routers/assistant.py:172-212`、`frontend/src/views/Applications.vue:163-200`。
 
 ### REQ-AGENT-003 助手的检索参数在问答中生效
 
 - **用户预期**：在助手配置里设 `top_k`、`enable_rerank`、`rerank_top_n`，问答时按这些值检索与重排。
-- **入口与前提**：前端助手表单的 `rag_config` 区块（`frontend/src/views/Assistant.vue:80-94`，top_k 1–20、`hybrid_weight` 0–1、`enable_rerank` 开关、`rerank_top_n` 1–20）；保存走 `PUT /assistants/{id}`；使用入口是聊天页（`POST /chat/`）。
-- **字段与校验**：后端不校验 `rag_config` 内部结构。前端默认 `{top_k:5, hybrid_weight:0.5, enable_rerank:false, rerank_top_n:5}`（`frontend/src/views/Assistant.vue:302-311`），后端默认 `{"top_k": 5, "enable_rerank": True}`（`src/api/routers/assistant.py:24`），两处 `enable_rerank` 默认值相反。
-- **正常操作与反馈**：目标行为是按助手配置生效。**实现事实：`rag_config` 被组装进 `assistant_config` 传给 RAG 服务（`src/api/routers/chat.py:138`），但 `RAGService.query()` 从不读该键**，检索与重排分别用入参 `top_k` 和全局开关 `settings.ENABLE_RERANK`（`src/services/rag_service.py:84-103`、`src/services/rag_service.py:241`、`src/services/rag_service.py:250-253`）。`hybrid_weight`、`rerank_top_n` 在 `src/` 内无任何读取点。
-- **异常与恢复**：无报错、无提示——配置保存成功但行为不变，属"静默不生效"。
+- **入口与前提**：前端助手表单的 `rag_config` 区块（`frontend/src/views/Applications.vue:114-130`，top_k 1–20、`hybrid_weight` 0–1、`enable_rerank` 开关、`rerank_top_n` 1–20）；保存走 `PUT /assistants/{id}`；使用入口是聊天页（`POST /chat/`）。
+- **字段与校验**：后端不校验 `rag_config` 内部结构。前端默认 `{top_k:5, hybrid_weight:0.5, enable_rerank:false, rerank_top_n:5}`（`frontend/src/views/Applications.vue:38-52`），后端默认 `{"top_k": 5, "enable_rerank": True}`（`src/api/routers/assistant.py:24`），两处 `enable_rerank` 默认值相反。
+- **正常操作与反馈**：`rag_config` 由 `src/api/routers/chat.py:133-142` 组装进 `assistant_config`，`RAGService.query()` 现在会读取它（`src/services/rag_service.py:135-140`）：`top_k` 按「请求显式传值 > 助手 `rag_config.top_k` > 默认 5」回退（`_resolve_top_k`，`src/services/rag_service.py:52-71`，取值夹在 1–50），`enable_rerank` 缺省时回落 `settings.ENABLE_RERANK`。三条检索路径（单跳 `:292`、多跳 `:362`、Agent `:256`）都改用了这次解析出的 `rerank`，不再各自读全局开关。**仍然不生效**的是 `hybrid_weight` 与 `rerank_top_n`：`HybridRetriever.retrieve` 没有该参数、`DashScopeReranker.rerank` 的 top_n 取自 `settings.RERANK_TOP_N`，要生效得改检索层，本次未做。
+- **请求与助手的优先级**：`ChatRequest.top_k` 的默认值已由 5 改为 `None`（`src/api/routers/chat.py:27`），聊天页输入框留空即视为"跟随助手"（`frontend/src/views/Chat.vue:21,111-112,344-352`，placeholder 为「跟随助手」）。显式填值仍优先于助手配置。
+- **异常与恢复**：`rag_config.top_k` 非法（非数字、小于 1）时打 `logger.warning` 并继续回退，不报错；超过 50 按 50 处理。
 - **权限**：同 REQ-AGENT-001。
-- **数据影响**：`assistants.rag_config` 有值且能被回读，但下游无消费者。
-- **可观察结果**：把 `rag_config.top_k` 设成 1 与 20 各问一次，`source_documents` 条数与检索行为**不变**；改 `settings.ENABLE_RERANK` 才会变。
-- **三态**：已实现（写入）·已启用（透传）·**未生效**（下游不读）。
+- **数据影响**：`assistants.rag_config` 有值且能被回读，`top_k` 与 `enable_rerank` 现在有下游消费者。
+- **可观察结果**：把助手 `rag_config.top_k` 设成 1 与 20，在聊天页留空"检索数量"各问一次，`source_documents` 条数随之变化；把 `enable_rerank` 设为 false 时 `reranker.rerank` 不被调用，即使全局 `ENABLE_RERANK=true`。回归见 `tests/test_assistant_rag_config.py`（18 条）。
+- **三态**：`top_k`/`enable_rerank` 已实现·已启用·未验证（真实模型下未实测）；`hybrid_weight`/`rerank_top_n` **未生效**。
 - **basis**：observed。
-- **锚点**：`src/api/routers/chat.py:133-150`、`src/services/rag_service.py:75-103`、`src/api/routers/assistant.py:22-24`、`frontend/src/views/Assistant.vue:80-94`。
-- **未决**：见 §4-U1（口径冲突已在 `specs/questions.md` Q-07 登记）。
+- **锚点**：`src/api/routers/chat.py:27,133-150`、`src/services/rag_service.py:52-71,118-140,228-241,256-264,292-314,362-394`、`src/api/routers/assistant.py:22-24`、`frontend/src/views/Chat.vue:21,111-112,344-352`、`frontend/src/views/Applications.vue:481-487`、`frontend/src/lib/applications.js:36-41`、`tests/test_assistant_rag_config.py`。
+- **未决**：`hybrid_weight` / `rerank_top_n` 是否下线或改检索层，见 `specs/questions.md` Q-07。
 
 ### REQ-AGENT-004 助手的记忆配置在问答中生效
 
 - **用户预期**：开关短期记忆、设定保留窗口，模型能"记住"前面几轮。
-- **入口与前提**：前端 `memory_config` 区块（`frontend/src/views/Assistant.vue:55-61`，`enable_short_term` 开关、`window_size` 1–20、`enable_long_term` 开关）；使用入口 `POST /chat/`。
+- **入口与前提**：前端 `memory_config` 区块（`frontend/src/views/Applications.vue:120-127`，`enable_short_term` 开关、`window_size` 1–20、`enable_long_term` 开关）；使用入口 `POST /chat/`。
 - **字段与校验**：后端默认键是 `{"enable": True, "window_size": 10}`（`src/api/routers/assistant.py:22`），RAG 服务读的键是 `enable_short_term` 与 `window_size`（`src/services/rag_service.py:90-92`）——**键名不一致**：后端默认的 `enable` 无人读，`enable_short_term` 缺失时按 `True` 兜底，所以默认行为恰好等价。前端写的正是 `enable_short_term`，故前端存的配置能生效。
 - **正常操作与反馈**：`enable_short_term` 默认 True、`window_size` 默认 10（`src/services/rag_service.py:90-92`），`history = memory.get_short_term_memory(session_id, limit=window_size)`（`src/services/rag_service.py:95-96`），短期历史存 Redis（`src/services/memory_service.py:30-64`，`lpush` + `ltrim` + `expire`）。`enable_long_term` 只写一行 `logger.info`，`long_term_context` 恒为空串；`add_long_term_memory` 是 `pass`（`src/services/memory_service.py:71-73`）。
 - **异常与恢复**：Redis 不可用时 `get_short_term_memory` 捕获异常记 `logger.error` 并返回 `[]`（`src/services/memory_service.py:51-53`），问答照常但无上下文，用户无明显提示。
@@ -121,7 +122,7 @@ sequenceDiagram
 ### REQ-AGENT-005 创建与维护 Agent 配置
 
 - **用户预期**：新建 Agent，设定名称、类型（function_call / react / plan_execute）、系统提示、MCP 工具、知识、记忆、推理、安全、交互、LLM、执行超时等参数；能改、能删、能查。
-- **入口与前提**：前端 `/agents` 页面（`frontend/src/router/index.js:13`）；接口 `POST /api/v1/agents/`（`src/api/routers/agent.py:176`）。
+- **入口与前提**：前端 `/agents` 页面（`frontend/src/router.js:79-84`）；接口 `POST /api/v1/agents/`（`src/api/routers/agent.py:176`）。
 - **字段与校验**：
   - `name` 必填；`type` 默认 `"function_call"`，**类型是裸 `str`，没有 Literal 约束**，任意字符串可入库（`src/api/routers/agent.py:135-139`），而模型注释只列了三种（`src/database/models.py:220`）。
   - `tools_config` 是 `dict[str, MCPServerConfig]`，子模型 `extra="forbid"`，`transport` 只接受 `streamable_http` / `sse`（`src/api/routers/agent.py:16-38`）。
@@ -141,7 +142,7 @@ sequenceDiagram
 ### REQ-AGENT-006 执行一次 Agent 查询（工具型问答）
 
 - **用户预期**：给定一个问题，Agent 自动挑选并调用配置的 MCP 工具，再基于工具结果作答；工具不可用时至少给纯 LLM 回答。
-- **入口与前提**：接口 `POST /api/v1/agents/{agent_id}/execute`，请求体 `{"query": "..."}`（`src/api/routers/agent.py:275-290`）。**前端没有任何页面调用该端点**（`frontend/src/views/Agent.vue` 全文无 `execute` 调用，仅出现 `'plan_execute'` 选项与 `execute_code` 权限复选框）。因此当前只有脚本/接口层可达。
+- **入口与前提**：接口 `POST /api/v1/agents/{agent_id}/execute`，请求体 `{"query": "..."}`（`src/api/routers/agent.py:275-290`）。前端入口是「智能体」列表行的「试运行」按钮 → 弹窗提交（`frontend/src/views/Applications.vue:213-227`、`:350-360`、`:601-640`）。
 - **字段与校验**：`query` 必填字符串，无长度限制；无 `response_model`，返回裸 dict（`src/api/routers/agent.py:290`）。
 - **正常操作与反馈**：执行链路（`src/services/agent_tool_service.py:118-256`）依次为——取 LLM（模型不在白名单则回落 `settings.AGENT_MODEL`，`src/services/agent_tool_service.py:55-76`）→ 加载 MCP 工具（10s 超时，失败不抛，`src/services/agent_tool_service.py:42-52`）→ `bind_tools` 首轮决策 → 有 `tool_calls` 则**并发**执行（30s 超时，`src/services/agent_tool_service.py:85-115`）→ 追加 `ToolMessage` 再决策，最多 `max_iterations` 轮 → 写执行日志。返回 `{"query", "answer", "tool_calls", "degradation"}`。
 - **异常与恢复**：降级是显式的，共四种取值——
@@ -179,21 +180,21 @@ sequenceDiagram
 | --- | --- | --- | --- | --- |
 | REQ-AGENT-001 助手 CRUD | 是 | 是 | 否 | observed |
 | REQ-AGENT-002 助手版本 | 是 | 是 | 否 | observed |
-| REQ-AGENT-003 rag_config 生效 | 写入是 | 透传是 | 否（下游不读，实际不生效） | observed |
+| REQ-AGENT-003 rag_config 生效 | 写入是 | 透传是 | 是（`top_k`/`enable_rerank`；`hybrid_weight`/`rerank_top_n` 仍不生效） | observed |
 | REQ-AGENT-004 记忆配置 | 短期是 / 长期空实现 | 短期是 / 长期否 | 否 | observed |
 | REQ-AGENT-005 Agent CRUD | 是 | 是 | 否 | observed |
-| REQ-AGENT-006 Agent 执行端点 | 是 | 接口层是 | 否（前端无调用方） | observed |
+| REQ-AGENT-006 Agent 执行端点 | 是 | 是（列表行「试运行」） | 否（未做真实浏览器验证） | observed |
 | REQ-AGENT-007 助手挂 Agent | 是 | 是 | 否 | observed |
 
 ## 4. 未决与缺口
 
-- **U1（口径冲突，高）**：README / 项目卡把 `rag_config` 描述为助手的检索参数，但 `RAGService` 从不读取它，`hybrid_weight` 与 `rerank_top_n` 全仓无消费者。需求口径应是"配置生效"还是"下线该配置项"，需产品决定。证据：`src/api/routers/chat.py:138` 写入 vs `src/services/rag_service.py:84-103` 只读 `system_prompt/agent_ids/agents/llm_model/temperature/memory_config`。已登记 `specs/questions.md` Q-07。
-- **U2（端点无界面，中）**：`POST /agents/{id}/execute` 无任何前端调用方，用户无法从界面执行 Agent；同样情况还有 Legacy `/upload`（属其他模块）。`specs/questions.md` Q-29 已登记。
-- **U3（前后端契约不一致，中）**：前端 `Agent.vue` 保存时**不发送 `tools_config`**（注释自陈为避免 422，`frontend/src/views/Agent.vue:383-385`），并把 `llm_config.model_name` 映射成 `model`（`:392`）、`execution_config.timeout` 同时写入 `llm_timeout` 与 `tool_timeout`（`:397-398`）、`retry_times` 映射成 `max_iterations`（`:399`）；前端还有后端 schema 里不存在的 `fallback_response`（被丢弃）。后果：从界面无法配置 MCP 工具，Agent 只能走 `degradation="tools_unavailable"` 的纯 LLM 分支。
+- **U1（部分收敛，中）**：`rag_config.top_k` 与 `enable_rerank` 已于 2026-12-02 接进 `RAGService`（回退顺序：请求 > 助手 > 全局），见 REQ-AGENT-003。**仍未收敛**的是 `hybrid_weight` 与 `rerank_top_n`：`HybridRetriever.retrieve`（`src/retrieval/hybrid_retriever.py:151-158`）没有该参数、`DashScopeReranker.rerank`（`src/retrieval/reranker.py:12-18`）的 top_n 取自 `settings.RERANK_TOP_N`，两者在 `src/` 内无读取点。需产品决定：改检索层接线，还是从前后端下线这两个字段。已登记 `specs/questions.md` Q-07。
+- **U2（已修复，历史记录，低）**：早期 `POST /agents/{id}/execute` 无前端调用方。现已在智能体列表行提供「试运行」入口（`frontend/src/views/Applications.vue:350-360` → `:213-227` → 弹窗 `:601-640`）。仍存的能力缺口：试运行是同步一次性返回，页面看不到工具调用的中间过程、也不能中途停止。`specs/questions.md` Q-29 已登记。
+- **U3（前后端契约不一致，中）**：前端保存智能体时**不发送 `tools_config`**（`frontend/src/views/Applications.vue:114-118` 构造的 payload 无该键），并把 `llm_config.model_name` 映射成 `model`（`:109-114`）、`execution_config.timeout` 同时写入 `llm_timeout` 与 `tool_timeout`、`retry_times` 映射成 `max_iterations`（`:129-135`）；前端还有后端 schema 里不存在的 `fallback_response`（被丢弃）。后果：从界面无法配置 MCP 工具，Agent 只能走 `degradation="tools_unavailable"` 的纯 LLM 分支。
 - **U4（越权面，中）**：`agent_ids` 不校验归属（`src/api/routers/assistant.py:66-75` 只校验 `kb_ids`），且 `_agent_path` 只取 `agents[0]`（`src/services/rag_service.py:201`）。多绑无效 + 可挂他人 Agent 两项都需要定性。
 - **U5（日志字段不可用，中）**：`trace_id` 从不写入、`latency_ms` 恒 NULL（`src/services/execution_log_service.py:28-36`），`degradation` 有值。所以"按 trace 追踪一次执行"和"看耗时"这两个用法目前都做不到；`AgentExecutionLog` 也没有任何读端点。
 - **U6（Agent.type 无约束，低）**：字段是裸 `str`（`src/api/routers/agent.py:135-139`），与模型注释的三值（`src/database/models.py:220`）不一致；代码里也不见按 `type` 分派的逻辑，即 `react` / `plan_execute` 与 `function_call` 行为相同——需产品确认三种类型是否应实际生效。
-- **U7（默认值前后不一致，低）**：`rag_config.enable_rerank` 后端默认 True（`src/api/routers/assistant.py:24`）而前端默认 false（`frontend/src/views/Assistant.vue:302-311`）；`memory_config` 后端默认键 `enable` 与读取方 `enable_short_term` 不同名（`src/api/routers/assistant.py:22` vs `src/services/rag_service.py:91`）。
+- **U7（默认值前后不一致，低）**：`rag_config.enable_rerank` 后端默认 True（`src/api/routers/assistant.py:24`）而前端默认 false（`frontend/src/views/Applications.vue:38-52`）；`memory_config` 后端默认键 `enable` 与读取方 `enable_short_term` 不同名（`src/api/routers/assistant.py:22` vs `src/services/rag_service.py:91`）。
 - **U8（未核实）**：MCP 工具的可用性与实际行为未核实——需要外部 MCP 服务在线，本次只读源码，`network_calls=0`。`src/agent/mcp_client.py:149-200` 的 per-config 客户端缓存行为（同一 `tools_config` 复用连接）未实测。
 
 ## 5. 参考锚点清单
@@ -210,5 +211,5 @@ sequenceDiagram
 - `src/services/memory_service.py:18-76`（短期记忆 Redis / 长期记忆空实现）
 - `src/agent/mcp_client.py:149-200`（per-config MCP 客户端）
 - `src/database/models.py:169-264`（Assistant / AssistantVersion / Agent / AgentExecutionLog）
-- `frontend/src/views/Assistant.vue:55-94`、`:302-311`、`:481-560`（配置表单与版本操作）
-- `frontend/src/views/Agent.vue:375-428`（保存映射与删除）
+- `frontend/src/views/Applications.vue:99-130`、`:302-311`、`:481-560`（配置表单与版本操作）
+- `frontend/src/views/Applications.vue:99-200`（保存映射与删除）

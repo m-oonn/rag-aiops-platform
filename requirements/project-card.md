@@ -27,7 +27,7 @@
 | 用户类型 | 依据 |
 |---|---|
 | 知识库使用者（运维/研发/业务人员）：上传资料、提问、看带出处的答案 | `observed` `frontend/src/views/Chat.vue`、`KnowledgeBaseDetail.vue` |
-| 值班/运维工程师：提交故障现象、看诊断过程与报告 | `observed` `frontend/src/views/AIOps.vue`（48.8KB，全站最大页面） |
+| 值班/运维工程师：提交故障现象、看诊断过程与报告 | `observed` `frontend/src/views/Diagnosis.vue`（36.5KB）+ `frontend/src/components/DiagnosisWorkspace.vue`（67.0KB，全站最大组件） |
 | 知识库/助手的配置者：建库、配切分、配助手/Agent、生成 QA 对 | `observed` `assistant.py`/`agent.py` 路由全套 CRUD |
 | 审计员（`role in {admin, auditor}`）：可读原始证据引用 | `observed` `src/api/routers/aiops.py:190,198-205` |
 | 项目作者本人（本科毕设 + 真实验收迭代）：用真实付费模型跑诊断轮次并记账 | `observed` `AGENTS.md`、`docs/aiops-goal-handover-20261108.md` |
@@ -109,7 +109,7 @@
 ### 5.1 用户可见入口
 | 入口 | 地址/形态 | 依据 |
 |---|---|---|
-| Web 控制台 | Vue3 SPA，路由 `/login /dashboard /chat /knowledge-bases(/ :id) /evaluation /assistants /agents /aiops /monitor /queue-monitor` | `observed` `frontend/src/router/index.js:4-22` |
+| Web 控制台 | Vue3 SPA，路由 `/login /dashboard /chat /knowledge-bases(/ :id) /evaluation /assistants /agents /aiops /monitor /queue-monitor` | `observed` `frontend/src/router.js:36-116` |
 | HTTP API | `http://<host>:8200/api/v1/...`（`API_PREFIX=/api/v1`） | `observed` `src/main.py:288`、`src/settings.py:12` |
 | OpenAPI 文档 | FastAPI 自动 `/docs`（未关闭） | `observed` `src/main.py` 未设 `docs_url=None` |
 | Prometheus 指标 | `/metrics`（子应用挂载，`prometheus-fastapi-instrumentator` 可选） | `observed` `src/main.py` `_setup_prometheus()` |
@@ -131,7 +131,7 @@ src/embedding/         DashScope TextEmbedding 或 OpenAI 兼容 /embeddings
 src/llm/llm_client.py  OpenAI 兼容 + 主备回退 + 关思考链 + 模型白名单
 src/agent/aiops/       诊断图与全部能力（graph/planner/executor/replanner/investigation...）
 src/probe/             Windows 本机采集（collector/config/service/worker/protocol/evidence/storage）
-frontend/src/          Vue3 控制台（AIOps.vue 48.8KB 为最大页面）
+frontend/src/          Vue3 控制台（DiagnosisWorkspace.vue 67.0KB 为最大组件）
 mcp_servers/           16 个 MCP 服务/客户端实现（独立进程）
 ```
 
@@ -264,6 +264,6 @@ changes/current.md         ← 增量维护记录（原位追加，不建日期�
 1. `README.md` 与源码三处冲突：端口（8000 vs 8200）、"自动触发 Celery"（bm25 走进程内）、测试矩阵（98 集成/PostgreSQL vs 实际 SQLite）。
 2. `docs/api.md` 只覆盖 4 组路由，缺 aiops/agents/monitor/storage/health/upload —— 规格资料以源码为准，不以该文档为准。
 3. `RAG_MIN_SCORE`、`CHUNK_SIZE`、`TOP_K` 三个配置项在 `src/` 内无业务引用（死配置：实际值来自硬编码 1000/200 与请求参数），`LONG_TERM_MEMORY_COLLECTION` 同样无引用。
-4. `assistant.rag_config` 写入 DB 并透传，但 `RAGService` 从不读它 → 助手的 `top_k`/`enable_rerank` 配置实际无效。
+4. `assistant.rag_config` 写入 DB 并透传；`top_k` 与 `enable_rerank` 已于 2026-12-02 接进 `RAGService`（回退顺序「请求 > 助手 > 全局」，`ChatRequest.top_k` 默认值改为 `None`），同批的 `hybrid_weight` / `rerank_top_n` 仍无消费者。
 5. 环境在线状态（Milvus/RabbitMQ/Celery worker/Elasticsearch）本轮未联网核实，一律 `unresolved`。
 6. 全量测试口径冲突：README 写离线 137 / 集成 98；handover 文档写全量 `pytest tests -q` 为 2071 passed / 37 failed（37 为改动前既存失败）。本次未运行任何测试。
