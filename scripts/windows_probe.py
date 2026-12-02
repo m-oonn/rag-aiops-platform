@@ -23,6 +23,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+from src.probe.fingerprint import fingerprint_tree
 from src.probe.protocol import PROTOCOL_VERSION, RequestIdTracker, hello
 from src.probe.windows.collector import WindowsCollector
 from src.probe.windows.config import DEFAULT_CONFIG_DIR, ProbeConfigError, load_config
@@ -106,6 +107,12 @@ def _deploy_runtime(destination: Path) -> Path:
     (app / "src").mkdir(parents=True)
     (app / "src" / "__init__.py").touch()
     shutil.copytree(PROJECT_ROOT / "src" / "probe", app / "src" / "probe", ignore=shutil.ignore_patterns("__pycache__"))
+    expected, expected_files = fingerprint_tree(PROJECT_ROOT / "src" / "probe")
+    deployed, deployed_files = fingerprint_tree(app / "src" / "probe")
+    if (deployed, deployed_files) != (expected, expected_files):
+        raise RuntimeError(
+            f"deployed probe source does not match the checkout: "
+            f"{deployed}/{deployed_files} files != {expected}/{expected_files} files")
     (app / "scripts").mkdir()
     (app / "scripts" / "__init__.py").touch()
     shutil.copy2(Path(__file__), app / "scripts" / "windows_probe.py")

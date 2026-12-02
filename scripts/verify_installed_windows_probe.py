@@ -87,6 +87,14 @@ async def main():
         value = validate_tool_evidence(result, tool_name=name, target_id=cfg.target_id)
         if name == 'probe_inventory':
             assert value['payload']['probe_version'] == '1.0.1', 'installed Probe runtime is outdated'
+            # 版本号是常量，改了代码也不会变；指纹才证明跑的是当前仓库这份源码。
+            from src.probe.fingerprint import fingerprint_tree
+            expected, expected_files = fingerprint_tree(ROOT / 'src' / 'probe')
+            assert value['payload']['source_fingerprint'] == expected, (
+                'installed Probe source differs from the checkout: '
+                f"{value['payload'].get('source_fingerprint')} != {expected}")
+            assert value['payload']['source_file_count'] == expected_files, (
+                'installed Probe file count differs from the checkout')
         if name == 'probe_port_snapshot' and params.get('local_port') is not None:
             assert value['payload']['local_port'] == params['local_port']
             assert value['payload']['listening_only'] is params['listening_only']

@@ -24,6 +24,7 @@ from src.probe.protocol import (
     MAX_EVENT_ROWS, MAX_PORT_ROWS, MAX_PROCESS_ROWS, MAX_TEXT_BYTES, evidence, redact,
 )
 from .config import ProbeConfig, ProbeConfigError, allowed_text_path
+from ..fingerprint import source_file_count, source_fingerprint
 
 
 def _safe_dt(value: Any) -> str | None:
@@ -91,6 +92,9 @@ class WindowsCollector:
             "system": platform.system(),
             "release": platform.release(),
             "probe_version": self.collector_version,
+            # 版本号是常量，改了代码也不会变；指纹才证明「跑的是哪份源码」。
+            "source_fingerprint": source_fingerprint(),
+            "source_file_count": source_file_count(),
             "target_id": self.config.target_id,
             "configured_services": {name: {"kind": cfg.kind,
                 "service_name": cfg.service_name if cfg.kind == 'windows_service' else None,
