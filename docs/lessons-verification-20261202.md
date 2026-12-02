@@ -10,10 +10,13 @@
 
 | 判定 | 条数 | 编号 |
 |---|---|---|
-| 真落地（代码里有对应实现，且有测试） | 2 | 4、10 |
-| 部分落地（改了其中一处，同类问题还在） | 3 | 1、2、6 |
-| 没落地（只在文档里说过） | 5 | 3、5、7、8、9 |
+| 真落地（代码里有对应实现，且有测试） | 3 | 4、10、**7** |
+| 部分落地（改了其中一处，同类问题还在） | 3 | 1、2、**6** |
+| 没落地（只在文档里说过） | 4 | 3、5、8、9 |
 | 核对中新发现 | 1 | 降级后永不恢复 |
+
+> 6 与 7 在核对后当天就修了（提交 `5c647dd`）：7 收敛为引擎唯一函数，6 让免费预检
+> 真正校验付费入口。两条的具体改法与实测见各自小节末尾的「已修」段。
 
 「同类问题一并解决」这条要求，实际达成率是 2/10。
 
@@ -102,7 +105,7 @@
   下一次谁再改，很容易改到错的文件上。
 - 判定：这条经验是我在升级时**亲身踩到**才写下的，写完却没把它做成机制。
 
-### 6. 校验闸门串行暴露，就该提供一次性预检 —— **部分落地，且有漏洞**
+### 6. 校验闸门串行暴露，就该提供一次性预检 —— **部分落地，漏洞已补**
 
 - 有的部分：确实有两个免费预检，`model_calls: 0`：
   - `--scenario-preflight`（8 轮场景重置 + 真实探针窗口）
@@ -118,8 +121,17 @@
 - 后果：预检说「全绿」，真正付费跑的时候才在账本、授权、smoke review 上逐道失败——
   **这正是这条经验要消灭的「把人变成试错机器」，而预检本身没消灭它。**
 - 判定：预检存在，但没覆盖最容易出错的那几道门。
+- **已修（`5c647dd`）**：`preflight_four_group_scenarios` 增加 `previous_cost` /
+  `budget_limit_cny` / `run_budget_cny` / `resume_timeout_authorization` / `selected_order`
+  五个参数。给了 `--previous-cost` 就按付费口径 `read_cost_ledger(for_resume=True, ...)` 读它
+  （含授权与「剩余额度 ≥ 槽位数 × 每场上限」），给了 `--smoke-review` 就在 argparse 阶段校验
+  文件存在且 `smoke_passed is True`。实测：
+  - 坏账本 `runtime/does-not-exist-xyz.json` → `ok: false` + `FileNotFoundError` 堆栈（exit 1）
+  - 正常输入 → `ok: true`、`rounds: 8`、`evidence_count: 32`、`model_calls: 0`
+  - 新增三条用例：缺失 smoke review 在 argparse 阶段被拒、缺失账本在 preflight 内被拒、
+    额度不足抛 `insufficient cumulative allowance`
 
-### 7. 同一个判定写两处必然漂移 —— **没落地（而且刚刚又漂了一次）**
+### 7. 同一个判定写两处必然漂移 —— **已修（当天收敛）**
 
 矛盾判定的三份实现：
 
@@ -133,6 +145,18 @@
 - 这已经不是假设：**上一轮我就因为同类问题（保护资格少了 `condition_binding == 'bound'`）误报过一次机制失败**，
   修法是给审计侧补上那一行——也就是把第三份又改了一遍，而不是让两份共用一份。
 - 判定：经验写对了，改法是错的（打补丁而非收敛）。
+- **已修（`5c647dd`）**：在 `src/agent/aiops/strategies/investigation.py` 收敛出三个函数——
+  `observations_support(observations, expected)`、`candidate_contradicted(candidate, records)`、
+  `fresh_contradiction(candidate, records)`（返回「本步是否有新反证」+ 观测列表）。
+  引擎里原先手写比对的五处（候选关系两处、改向判定、保存检查延续、恢复路径、保存候选回退）
+  全部改为调用它们；`scripts/mechanism_behavior.py` 里 protected 谓词的 `contradicted`、
+  矛盾机会的 `contradiction` 也改为调用引擎函数，并删掉了该文件自带的 `_contradicted`。
+  验收用的是「换掉引擎函数，审计结论必须跟着变」：
+  - `test_protection_opportunity_is_judged_by_the_engine_function`：把
+    `candidate_contradicted` 打桩成恒真，保护机会从 1 变成 0
+  - `test_contradiction_opportunity_is_judged_by_the_engine_function`：把
+    `fresh_contradiction` 打桩成恒假，矛盾机会从 1 变成 0
+  这两条用例的作用不是「测一次」，而是**再有人手抄一份，它会红**。
 
 ### 8. 「展示给用户」和「喂给模型」是两条路 —— **没落地（我当时选了承认）**
 
