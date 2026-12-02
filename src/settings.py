@@ -285,6 +285,14 @@ class Settings(BaseSettings):
     OPS_WATCH_PROBE_CONFIG: str = ""
     OPS_WATCH_PROBE_CHECKS: str = "{}"
 
+    # —— 存量文档超时回收（见 src/services/document_watchdog.py）——
+    # 派发前的 Worker 探活只挡住新上传；已经卡在队列里、或 Worker 处理途中被杀掉的
+    # 文档会永久停在 status=0/1。这里按 updated_at 判龄，超时后重新派发一次。
+    DOCUMENT_WATCHDOG_ENABLED: bool = True
+    DOCUMENT_STALE_AFTER_SECONDS: int = 900  # 15 分钟没有状态变化即视为卡住
+    DOCUMENT_WATCHDOG_INTERVAL_SECONDS: int = 300
+    DOCUMENT_WATCHDOG_BATCH: int = 20  # 每轮最多回收条数，避免一次灌爆队列
+
     # —— RAG 知识源采集(connectors,见 docs/MCP生产化改造方案.md §5)——
     # MinIO 知识源: 扫描该桶内 .md/.txt 文档注入知识库(与文档备份桶 rag-documents 可不同)
     MINIO_SOURCE_BUCKET: str = "rag-documents"

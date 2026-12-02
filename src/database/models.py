@@ -58,6 +58,10 @@ class KnowledgeDocument(Base):
     # 采集器来源标识(如 "minio://bucket/object")：RAG 知识源接入的增量同步依据
     source_url = Column(String, nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    # 状态变化时间：超时回收要靠它区分「还在处理」和「卡住了」。
+    # 只看 created_at 的话，一个正常处理了 20 分钟的大文档会被误判成卡住。
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(),
+                        onupdate=func.now())
 
     knowledge_base = relationship("KnowledgeBase", back_populates="documents")
     chunks = relationship("DocumentChunk", back_populates="document", cascade="all, delete-orphan")

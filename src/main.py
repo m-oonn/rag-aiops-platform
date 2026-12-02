@@ -146,6 +146,32 @@ def _migrate_schema() -> None:
                         logger.warning(f"[schema-migrate] ALTER {table.name}.{col.name} 失败: {e}")
 
 
+async def _run_document_watchdog() -> None:
+    """后台循环：把卡在待处理/处理中的存量文档重新派发。
+
+    派发前的 Worker 探活（`_worker_online`）只挡住新上传；已经入队但没人消费、
+    或 Worker 处理途中被杀掉的那批会永久停在 status=0/1。这里按 `updated_at`
+    判龄回收，默认 15 分钟没有状态变化即视为卡住，每 5 分钟扫一轮。
+    """
+    from src.services.document_watchdog import sweep_once
+
+    interval = max(30, settings.DOCUMENT_WATCHDOG_INTERVAL_SECONDS)
+    # 先等一个间隔再扫第一轮。启动瞬间扫会和新上传抢同一个 Worker，也会让
+    # 短生命周期的进程（测试里的 TestClient、一次性脚本）在退出前就开始派发
+    # 真实文档处理，污染同进程里的其它工作。
+    await asyncio.sleep(interval)
+    while True:
+        try:
+            result = await asyncio.to_thread(sweep_once)
+            if result.get('count'):
+                logger.warning("[doc-watchdog] 本轮回收 %s 条存量文档", result['count'])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # 循环不能因为一轮失败就退出
+            logger.warning("[doc-watchdog] 本轮异常: %s", exc)
+        await asyncio.sleep(interval)
+
+
 def _setup_prometheus(app: FastAPI) -> None:
     """接入 Prometheus 指标采集 + 暴露 /metrics 端点。
 
@@ -187,16 +213,20 @@ def create_app() -> FastAPI:
         if settings.OPS_WATCH_ENABLED:
             from src.agent.aiops.continuous_monitor import run_continuous_watch
             watch_task = asyncio.create_task(run_continuous_watch(), name="ops-watch")
+        dog_task = None
+        if settings.DOCUMENT_WATCHDOG_ENABLED:
+            dog_task = asyncio.create_task(_run_document_watchdog(), name="doc-watchdog")
         try:
             yield
         finally:
             try:
-                if watch_task:
-                    watch_task.cancel()
-                    try:
-                        await watch_task
-                    except asyncio.CancelledError:
-                        pass
+                for task in (watch_task, dog_task):
+                    if task:
+                        task.cancel()
+                        try:
+                            await task
+                        except asyncio.CancelledError:
+                            pass
             finally:
                 try:
                     await aiops.shutdown_diagnoses()
