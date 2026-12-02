@@ -417,3 +417,64 @@ def test_derived_check_cannot_pass_audit_without_its_own_execution():
         execution_records=inv.execution_checks(values))['behavior']
     assert behavior['status'] == 'failed'
     assert behavior['executed_changes']['protection'] == 0
+
+
+def _unbound_trace():
+    """一个没有有限条件的因果候选：condition_binding=not_applicable，但自带可执行检查。"""
+    from scripts.mechanism_behavior import behavior_snapshot
+    config = {'hypothesis_protection': True, 'contradiction_trigger': False,
+        'protection_steps': 2, 'derived_protection_check': True}
+    state = {'input': 'entry unavailable', 'past_steps': [('initial', 'unknown')], 'raw_evidence': [],
+        'investigation_config': config,
+        'investigation_tools': [{'name': 'probe_dependency_probe'}, {'name': 'probe_service_status'}]}
+    primary = inv.ObservationCondition(operation='dependency_probe', object_name='db',
+        field='tcp', expected='failed')
+    first = inv.InvestigationDecision(hypothesis='dependency_probe/db: tcp == "failed"',
+        hypothesis_condition=primary, next_check='核查下游连接', next_tools=['probe_dependency_probe'],
+        discriminating_question='下游是否不可达', expected_observation='TCP 成功会反驳连通失败预期',
+        next_arguments={'probe_dependency_probe': {'dependency': 'db'}},
+        alternatives=[inv.Alternative(explanation='入口服务可能未启动', status='unresolved',
+            claim_type='causal_explanation', condition=None,
+            check=inv.CandidateCheck(next_check='核验入口服务状态', next_tools=['probe_service_status'],
+                discriminating_question='入口服务是否停止', expected_observation='服务缺失'))])
+    state.update(inv.decide_from_evidence(state, first, inv.evidence_index(state)))
+    snapshots = [behavior_snapshot(state, datetime.now(timezone.utc).isoformat())]
+    leading = state['investigation_memory']['hypothesis_tracking']['leading_id']
+    state['past_steps'].append(('intermediate', 'unknown'))
+    second = inv.InvestigationDecision(hypothesis=first.hypothesis, hypothesis_id=leading,
+        hypothesis_condition=primary, next_check='', alternatives=[])
+    state.update(inv.decide_from_evidence(state, second, inv.evidence_index(state)))
+    snapshots.append(behavior_snapshot(state, datetime.now(timezone.utc).isoformat()))
+    plan = state['plan'][0] if state['plan'] else ''
+    executed = ['initial', 'intermediate', plan]
+    state['raw_evidence'].append((plan, json.dumps({'data_source': 'tool_execution',
+        'tool': 'probe_dependency_probe', 'arguments': {'dependency': 'db'}, 'status': 'success'})))
+    values = {**state, 'diagnosis': {'mechanism_config': config,
+        'mechanisms': state['investigation_memory']['hypothesis_tracking']}}
+    return config, values, snapshots, executed
+
+
+def test_unbound_candidate_is_not_counted_as_a_missed_protection():
+    """2026-12-02 现场：G10 场次把一个 condition_binding=not_applicable 的候选算成「应保护」，
+    而引擎要求 bound 才保护，于是误报「符合保护条件的候选未保留」。审计必须与引擎同口径。"""
+    config, values, snapshots, executed = _unbound_trace()
+    candidate = next(item for item in snapshots[-1]['tracking']['candidates']
+                     if item.get('condition_binding') == 'not_applicable')
+    assert candidate.get('check'), '该候选必须自带可执行检查，否则测不到绑定这一条'
+    assert candidate.get('status') == 'dropped'
+    behavior = audit_mechanisms(config, values, snapshots, executed_steps=executed,
+        execution_records=inv.execution_checks(values))['behavior']
+    assert '符合保护条件的候选未保留' not in behavior.get('issues', [])
+    assert behavior['opportunities']['protection'] == 0
+
+
+def test_all_rejected_attempts_are_not_a_trace_mismatch():
+    """2026-12-02 现场：模型提议在结构化解析阶段被 schema 拒掉时，引擎沿用已保存检查，
+    此时不存在可比对的「守卫后计划」，不应记成留痕不一致。"""
+    config, values, snapshots, executed = derived_trace(True)
+    snapshots[-1]['behavior_context']['decision_trace'] = {'version': 1, 'attempts': [
+        {'purpose': 'initial', 'status': 'failed', 'outputs': [],
+         'error_type': 'ValidationError', 'parsed_proposal': None}]}
+    behavior = audit_mechanisms(config, values, snapshots, executed_steps=executed,
+        execution_records=inv.execution_checks(values))['behavior']
+    assert '策略提议或守卫后计划与决策留痕不一致' not in behavior.get('issues', [])

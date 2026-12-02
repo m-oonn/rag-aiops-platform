@@ -83,7 +83,12 @@ def _decision_trace_issues(trace, suggestion, row):
     # proposal; the failed request remains separately represented in the trace.
     accepted = [attempt for attempt in attempts if attempt.get('parsed_proposal') is not None
                 and attempt.get('guard_result') is not None]
-    last = accepted[-1] if accepted else attempts[-1]
+    if not accepted:
+        # 本轮所有提议都在结构化解析阶段被拒，模型没有产出任何可执行决策，
+        # 引擎随后用的是保存的既有检查。此时不存在"留痕与决策不一致"可比对，
+        # 该失败已由 attempt 自身记录，不再重复计为审计缺陷。
+        return issues
+    last = accepted[-1]
     if last.get('parsed_proposal') != suggestion or (last.get('guard_result') or {}).get('plan') != row['plan']:
         issues.append('策略提议或守卫后计划与决策留痕不一致')
     return issues
@@ -349,6 +354,11 @@ def _audit_behavior(snapshots, executed_steps, execution_records):
             if ((ident not in emitted or ident in rejected)
                     and step - candidate['birth_step'] < config['protection_steps']
                     and candidate['status'] not in {'excluded', 'unavailable', 'dropped'}
+                    # 与引擎 src/agent/aiops/strategies/investigation.py:2336-2339 保持一致：
+                    # 保护资格要求预期已绑定（condition_binding == 'bound'）。缺这一条会把
+                    # not_applicable/unverified 的候选也算成「应保护」，从而误报引擎漏保。
+                    # 旧记录没有该字段时按引擎当时的判定口径（无该要求）处理。
+                    and candidate.get('condition_binding', 'bound') == 'bound'
                     and not contradicted and inv._candidate_check(candidate, state, records)):
                 protected.append(ident)
         leader = saved.get(previous.get('leading_id'))
