@@ -146,7 +146,7 @@ async def _check_http(name: str, url: str, timeout: float = 3,
 - `_check_probe` 的 `< 500` 语义与新的 `_check_http` 一致（probe 有独立 `/health` 且返回 200），
   保持原样，不再单独改。
 
-### 3. 降级是分叉，不是开关 —— **已修（`a6096e0`）**
+### 3. 降级是分叉，不是开关 —— **部分落地（分叉已收敛，双写仍在，`a6096e0`）**
 
 `src/database/vector_db.py` 的实际行为：
 
@@ -174,6 +174,9 @@ async def _check_http(name: str, url: str, timeout: float = 3,
     `test_failed_reconnect_keeps_serving_from_the_local_store`（重连失败继续降级、重新排期）。
   - 仍然保留的：`insert` 依旧无条件双写本地。分叉不再是「永久」，但本地库会随 Milvus
     可用时长一起增长；这条只做到「恢复后能收敛」，没做到「不需要双写」。
+  - 为什么没改成「只在降级时写本地」：Milvus 写入失败时同样需要本地兜底，而失败是
+    逐次发生的，不是进程级开关；要判断「这一次写成功了吗」就得把双写拆成两段事务，
+    代价大于收益。所以这一条保持部分落地，写进文档而不是硬改成对称同步。
 
 ### 4. 字段被下游覆盖，过滤就得往后放 —— **真落地**
 
