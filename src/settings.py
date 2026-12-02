@@ -95,6 +95,9 @@ class Settings(BaseSettings):
     MILVUS_PORT: int = 19530
     MILVUS_COLLECTION_NAME: str = "rag_documents_v2"
     MILVUS_DIMENSION: int = 1024  # 2026-10-10: 随 EMBEDDING_MODEL 切 qwen3.7-text-embedding(1024维)
+    # 2026-12-02: 降级后重连。原实现只在 __init__ 判一次，Milvus 启动慢/重启一次就
+    # 整个进程生命周期走本地库，且本地库只写不读、与 Milvus 永久分叉。
+    MILVUS_RECONNECT_SECONDS: float = 30.0  # 0 = 不重连
 
     REDIS_URL: str = "redis://localhost:6379/0"
     RABBITMQ_HOST: str = "localhost"

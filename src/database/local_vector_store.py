@@ -225,6 +225,24 @@ class LocalVectorStore:
                 for entry in self._store
             ]
 
+    def snapshot(self) -> List[Dict[str, Any]]:
+        """返回全部记录的副本（含 embedding），供 Milvus 恢复后补齐使用。
+
+        与 get_all_chunks 的区别是带上了向量：补齐要写回 Milvus，而向量不在
+        metadata 里。返回副本，避免调用方在锁外读到正在变更的内部列表。
+        """
+        self._reload_if_changed()
+        with self._store_lock:
+            return [
+                {
+                    "id": entry["id"],
+                    "embedding": entry["embedding"].copy(),
+                    "text": entry["text"],
+                    "metadata": dict(entry["metadata"] or {}),
+                }
+                for entry in self._store
+            ]
+
     @property
     def size(self) -> int:
         self._reload_if_changed()

@@ -1,3 +1,4 @@
+import time
 from typing import List, Dict, Any, Optional
 from src.settings import settings
 from src.utils.logger import logger
@@ -34,6 +35,7 @@ class MilvusClient:
         self.collection = None
         self._available = False
         self.has_kb_id = False
+        self._next_attempt: float | None = None  # None = 不重连；否则是允许重连的 monotonic 时刻
         self._local_store = LocalVectorStore()  # 本地内存降级存储
         try:
             self._connect()
@@ -45,6 +47,81 @@ class MilvusClient:
                 f"Milvus 不可用({self.host}:{self.port}),"
                 " 向量检索将降级到本地内存存储"
             )
+            self._schedule_reconnect()
+
+    # ── 降级与恢复 ────────────────────────────────────
+    def _schedule_reconnect(self) -> None:
+        """安排下一次重连时刻。间隔为 0 表示不重连（测试与离线环境用）。"""
+        interval = float(getattr(settings, "MILVUS_RECONNECT_SECONDS", 0) or 0)
+        self._next_attempt = time.monotonic() + interval if interval > 0 else None
+
+    def _ensure_available(self) -> bool:
+        """降级状态下按间隔重试连接；成功则切回 Milvus 并补齐本地增量。
+
+        降级期间的写入会同时进本地库（insert 始终双写），所以恢复时必须把本地
+        独有的记录补进 Milvus，否则「写入降级、检索恢复」会丢数据。
+        """
+        if self._available:
+            return True
+        if self._next_attempt is None or time.monotonic() < self._next_attempt:
+            return False
+        try:
+            self._connect()
+            self._init_collection()
+        except Exception:
+            self._schedule_reconnect()
+            return False
+        self._available = True
+        logger.info(f"Milvus 已恢复 {self.host}:{self.port}，开始补齐降级期间写入")
+        try:
+            self._backfill_from_local()
+        except Exception:
+            logger.exception("Milvus 恢复后补齐本地增量失败（检索已切回 Milvus）")
+        return True
+
+    def _backfill_from_local(self) -> int:
+        """把本地库里 Milvus 没有的记录补写进去。返回补写条数。
+
+        降级期间 insert 是双写的，所以本地库是「Milvus 里已有 + 降级期新增」的
+        超集；这里按 id 过滤掉 Milvus 里已存在的，避免重复写入。
+        """
+        entries = self._local_store.snapshot()
+        if not entries:
+            return 0
+        existing = self._existing_ids()
+        records = [VectorRecord(id=entry["id"], values=list(entry["embedding"]),
+                                metadata=dict(entry["metadata"]))
+                   for entry in entries
+                   if entry["id"] not in existing and len(entry["embedding"])]
+        if not records:
+            return 0
+        self._write_milvus(records)
+        logger.info(f"Milvus 恢复后补齐 {len(records)} 条降级期写入")
+        return len(records)
+
+    def _existing_ids(self) -> set:
+        """Milvus 里已存在的记录 id（用于补齐时去重）。查询失败按空集处理。"""
+        try:
+            rows = self.collection.query(expr="id != ''", output_fields=["id"],
+                                         limit=16384)
+        except Exception:
+            logger.warning("Milvus 已有 id 查询失败，补齐可能重复写入")
+            return set()
+        return {row.get("id") for row in rows if row.get("id")}
+
+    def _write_milvus(self, records: List[VectorRecord], flush: bool = False) -> bool:
+        """只写 Milvus，不碰本地库。insert 与补齐共用这一处写入逻辑。"""
+        ids = [r.id for r in records]
+        embeddings = [r.values for r in records]
+        texts = [r.metadata.get("text", "") for r in records]
+        metadatas = [r.metadata for r in records]
+        data = [ids, embeddings, texts, metadatas]
+        if self.has_kb_id:
+            data.append([int(r.metadata.get("kb_id", 0)) for r in records])
+        self.collection.insert(data)
+        if flush:
+            self.collection.flush()
+        return True
 
     # ── 连接 ──────────────────────────────────────────
     def _connect(self) -> None:
@@ -127,21 +204,12 @@ class MilvusClient:
         # 始终写入本地存储作为降级备份（Milvus 重启后数据仍在本地）
         self._local_store.insert(records)
 
-        if not self._available:
+        if not self._ensure_available():
             return False
 
         try:
-            ids = [r.id for r in records]
-            embeddings = [r.values for r in records]
-            texts = [r.metadata.get("text", "") for r in records]
-            metadatas = [r.metadata for r in records]
-            data = [ids, embeddings, texts, metadatas]
-            if self.has_kb_id:
-                kb_ids = [int(r.metadata.get("kb_id", 0)) for r in records]
-                data.append(kb_ids)
-            self.collection.insert(data)
+            self._write_milvus(records, flush=flush)
             if flush:
-                self.collection.flush()
                 logger.info(f"Milvus 插入 {len(records)} 条（已 flush）")
             else:
                 logger.debug(f"Milvus 插入 {len(records)} 条（未 flush, 收尾统一持久化）")
@@ -152,7 +220,7 @@ class MilvusClient:
 
     def flush_now(self) -> bool:
         """显式持久化: 封存当前增量段(批量灌库收尾调用一次即可)。"""
-        if not self._available:
+        if not self._ensure_available():
             return False
         try:
             self.collection.flush()
@@ -169,7 +237,7 @@ class MilvusClient:
         top_k: int = 10,
         expr: Optional[str] = None,
     ) -> List[SearchResult]:
-        if not self._available:
+        if not self._ensure_available():
             # Milvus 不可用，降级到本地内存存储
             return self._local_store.search(vector, top_k=top_k, expr=expr)
 
@@ -208,7 +276,7 @@ class MilvusClient:
         # 始终清理本地存储
         self._local_store.delete_by_kb_id(kb_id)
 
-        if not self._available or not self.has_kb_id:
+        if not self._ensure_available() or not self.has_kb_id:
             return
         try:
             expr = f"kb_id == {int(kb_id)}"
