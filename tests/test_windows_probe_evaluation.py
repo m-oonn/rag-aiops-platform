@@ -377,6 +377,30 @@ def test_round_scoped_authorization_covers_each_child_until_its_cap(tmp_path):
             output=third, run_limit_cny=5)
 
 
+def test_the_last_slot_does_not_count_its_own_use_record(tmp_path):
+    """第 max_runs 个槽会看到自己刚写的使用记录，不能因此把自己判成超额。
+
+    真实四组（max_runs=4）跑到第 4 个槽时，前 3 个槽已经各写了一份
+    ``timeout-authorization-use.json``，本槽启动时也会先写自己的那份；
+    如果 glob 把当前槽自己算进已用次数，就会 4 < 4 为假而误拒。
+    """
+    previous, round_dir, authorization = _round_authorization(tmp_path, max_runs=4)
+    children = []
+    for index in range(4):
+        child = round_dir / f'model-{index}'
+        child.mkdir()
+        (child / 'timeout-authorization-use.json').write_text('{}', encoding='utf-8')
+        children.append(child)
+        read_cost_ledger(previous, for_resume=True, timeout_authorization=authorization,
+            output=child, run_limit_cny=5)
+    fifth = round_dir / 'model-4'
+    fifth.mkdir()
+    (fifth / 'timeout-authorization-use.json').write_text('{}', encoding='utf-8')
+    with pytest.raises(ValueError, match='does not match ledger, output or budget'):
+        read_cost_ledger(previous, for_resume=True, timeout_authorization=authorization,
+            output=fifth, run_limit_cny=5)
+
+
 def test_child_directory_needs_an_explicit_round_scope(tmp_path):
     previous, round_dir, authorization = _round_authorization(tmp_path)
     value = json.loads(authorization.read_text(encoding='utf-8'))

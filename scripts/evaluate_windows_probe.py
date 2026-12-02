@@ -348,8 +348,11 @@ def _authorization_covers_output(value, output):
     cap = value.get("max_runs")
     if type(cap) is not int or not 1 <= cap <= 16:
         return False
-    used = len(list(authorized.glob("*/timeout-authorization-use.json")))
-    return used < cap
+    # 每个子进程都会在自己的目录里写一份使用记录，当前这个也算在 glob 里；
+    # 只统计「别的槽」，否则第 max_runs 个槽会把自己数进去而被拒。
+    used = [path for path in authorized.glob("*/timeout-authorization-use.json")
+            if path.parent != target]
+    return len(used) < cap
 
 
 def _history_prefix_matches(value, ledger):
