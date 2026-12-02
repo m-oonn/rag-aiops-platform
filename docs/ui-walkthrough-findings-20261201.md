@@ -360,7 +360,7 @@ docker 引擎已启动、演示栈 7 个服务在线的本机上完成，用 pla
 - 只用了普通用户 `acpverify`（`role=user`），所以**管理员专属页面与接口未验证**
   （`/users`、`/api/v1/monitor/watch/*`）。这是设计上的正确拦截，不算缺陷。
 - 评测只跑了一次 10 样本任务，**样本量不足以下「评测质量稳定」的结论**。
-- 诊断跑了 3 次真实场（86 秒 / 68 秒 / 101 秒），**没有做多场稳定性统计**；
+- 诊断跑了 4 次真实场（86 秒 / 68 秒 / 101 秒 / 重启后 1 场），**没有做多场稳定性统计**；
   P1 的「改造前 5.0 秒、改造后 0.55 秒」是同一天同机两次真实诊断的观测值，不是分布。
 - 四组对照实验仍未启动：需要用户对「历史 ReadTimeout 例外」与「新一轮 smoke review」
   书面授权，属付费前置门。
@@ -377,6 +377,28 @@ docker 引擎已启动、演示栈 7 个服务在线的本机上完成，用 pla
   本轮的 5 秒修复是**在旧版上手工打补丁**验证的，原文件备份在
   `app/src/probe/windows/collector.py.orig-acp`。要在本机拿到与仓库一致的完整能力，
   需要以管理员身份跑一次 `python scripts/windows_probe.py upgrade`，本轮未做。
+
+### 重启后的独立复验（2026-12-02 08:45 起）
+
+主机在 2026-12-02 07:31 重启，以下结论是在**新的进程、新的 Docker 会话**上重新取证的，
+不是沿用重启前的记录：
+
+| 项 | 复验方式 | 结果 |
+| --- | --- | --- |
+| P1/P2 | 直连 MCP 网关压测 + 第 4 场真实诊断 | `probe_process_snapshot` memory 393.8/357.8/417.5 ms（原 4889）、cpu 1698/1665/1682 ms、`probe_inventory` 5.6–69.9 ms、`probe_port_snapshot` 6.6–7.9 ms；真实诊断链路里 `probe_process_snapshot` 483.67 ms、`probe_resource_snapshot` 179.51 ms、`probe_service_status` 57.43 ms、`probe_port_snapshot` 51.9–63.8 ms、`probe_event_log` 69.39 ms |
+| F3 | `GET /api/v1/health/dependencies` | `overall="degraded"`，`milvus={"status":"degraded","error":"collection 处于 loading 且无法加载；检索已降级到本地向量库"}`，其余 8 项 ok —— 假绿消除 |
+| F4 | `/agents` 试运行弹窗真实运行 | 结尾显示「该智能体还没有配置任何工具，本次只用模型自身知识作答。」，页面无 `tools_unavailable` |
+| F5 | 带 token 直打 4 组集合路由 | `assistants`/`agents`/`knowledge-bases`/`evaluations/tasks` 带与不带斜杠均 200 |
+| F6 | `launch_demo.py status --all` | 打印「检测到 Docker 引擎，但当前进程无权访问它的命名管道」，不再说「引擎未运行」 |
+| U2 | `/platform` | `API 正常 / 依赖 部分不可用`，无「未知」也无「正在加载」残留 |
+| U3 | 空账号 `acpempty` + 有库账号搜索无结果 | 两种空态分别显示「还没有知识库」与「没有匹配的知识库 + 清除搜索」 |
+| U6 | 错口令登录 | 页面红字「用户名或密码不正确」，无英文原文 |
+| F2 | `/aiops` | 终端 checkbox `disabled=true`，提示「受控终端未启用（TERMCP_ENABLED=false）」 |
+| U1 | 第 4 场诊断报告 | 两条建议分别以「针对本机端口 8370」「针对本机端口 8369」开头 |
+
+仍未复验：U4（`/chat` 气泡署名）本轮未重跑，沿用 12-01 的 `ui-22-chat-fixed.png` 与
+`tests/test_ui_state_copy.py` 的静态断言。
+
 
 
 

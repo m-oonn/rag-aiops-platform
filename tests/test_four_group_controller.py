@@ -44,7 +44,7 @@ async def test_four_group_order_fixed_environment_isolation_and_failure(environm
             raise ValueError('reset verification failed')
         if mutation == 'recovery_failure' and len(calls) == expected_runs:
             raise RuntimeError('recovery failed')
-    async def run(directory, case, launch, previous, *, knowledge_url, mechanism_group, budget_limit_cny, run_budget_cny, observation_not_before, symptom_profile):
+    async def run(directory, case, launch, previous, *, knowledge_url, mechanism_group, budget_limit_cny, run_budget_cny, observation_not_before, symptom_profile, resume_timeout_authorization=None):
         assert directory == out and knowledge_url == 'http://127.0.0.1:9200/mcp'
         assert budget_limit_cny == 5 and run_budget_cny == 0.1
         expected_profile = ('candidate-opportunity'
@@ -134,7 +134,8 @@ async def test_selected_slots_preflight_only_selected_equal_caps(environment, mo
         resets.append(case)
 
     async def run(directory, case, launch, previous, *, knowledge_url, mechanism_group,
-            budget_limit_cny, run_budget_cny, observation_not_before, symptom_profile):
+            budget_limit_cny, run_budget_cny, observation_not_before, symptom_profile,
+            resume_timeout_authorization=None):
         calls.append((case, mechanism_group))
         child = out / f'child-{len(calls)}'
         child.mkdir()
