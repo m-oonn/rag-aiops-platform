@@ -10,19 +10,19 @@
 
 | 判定 | 条数 | 编号 |
 |---|---|---|
-| 真落地（代码里有对应实现，且有测试） | 4 | 4、10、7、9 |
-| 部分落地（改了其中一处，同类问题还在） | 3 | 1、2、3 |
-| 没落地（只在文档里说过） | 2 | 5、8 |
+| 真落地（代码里有对应实现，且有测试） | 7 | 4、10、7、9、5、8、2 |
+| 部分落地（改了其中一处，同类问题还在） | 2 | 1、3 |
+| 没落地（只在文档里说过） | 0 | — |
 | 核对中新发现 | 1 | 降级后永不恢复（**已修**） |
 
-> 核对当天修了 5 条：7 与 6 在 `5c647dd`（矛盾判定收敛为引擎唯一函数、免费预检真正
+> 核对当天修了 8 条：7 与 6 在 `5c647dd`（矛盾判定收敛为引擎唯一函数、免费预检真正
 > 校验付费入口），3 与 9 与「降级后永不恢复」在 `a6096e0`（降级后重连并补齐本地增量、
-> 日志按进程分片）。每条的具体改法与实测见各自小节末尾的「已修」段。
->
-> 仍没落地的两条：5（部署物没有源码指纹）与 8（多跳上下文仍含被过滤片段）。
+> 日志按进程分片），8 在 `6543de9`（多跳上下文只喂达标片段），5 在 `d6ff4f7`
+> （部署物用源码指纹自证），2 在 `0e8a1c4`（健康检查区分「服务在但报错」与「连上就行」）。
+> 每条的具体改法与实测见各自小节末尾的「已修」段。
 
-核对时的达成率是 2/10（4 号与 10 号）；当天补修 5 条后是 4/10（4、10、7、9），
-另有 3 条部分落地（1、2、3），2 条仍未做（5、8）。
+核对时的达成率是 2/10（4 号与 10 号）；当天补修 8 条后是 7/10（4、10、7、9、5、8、2），
+另有 2 条部分落地（1、3），没有仍然完全没做的。
 
 需要说明的是，这 10 条里有的本来就不该在「修 bug」时一起做（比如 9 的日志分片是独立改动），
 所以更准确的说法不是「10 条里只做了 2 条」，而是：
@@ -49,7 +49,7 @@
   `celery_app.py:20` 的 `task_time_limit=600` 是「执行超时」，不是「无人消费超时」。
 - 判定：新问题挡住了，老问题（已经卡住的那批）仍然只能人工点重试。
 
-### 2. 健康检查要测能力，不测连接 —— **部分落地**
+### 2. 健康检查要测能力，不测连接 —— **已修（`0e8a1c4`）**
 
 - 有的部分：`src/api/routers/health.py` 的 `_check_milvus()` 改成按能力判——
   `utility.has_collection` → `utility.load_state` → 加载失败就返回 `degraded` 并说明「检索已降级到本地向量库」。
@@ -68,10 +68,60 @@
   其中 `_check_http` 的注释直接写着「任何 HTTP 响应都算可达，不要求 200」——这是**有意为之**，
   因为 MCP 服务对 `/health` 可能返回 404。但同一个函数也被用来检查 `monitor`/`cls`/`rag`/`change`
   这些本该返回 200 的服务，于是「服务返回 503」和「服务正常」在健康检查里无法区分。
-- 判定：经验本身是对的，但只应用在 Milvus 一处；另外三项仍是「连上就行」，
+- 判定（核对时）：经验本身是对的，但只应用在 Milvus 一处；另外三项仍是「连上就行」，
   其中 `_check_http` 的宽松判定是设计取舍带来的副作用，不是疏忽。
 
-### 3. 降级是分叉，不是开关 —— **没落地**
+#### 已修（2026-12-02）
+
+先量了一遍真实返回，确认「404 是正常的」这个前提对谁成立：
+
+| 服务 | `/health` 实际返回 | 说明 |
+|---|---|---|
+| `mcp_monitor`（8104） | 404 | 只在 `/mcp` 上接 JSON-RPC，`initialize` 200 |
+| `mcp_cls`（8103） | 404 | 同上 |
+| `knowledge`（8105） | 404 | 同上 |
+| `mcp_change`（8106） | 404 | 同上 |
+| probe 网关（18767） | 200 | 有自己的 `/health` |
+
+所以问题不在「404 该不该算可达」（该算），而在**同一个函数既判 MCP 服务又判业务服务**，
+无法表达「服务在、但它在报错」。改法是把两种语义拆开：
+
+```python
+async def _check_http(name: str, url: str, timeout: float = 3,
+                      healthy_below: int = 500) -> dict:
+    ...
+    if resp.status < healthy_below:
+        return {"status": "ok", "error": None, "detail": f"HTTP {resp.status}"}
+    return {
+        "status": "degraded",
+        "error": f"服务可达但返回 HTTP {resp.status}",
+        "detail": f"HTTP {resp.status}",
+    }
+```
+
+- 默认阈值仍是 500，所以 MCP 的 404 依然算 `ok`（行为不变），但 5xx 从 `ok` 变成 `degraded`，
+  面板上能显示「服务在，但它在报错」。
+- `_check_rabbitmq` 补上真正开一次 channel：
+
+```python
+        conn = pika.BlockingConnection(params)
+        try:
+            channel = conn.channel()
+            channel.close()
+        finally:
+            conn.close()
+```
+
+- 新增用例（`tests/test_health_dependencies.py`）：
+  - `test_missing_health_route_is_still_reachable`（200/204/404 → `ok`，且 `detail` 带状态码）
+  - `test_server_error_is_reported_as_degraded_not_ok`（500/502/503 → `degraded`，`error` 含状态码）
+  - `test_rabbitmq_check_opens_a_channel`（断言调用序列 `connect → channel → channel.close → conn.close`）
+- 实测（本机 8 项全在线）：`mcp_monitor/mcp_cls/knowledge` 均 `ok | HTTP 404`，
+  `rabbitmq/redis/milvus/minio/llm` 全 `ok`，`overall: ok` —— 升级后没有把正常状态误报成故障。
+- `_check_probe` 的 `< 500` 语义与新的 `_check_http` 一致（probe 有独立 `/health` 且返回 200），
+  保持原样，不再单独改。
+
+### 3. 降级是分叉，不是开关 —— **已修（`a6096e0`）**
 
 `src/database/vector_db.py` 的实际行为：
 
@@ -108,20 +158,27 @@
 - 测试：`tests/test_rag_chat_relevance_gate.py` 7 条。
 - 判定：唯一一条完整落地的。
 
-### 5. 部署物必须能证明和源码一致 —— **没落地**
+### 5. 部署物必须能证明和源码一致 —— **已修（`d6ff4f7`）**
 
-- `scripts/windows_probe.py` 全文搜 `sha256` / `hashlib` / `signature` / `fingerprint`：**0 命中**。
-- `_deploy_runtime()`（`:69`）只是 `shutil.copytree` 拷过去，不记录任何源码指纹。
-- `scripts/verify_installed_windows_probe.py:89` 唯一的版本校验是：
-  ```python
-  assert value['payload']['probe_version'] == '1.0.1', 'installed Probe runtime is outdated'
-  ```
-  而 `'1.0.1'` 是 `src/probe/protocol.py:70` 里的**硬编码常量**，改代码不会改它。
-- 后果：我这次是手工 `Copy-Item` 同步 6 个文件、手工删 pyc、手工重启服务的——
-  **升级完没有任何机制能证明部署目录和仓库一致**，只能靠 `Get-FileHash` 人肉比对。
-  部署目录里当时还留着 `collector.py.orig-acp`（21313 B）和 `worker.py.bak-acp`（2701 B）两个旧备份，
-  下一次谁再改，很容易改到错的文件上。
-- 判定：这条经验是我在升级时**亲身踩到**才写下的，写完却没把它做成机制。
+- 核对时：`scripts/windows_probe.py` 全文搜 `sha256` / `hashlib` / `signature` / `fingerprint` **0 命中**；
+  `_deploy_runtime()`（`:69`）只是 `shutil.copytree` 拷过去；`scripts/verify_installed_windows_probe.py:89`
+  唯一的版本校验是 `assert value['payload']['probe_version'] == '1.0.1'`，而 `'1.0.1'` 是
+  `src/probe/protocol.py:70` 里的硬编码常量，改代码不会改它。后果：这次是手工 `Copy-Item` 同步 6 个文件、
+  手工删 pyc、手工重启服务，升级完没有任何机制能证明部署目录和仓库一致。
+- **已修**：新增 `src/probe/fingerprint.py`，对 `src/probe` 下全部 `.py`（跳过 `__pycache__`）
+  按「相对路径 + 内容 sha256」排序后整体哈希，只依赖文件内容、不依赖 mtime 与路径分隔符，
+  因此仓库与部署目录可以直接比较。
+  - `src/probe/windows/collector.py:93` 起 `inventory()` 增加 `source_fingerprint` 与 `source_file_count`。
+  - `scripts/windows_probe.py:108` 起 `_deploy_runtime()` 复制完 `src/probe` 当场比对两边指纹，
+    不一致直接 `RuntimeError` 拒绝部署。
+  - `scripts/verify_installed_windows_probe.py` 对 `probe_inventory` 断言指纹与文件数等于仓库。
+- 实测：把 `fingerprint.py` 与改后的 `collector.py` 部署到 `runtime-ee3ba8ec1956`、删 `__pycache__`、
+  重启 `RagAIOpsProbe` 后，仓库与部署目录指纹同为
+  `d279b9ce1c7e065c48441afca976edfb64f1c91c5c5a7d91a566cb863b4bc9ff`（12 个文件）；
+  MCP 侧 `probe_inventory` 返回同一指纹，`probe_version` 仍是 `1.0.1`（说明常量确实没变，是指纹在起作用）。
+- 新增 `tests/test_probe_fingerprint.py` 7 条：同内容异目录同指纹、改一字节即变、缺文件即变、
+  `__pycache__` 不计入、忠实复制后相等、模块自报与目录计算一致、删 `docker_readonly.py` /
+  `spring_readonly.py` 即变（正是 11-13 那次部署落后的形状）。
 
 ### 6. 校验闸门串行暴露，就该提供一次性预检 —— **部分落地，漏洞已补**
 
@@ -176,9 +233,9 @@
     `fresh_contradiction` 打桩成恒假，矛盾机会从 1 变成 0
   这两条用例的作用不是「测一次」，而是**再有人手抄一份，它会红**。
 
-### 8. 「展示给用户」和「喂给模型」是两条路 —— **没落地（我当时选了承认）**
+### 8. 「展示给用户」和「喂给模型」是两条路 —— **已修（`6543de9`）**
 
-`src/services/rag_service.py` 多跳分支：
+`src/services/rag_service.py` 多跳分支改动前：
 ```python
 accumulated_context += self._format_context(new_results)   # :343 每个子查询结果都进上下文
 ...
@@ -187,9 +244,13 @@ final_context = accumulated_context + "\n\n最终检索结果:\n" + self._format
 ```
 - 被门槛挡掉的低分片段**仍然留在 `accumulated_context` 里**，而 `final_context` 用的就是它。
 - 我当时在代码注释和文档里都如实写了这一点，但那只是「说清楚了」，不是「改好了」。
-- 判定：这条是**我自己选的妥协**，现在按「是否落地」的标准算没落地。
+- **已修**：改为逐跳先存 `step_results`，等重排与 `_filter_relevant` 判定之后再按 `kept_ids`
+  拼 `accumulated_context` —— 达标的片段保留在各自 `--- Step N Context ---` 里供串联推理，
+  被挡掉的片段根本不进提示词。
+- 新增 `test_multi_hop_keeps_only_gated_fragments_in_every_step_context`（两跳各带一条弱片段，
+  断言整段上下文都不含），并把既有用例的断言从「最终段不含」收紧为「整段上下文不含」。
 
-### 9. 多进程共享可写资源必须分片 —— **没落地**
+### 9. 多进程共享可写资源必须分片 —— **已修（`a6096e0`）**
 
 `src/utils/logger.py:67-72` 一个字没改：
 ```python

@@ -126,3 +126,95 @@ async def test_probe_check_probes_health_not_mcp_endpoint(monkeypatch):
 
     assert result["status"] == "ok"
     assert seen["url"] == "http://127.0.0.1:18767/health"
+
+
+# ── 可达 ≠ 正常：MCP 的 /health 返回 404，但业务服务返回 503 必须报出来 ──────
+
+
+def _http_session(monkeypatch, status):
+    """把 aiohttp 换成固定返回某个状态码的桩。"""
+
+    class _Resp:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def __init__(self, code):
+            self.status = code
+
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        def get(self, url, **kwargs):
+            return _Resp(status)
+
+    monkeypatch.setattr(health.aiohttp, "ClientSession", _Session)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [200, 204, 404])
+async def test_missing_health_route_is_still_reachable(monkeypatch, status):
+    """MCP 服务只在 /mcp 上接 JSON-RPC，对 /health 返回 404 —— 这不算故障。"""
+    _http_session(monkeypatch, status)
+
+    result = await health._check_http("mcp_monitor", "http://127.0.0.1:8104/health")
+
+    assert result["status"] == "ok"
+    assert result["detail"] == f"HTTP {status}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [500, 502, 503])
+async def test_server_error_is_reported_as_degraded_not_ok(monkeypatch, status):
+    """服务在但报 5xx 时必须 degraded：过去这里返回 ok，把 503 当成了正常。"""
+    _http_session(monkeypatch, status)
+
+    result = await health._check_http("monitor", "http://127.0.0.1:8104/health")
+
+    assert result["status"] == "degraded"
+    assert str(status) in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_rabbitmq_check_opens_a_channel(monkeypatch):
+    """只建连不开 channel 测不出 vhost/权限问题，必须真的开一次 channel。"""
+    calls = []
+
+    class _Channel:
+        def close(self):
+            calls.append("channel.close")
+
+    class _Conn:
+        def channel(self):
+            calls.append("channel")
+            return _Channel()
+
+        def close(self):
+            calls.append("conn.close")
+
+    class _Pika:
+        class PlainCredentials:
+            def __init__(self, *args):
+                pass
+
+        class ConnectionParameters:
+            def __init__(self, **kwargs):
+                pass
+
+        @staticmethod
+        def BlockingConnection(params):
+            calls.append("connect")
+            return _Conn()
+
+    monkeypatch.setitem(__import__("sys").modules, "pika", _Pika)
+
+    result = await health._check_rabbitmq()
+
+    assert result["status"] == "ok"
+    assert calls == ["connect", "channel", "channel.close", "conn.close"]

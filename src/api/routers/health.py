@@ -114,13 +114,32 @@ async def get_queue_stats(current_user: User = Depends(get_current_user)):
 #  依赖健康检查（异步并发，整体 < 6 秒）
 # ──────────────────────────────────────────────
 
-async def _check_http(name: str, url: str, timeout: float = 3) -> dict:
-    """检测 HTTP 服务是否可达（任何 HTTP 响应都算可达，不要求 200）。"""
+async def _check_http(name: str, url: str, timeout: float = 3,
+                      healthy_below: int = 500) -> dict:
+    """检测 HTTP 服务是否「在正常工作」，而不只是端口通。
+
+    2026-12-02 复核：MCP 服务对 `/health` 一律返回 404（它们只在 `/mcp` 上接
+    JSON-RPC），所以「任何响应都算可达」对它们是对的；但同一个函数也被用来判断
+    `monitor`/`cls`/`rag`/`change` 这些本该返回 200 的服务，于是「服务在但报错
+    （503）」和「服务正常」无法区分——这正是「健康检查要测能力不测连接」那条
+    经验在其余检查项上没落地的形态。
+
+    现在把「可达」和「正常」分开：
+    - `resp.status < healthy_below` → `ok`（默认 500，即 4xx 视为可达，
+      因为 MCP 服务的 `/health` 就是 404）；
+    - 否则 → `degraded`，并在 `detail` 里带上真实状态码，让面板能显示
+      「服务在，但它在报错」而不是笼统的不可用。
+    """
     try:
         async with aiohttp.ClientSession() as session:
             async with session.get(url, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
-                # 只要有响应就算服务可达（MCP 服务可能返回 404）
-                return {"status": "ok", "error": None}
+                if resp.status < healthy_below:
+                    return {"status": "ok", "error": None, "detail": f"HTTP {resp.status}"}
+                return {
+                    "status": "degraded",
+                    "error": f"服务可达但返回 HTTP {resp.status}",
+                    "detail": f"HTTP {resp.status}",
+                }
     except Exception as e:
         return {"status": "unavailable", "error": str(e)[:80]}
 
@@ -133,7 +152,11 @@ async def _check_mcp_source(key: str) -> dict:
 
 
 async def _check_rabbitmq() -> dict:
-    """检测 RabbitMQ 是否可达。"""
+    """检测 RabbitMQ 是否「能收发」，而不只是端口通。
+
+    只建连不开 channel 时，连接成功不代表 broker 的 vhost/权限/队列子系统可用。
+    这里显式开一个 channel 再关，把「连上但不可用」区分出来。
+    """
     def _sync():
         import pika
         credentials = pika.PlainCredentials(settings.RABBITMQ_USER, settings.RABBITMQ_PASSWORD)
@@ -144,7 +167,11 @@ async def _check_rabbitmq() -> dict:
             socket_timeout=3,
         )
         conn = pika.BlockingConnection(params)
-        conn.close()
+        try:
+            channel = conn.channel()
+            channel.close()
+        finally:
+            conn.close()
     try:
         loop = asyncio.get_event_loop()
         await asyncio.wait_for(loop.run_in_executor(None, _sync), timeout=3)
