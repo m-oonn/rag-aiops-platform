@@ -1,0 +1,203 @@
+# 那 10 条链路经验，逐条回代码核对（2026-12-02）
+
+上一轮我给出了 10 条「从链路里能汲取的经验」。这一轮把它们逐条拿回代码里核对：
+**哪些真的改了、哪些只是我写进文档里、哪些改了一半。**
+
+核对方式只有一种：在仓库里找到对应的判断语句或调用点，找不到就算没做。
+不看文档怎么说，只看代码怎么做。
+
+## 结论速览
+
+| 判定 | 条数 | 编号 |
+|---|---|---|
+| 真落地（代码里有对应实现，且有测试） | 2 | 4、10 |
+| 部分落地（改了其中一处，同类问题还在） | 3 | 1、2、6 |
+| 没落地（只在文档里说过） | 5 | 3、5、7、8、9 |
+| 核对中新发现 | 1 | 降级后永不恢复 |
+
+「同类问题一并解决」这条要求，实际达成率是 2/10。
+
+需要说明的是，这 10 条里有的本来就不该在「修 bug」时一起做（比如 9 的日志分片是独立改动），
+所以更准确的说法不是「10 条里只做了 2 条」，而是：
+**凡是我把它当成「同类问题」写下来的，只有 4 号真的按同类问题处理了。**
+
+---
+
+## 一、逐条裁定
+
+### 1. 投递成功 ≠ 有人消费 —— **部分落地**
+
+- 有的部分：`src/api/routers/knowledge_base.py:170`
+  ```python
+  if not _worker_online():
+      doc.celery_task_id = None
+      db.commit()
+      background_tasks.add_task(process_document, doc.id)
+      return None
+  ```
+  `_worker_online()`（`:49`）用 `celery_app.control.ping(timeout=1.0)` 探活，10 秒 TTL 缓存。
+  测试在 `tests/test_capability_health.py`，三条：无 Worker 走兜底、有 Worker 走 Celery、TTL 内只探一次。
+- 缺的部分：**这只对新上传生效**。已经躺在 broker 里的存量消息，没有任何超时回收机制——
+  全仓只有手动接口 `POST /documents/{doc_id}/retry`（`:497`）和 `batch-retry`（`:451`）。
+  `celery_app.py:20` 的 `task_time_limit=600` 是「执行超时」，不是「无人消费超时」。
+- 判定：新问题挡住了，老问题（已经卡住的那批）仍然只能人工点重试。
+
+### 2. 健康检查要测能力，不测连接 —— **部分落地**
+
+- 有的部分：`src/api/routers/health.py` 的 `_check_milvus()` 改成按能力判——
+  `utility.has_collection` → `utility.load_state` → 加载失败就返回 `degraded` 并说明「检索已降级到本地向量库」。
+  现场验证过：重启后 Milvus 卡在 `loading`，接口如实返回 `degraded`，假绿消除。
+- 缺的部分：**同类问题只改了这一个**。逐项核对其余 7 项后，分成两类：
+
+  | 检查项 | 实际做法 | 是否「只测连接」 |
+  |---|---|---|
+  | `_check_milvus`（`:168`） | 建集合/加载集合/尝试 load | 已改成测能力 |
+  | `_check_redis`（`:156`） | `await r.ping()` | 否，测了读写往返 |
+  | `_check_minio`（`:214`） | `client.bucket_exists(bucket)` | 否，测了桶可访问 |
+  | `_check_rabbitmq`（`:135`） | `pika.BlockingConnection(...)` + `conn.close()` | **是**，只建连不开 channel |
+  | `_check_http`（`:117`） | `session.get(url)` 有响应即 `ok` | **是**，任何状态码都算健康 |
+  | `_check_probe`（`:262`） | `if resp.status < 500: return ok` | **是**，500 以下全算健康 |
+
+  其中 `_check_http` 的注释直接写着「任何 HTTP 响应都算可达，不要求 200」——这是**有意为之**，
+  因为 MCP 服务对 `/health` 可能返回 404。但同一个函数也被用来检查 `monitor`/`cls`/`rag`/`change`
+  这些本该返回 200 的服务，于是「服务返回 503」和「服务正常」在健康检查里无法区分。
+- 判定：经验本身是对的，但只应用在 Milvus 一处；另外三项仍是「连上就行」，
+  其中 `_check_http` 的宽松判定是设计取舍带来的副作用，不是疏忽。
+
+### 3. 降级是分叉，不是开关 —— **没落地**
+
+`src/database/vector_db.py` 的实际行为：
+
+| 行 | 代码 | 后果 |
+|---|---|---|
+| `:128` | `self._local_store.insert(records)` | 插入**无条件双写**（Milvus 可用时也写本地） |
+| `:174` / `:203` | `return self._local_store.search(...)` | 只有 `not self._available` 时才读本地 |
+| `:209` | `self._local_store.delete_by_kb_id(kb_id)` | 删除也是双写 |
+
+- 没有 merge、没有 replay、没有「Milvus 恢复后把本地补齐」的代码（全仓搜 `merge`/`replay`/`sync` 在 `vector_db.py` 里为 0 命中）。
+- 后果一：Milvus 不可用期间写入的数据，Milvus 恢复后**不在 Milvus 里**，只在本地文件里，而检索走 Milvus → 那批数据静默消失。
+- 后果二：Milvus 可用期间也在双写本地，两份副本随时可能分叉，没人知道哪份是对的。
+- 判定：这条我在文档里写了三次，代码一行没动。
+
+### 4. 字段被下游覆盖，过滤就得往后放 —— **真落地**
+
+- `src/retrieval/reranker.py:45` `original_doc.score = score` —— 重排确实把原始检索分覆盖成重排分。
+- `src/services/rag_service.py:275` `search_results = _filter_relevant(search_results, "single_hop")`（在重排之后）
+- `src/services/rag_service.py:352` `all_results = _filter_relevant(all_results, "multi_hop")`（在重排之后）
+- 测试：`tests/test_rag_chat_relevance_gate.py` 7 条。
+- 判定：唯一一条完整落地的。
+
+### 5. 部署物必须能证明和源码一致 —— **没落地**
+
+- `scripts/windows_probe.py` 全文搜 `sha256` / `hashlib` / `signature` / `fingerprint`：**0 命中**。
+- `_deploy_runtime()`（`:69`）只是 `shutil.copytree` 拷过去，不记录任何源码指纹。
+- `scripts/verify_installed_windows_probe.py:89` 唯一的版本校验是：
+  ```python
+  assert value['payload']['probe_version'] == '1.0.1', 'installed Probe runtime is outdated'
+  ```
+  而 `'1.0.1'` 是 `src/probe/protocol.py:70` 里的**硬编码常量**，改代码不会改它。
+- 后果：我这次是手工 `Copy-Item` 同步 6 个文件、手工删 pyc、手工重启服务的——
+  **升级完没有任何机制能证明部署目录和仓库一致**，只能靠 `Get-FileHash` 人肉比对。
+  部署目录里当时还留着 `collector.py.orig-acp`（21313 B）和 `worker.py.bak-acp`（2701 B）两个旧备份，
+  下一次谁再改，很容易改到错的文件上。
+- 判定：这条经验是我在升级时**亲身踩到**才写下的，写完却没把它做成机制。
+
+### 6. 校验闸门串行暴露，就该提供一次性预检 —— **部分落地，且有漏洞**
+
+- 有的部分：确实有两个免费预检，`model_calls: 0`：
+  - `--scenario-preflight`（8 轮场景重置 + 真实探针窗口）
+  - `--evaluation-preflight`（32 个 case）
+- **漏洞（本轮实测）**：预检完全不校验付费闸门。我把两个参数都指向不存在的文件：
+  ```powershell
+  ... --scenario-preflight --previous-cost runtime/does-not-exist-xyz.json `
+      --smoke-review runtime/also-missing.json
+  ```
+  结果仍然是 `ok: true`、`model_calls: 0`、`errors: []`。
+  原因在 `scripts/verify_windows_local_faults.py:1266`：`if scenario_preflight:` 分支直接
+  `return report`，走不到 `:1801` 的 `smoke_passed` 校验和 `read_cost_ledger` 的账本校验。
+- 后果：预检说「全绿」，真正付费跑的时候才在账本、授权、smoke review 上逐道失败——
+  **这正是这条经验要消灭的「把人变成试错机器」，而预检本身没消灭它。**
+- 判定：预检存在，但没覆盖最容易出错的那几道门。
+
+### 7. 同一个判定写两处必然漂移 —— **没落地（而且刚刚又漂了一次）**
+
+矛盾判定的三份实现：
+
+| 位置 | 代码 |
+|---|---|
+| `src/agent/aiops/strategies/investigation.py:2236` | `if fresh and observations and (type(observations[0][1]) is not type(expected) or observations[0][1] != expected):` |
+| `scripts/mechanism_behavior.py:368` | `contradiction = bool(fresh and observations and (type(observations[0][1]) is not type(expected) or observations[0][1] != expected))` |
+| `scripts/mechanism_behavior.py:470` | `def _contradicted(candidate, records):` —— **已经抽出来了，但 `:368` 没用它** |
+
+- 同一个表达式抄了三遍，其中一个还抄在自己文件里现成的函数旁边。
+- 这已经不是假设：**上一轮我就因为同类问题（保护资格少了 `condition_binding == 'bound'`）误报过一次机制失败**，
+  修法是给审计侧补上那一行——也就是把第三份又改了一遍，而不是让两份共用一份。
+- 判定：经验写对了，改法是错的（打补丁而非收敛）。
+
+### 8. 「展示给用户」和「喂给模型」是两条路 —— **没落地（我当时选了承认）**
+
+`src/services/rag_service.py` 多跳分支：
+```python
+accumulated_context += self._format_context(new_results)   # :343 每个子查询结果都进上下文
+...
+all_results = _filter_relevant(all_results, "multi_hop")   # :352 只过滤最终来源
+final_context = accumulated_context + "\n\n最终检索结果:\n" + self._format_context(all_results)  # :354
+```
+- 被门槛挡掉的低分片段**仍然留在 `accumulated_context` 里**，而 `final_context` 用的就是它。
+- 我当时在代码注释和文档里都如实写了这一点，但那只是「说清楚了」，不是「改好了」。
+- 判定：这条是**我自己选的妥协**，现在按「是否落地」的标准算没落地。
+
+### 9. 多进程共享可写资源必须分片 —— **没落地**
+
+`src/utils/logger.py:67-72` 一个字没改：
+```python
+logger.add(
+    "logs/processing.log",
+    rotation="10 MB",
+    retention="1 week",
+    level="INFO"
+)
+```
+- 现状：`logs/processing.log` 停在 **9999963 B**（早已超过 10 MB），轮转一直失败。
+- 每跑一次付费验收就刷一屏 `PermissionError: [WinError 32] 另一个程序正在使用此文件`。
+- 判定：我自己在文档里把它列为「真实缺陷，修法方向是按进程分文件」，然后没修。
+
+### 10. 链路末端要能表达「知道到哪一步」 —— **真落地**
+
+- `kind ∈ {unlocated, localized_fault, confirmed_cause}`（`src/agent/aiops/planner.py:436`、`reporting.py:162/247/328/418`）
+- 现场证据：12-02 那场同题重跑，结论是 `localized_fault`（「端口 8370 出现异常，原因还未确认」），
+  而不是笼统的「已诊断」或「诊断失败」。
+- 判定：这是唯一一条**正面**经验，也确实在代码里。
+
+---
+
+## 二、核对中新发现的一条
+
+**降级之后永不恢复。**
+
+`src/database/vector_db.py` 里 `_available` 只在 `__init__` 里被赋值（AST 核对：全文件只有 `__init__` 一处赋值点，两个分支 `False` / `True`）。
+全类没有任何 `reconnect` / `recover` / `retry` / `refresh` 方法（AST 搜索返回空）。
+
+也就是说：进程启动那一刻 Milvus 不可用 → `_available = False` → **这个进程活多久，检索就走多久的本地库**，
+哪怕 Milvus 三十秒后就恢复了。只有重启后端才能切回去。
+
+现场对应：12-01 那次 Milvus 卡在 `loading`，健康检查如实报了 `degraded`，
+但即使把 Milvus 修好，后端不重启也不会用它。
+
+---
+
+## 三、为什么会出现「说了没做」
+
+三条原因，按我自己的判断排序：
+
+1. **把「写进文档」当成了「做完了」。** 文档里的教训读起来像结论，写完之后心理上就结案了。
+2. **改一处就以为改了同类。** Milvus 那条是典型：修好 Milvus 之后没有回头问「另外 7 个检查是不是同一个毛病」。
+3. **修法选了「再抄一遍」而不是「收敛到一处」。** 保护资格那次，我给审计侧补了一行而不是让两侧共用一个函数，
+   于是同类问题在下一次（矛盾判定）必然重演——事实上已经重演了。
+
+## 四、可验证的判据（下次怎么防止）
+
+- 一条经验要算「落地」，必须能指出**代码位置 + 一条会红的测试**；指不出来就标「未落地」，不写进结论。
+- 修「同一判定写两处」时，验收标准是**两处都调用同一个函数**，而不是两处文本一致。
+- 修「某类检查测错了维度」时，验收标准是**同类检查全部改完**，列一张表逐项打勾。
+- 预检的验收标准是**它必须能对最贵的失败模式说不**；对不存在的输入返回 ok，就等于没有预检。
