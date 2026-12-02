@@ -1,9 +1,12 @@
+import asyncio
 import redis
 import json
+from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 from src.settings import settings
 from src.utils.logger import logger
 from src.database.vector_db import MilvusClient
+from src.database.long_term_memory_store import LongTermMemoryStore
 
 
 _redis_pool: redis.ConnectionPool | None = None
@@ -68,9 +71,69 @@ class MemorySystem:
         key = f"session:{session_id}:history"
         self.redis_client.delete(key)
 
-    # 长期记忆接口预留;当前阶段未实现,待 Phase 3 补
-    def add_long_term_memory(self, user_id: str, insight: str, vector: List[float]):
-        pass
+    # --- Long Term Memory (本地持久化向量库，按用户隔离) ---
 
-    def retrieve_long_term_memory(self, query_vector: List[float], top_k: int = 3) -> List[Dict[str, Any]]:
-        return self.milvus_client.search(query_vector, top_k=top_k)
+    @property
+    def long_term_store(self) -> LongTermMemoryStore:
+        """独立存储：不复用知识库的 Milvus collection / data/vectors 落盘文件。"""
+        return LongTermMemoryStore()
+
+    def add_long_term_memory(
+        self, user_id: str, insight: str, vector: List[float]
+    ) -> bool:
+        """写入一条长期记忆。向量由调用方提供，避免这里再算一次 embedding。"""
+        created_at = datetime.now(timezone.utc).isoformat()
+        return self.long_term_store.add(user_id, insight, vector, created_at)
+
+    def retrieve_long_term_memory(
+        self, query_vector: List[float], top_k: int = 3,
+        user_id: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """召回与 query_vector 最相近的长期记忆；给出 user_id 时只看该用户。"""
+        return self.long_term_store.search(query_vector, top_k=top_k, user_id=user_id)
+
+    async def remember_turn(self, user_id: str, question: str, answer: str) -> bool:
+        """把一轮问答沉淀成一条长期记忆（供问答结束后调用）。
+
+        embedding 失败只记日志、返回 False，不影响主流程。
+        """
+        if not user_id or not question:
+            return False
+        insight = f"用户问：{question}\n回答：{answer}"[:2000]
+        try:
+            from src.embedding import get_embedding_service
+
+            vector = await asyncio.to_thread(
+                get_embedding_service().embed_query, insight
+            )
+        except Exception as e:
+            logger.warning(f"[LongTermMemory] embedding 生成失败，跳过写入: {e}")
+            return False
+        if not vector:
+            logger.warning("[LongTermMemory] embedding 为空，跳过写入")
+            return False
+        return self.add_long_term_memory(user_id, insight, vector)
+
+    async def recall(self, user_id: str, query: str, top_k: int = 3) -> str:
+        """召回与该 query 相关的长期记忆，拼成可直接塞进提示词的文本。
+
+        embedding 失败或没有命中时返回空串。
+        """
+        if not user_id or not query:
+            return ""
+        try:
+            from src.embedding import get_embedding_service
+
+            vector = await asyncio.to_thread(
+                get_embedding_service().embed_query, query
+            )
+        except Exception as e:
+            logger.warning(f"[LongTermMemory] 召回 embedding 失败，跳过召回: {e}")
+            return ""
+        if not vector:
+            return ""
+        hits = self.retrieve_long_term_memory(vector, top_k=top_k, user_id=user_id)
+        if not hits:
+            return ""
+        logger.info(f"[LongTermMemory] 用户 {user_id} 召回 {len(hits)} 条记忆")
+        return "\n".join(f"- {hit['text']}" for hit in hits)

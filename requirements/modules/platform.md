@@ -127,7 +127,7 @@ flowchart TD
 
 **权限**：`.env` 不进镜像（`.dockerignore:3-6` 排除 `.env` 与 `.env.*`），容器靠 compose environment 注入（`docker/docker-compose.yml:17-25`）。
 
-**数据影响（死配置，逐条已 grep 核实）**：`CHUNK_SIZE`（`src/settings.py:106`）、`CHUNK_OVERLAP`（`:107`）、`TOP_K`（`:108`）、`RAG_MIN_SCORE`（`:110`）、`LONG_TERM_MEMORY_COLLECTION`（`:195`）在 `src/` 内**除定义处外无任何引用**——调它们没有任何效果。另有一批默认关闭的能力开关（`ENABLE_SUPERVISOR` `:185`、`ENABLE_HITL` `:187`、`ENABLE_STEP_SNAPSHOTS` `:154` 等）属于"已实现但未启用"，与"死配置"不是同一件事。
+**数据影响（死配置，逐条已 grep 核实）**：`CHUNK_SIZE`（`src/settings.py:119`）、`CHUNK_OVERLAP`（`:120`）、`TOP_K`（`:121`）、`RAG_MIN_SCORE`（`:123`）、`LONG_TERM_MEMORY_COLLECTION`（`:215`）在 `src/` 内**除定义处外无任何引用**——调它们没有任何效果。其中 `LONG_TERM_MEMORY_COLLECTION` 已被"长期记忆改用独立本地存储"的事实取代（见 REQ-AGENT-004），可删。另有一批默认关闭的能力开关（`ENABLE_SUPERVISOR` `:205`、`ENABLE_HITL` `:207`、`ENABLE_STEP_SNAPSHOTS` `:171` 等）属于"已实现但未启用"，与"死配置"不是同一件事。
 
 **三态**：已实现=是；已启用=是（读取 `.env`）；已验证=否。死配置口径=已 grep 断言"无引用"。
 

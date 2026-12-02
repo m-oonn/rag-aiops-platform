@@ -109,15 +109,15 @@ sequenceDiagram
 
 - **用户预期**：开关短期记忆、设定保留窗口，模型能"记住"前面几轮。
 - **入口与前提**：前端 `memory_config` 区块（`frontend/src/views/Applications.vue:120-127`，`enable_short_term` 开关、`window_size` 1–20、`enable_long_term` 开关）；使用入口 `POST /chat/`。
-- **字段与校验**：后端默认键是 `{"enable": True, "window_size": 10}`（`src/api/routers/assistant.py:22`），RAG 服务读的键是 `enable_short_term` 与 `window_size`（`src/services/rag_service.py:90-92`）——**键名不一致**：后端默认的 `enable` 无人读，`enable_short_term` 缺失时按 `True` 兜底，所以默认行为恰好等价。前端写的正是 `enable_short_term`，故前端存的配置能生效。
-- **正常操作与反馈**：`enable_short_term` 默认 True、`window_size` 默认 10（`src/services/rag_service.py:90-92`），`history = memory.get_short_term_memory(session_id, limit=window_size)`（`src/services/rag_service.py:95-96`），短期历史存 Redis（`src/services/memory_service.py:30-64`，`lpush` + `ltrim` + `expire`）。`enable_long_term` 只写一行 `logger.info`，`long_term_context` 恒为空串；`add_long_term_memory` 是 `pass`（`src/services/memory_service.py:71-73`）。
-- **异常与恢复**：Redis 不可用时 `get_short_term_memory` 捕获异常记 `logger.error` 并返回 `[]`（`src/services/memory_service.py:51-53`），问答照常但无上下文，用户无明显提示。
-- **权限**：同 REQ-AGENT-001；记忆数据按 `session_id` 隔离，会话归属校验在 chat 层（`src/api/routers/chat.py:122-123`）。
-- **数据影响**：写 Redis 键 `session:{session_id}:history`（`src/services/memory_service.py:57`）；长期记忆无落库。
-- **可观察结果**：同会话连续两问，第二次请求的 prompt 中含第一轮内容；把 `window_size` 设 1 后历史只剩 1 条；`enable_long_term` 开关对回答无影响。
-- **三态**：短期记忆已实现·已启用·未验证；长期记忆**已实现接口·未启用**（空函数）。
+- **字段与校验**：后端默认键是 `{"enable": True, "window_size": 10}`（`src/api/routers/assistant.py:22`），RAG 服务读的键是 `enable_short_term` 与 `window_size`（`src/services/rag_service.py:136-141`）——**键名不一致**：后端默认的 `enable` 无人读，`enable_short_term` 缺失时按 `True` 兜底，所以默认行为恰好等价。前端写的正是 `enable_short_term`，故前端存的配置能生效。
+- **正常操作与反馈**：短期记忆：`enable_short_term` 默认 True、`window_size` 默认 10（`src/services/rag_service.py:136-141`），`history = memory.get_short_term_memory(session_id, limit=window_size)`（`src/services/rag_service.py:143-148`），短期历史存 Redis（`src/services/memory_service.py:33-70`，`lpush` + `ltrim` + `expire`）。长期记忆（2026-12-02 接通）：`enable_long_term` 为真且请求带 `user_id` 时，先用 `await self.memory.recall(user_id, query_text)` 按语义召回（`src/services/rag_service.py:153-162`），把结果拼进三条生成路径——通用对话拼在 `context` 前（`:240-241`）、RAG 路径拼在 `history_str` 前（`:266-268`）、Agent 路径拼在 `augmented_query` 里（`:294-295`）；回答返回前 `await self._remember_turn_safely(user_id, query_text, answer)` 把这一轮问答写回（`:219-227`）。存储是独立的 `src/database/long_term_memory_store.py`（`data/memory/long_term.npy` + `long_term_meta.json`，按 `user_id` 过滤的余弦检索），**刻意不复用 `MilvusClient`/`LocalVectorStore`**，避免污染知识库的 `rag_documents_v2` collection 与 `data/vectors`。
+- **异常与恢复**：Redis 不可用时 `get_short_term_memory` 捕获异常记 `logger.error` 并返回 `[]`（`src/services/memory_service.py:54-56`），问答照常但无上下文，用户无明显提示。长期记忆的召回与写入各自 try/except：embedding 失败只 `logger.warning` 并返回空串（`src/services/memory_service.py:130-132`），写记忆失败不影响回答（`src/services/rag_service.py:224-228`）。
+- **权限**：同 REQ-AGENT-001；短期记忆按 `session_id` 隔离，会话归属校验在 chat 层（`src/api/routers/chat.py:122-123`）；长期记忆按 `user_id` 隔离（`src/api/routers/chat.py:152` 传 `user_id=str(current_user.id)`），未带 `user_id` 时**不召回也不写入**，宁可不用也不跨用户串记忆。
+- **数据影响**：写 Redis 键 `session:{session_id}:history`（`src/services/memory_service.py:60`）；长期记忆落 `data/memory/`（`data/*` 已在 `.gitignore:24`）。
+- **可观察结果**：同会话连续两问，第二次请求的 prompt 中含第一轮内容；把 `window_size` 设 1 后历史只剩 1 条；`enable_long_term` 为真时第二次提问的 prompt 里出现 `长期记忆:` 段且含首轮问答要点，关闭时该段消失；`data/memory/long_term.npy` 有对应行数增长。
+- **三态**：短期记忆已实现·已启用·未验证；长期记忆已实现·已启用·未验证（单测覆盖存储与链路，真实 embedding 与真实模型未跑）。
 - **basis**：observed。
-- **锚点**：`src/services/rag_service.py:84-103`、`src/services/memory_service.py:18-76`、`src/api/routers/assistant.py:22`。
+- **锚点**：`src/services/rag_service.py:118-127,153-162,219-227,240-241,266-268,294-295`、`src/services/memory_service.py:77-140`、`src/database/long_term_memory_store.py`、`src/api/routers/chat.py:145-152`、`src/api/routers/assistant.py:22`、`tests/test_long_term_memory.py`。
 
 ### REQ-AGENT-005 创建与维护 Agent 配置
 
@@ -208,7 +208,7 @@ sequenceDiagram
 - `src/services/execution_log_service.py:18-44`（执行日志落库）
 - `src/services/rag_service.py:84-103`（assistant_config 消费面）
 - `src/services/rag_service.py:196-228`（Agent 分支）
-- `src/services/memory_service.py:18-76`（短期记忆 Redis / 长期记忆空实现）
+- `src/services/memory_service.py:33-140`（短期记忆 Redis / 长期记忆读写与召回）
 - `src/agent/mcp_client.py:149-200`（per-config MCP 客户端）
 - `src/database/models.py:169-264`（Assistant / AssistantVersion / Agent / AgentExecutionLog）
 - `frontend/src/views/Applications.vue:99-130`、`:302-311`、`:481-560`（配置表单与版本操作）

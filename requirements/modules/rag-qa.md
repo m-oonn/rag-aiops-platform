@@ -318,7 +318,7 @@ flowchart TD
 | `RAG_MIN_SCORE` 过滤 | **否**（死配置，调用方传 0.0） | — | — |
 | 助手 `rag_config.top_k` / `enable_rerank` 生效 | 是（请求 > 助手 > 全局回退） | — | 否（真实模型未实测） |
 | 短期记忆（Redis，window 10，TTL 3600） | 是 | 是 | 否 |
-| 长期记忆 | **否**（`add_long_term_memory` 仅 `pass`） | — | — |
+| 长期记忆 | 是（`enable_long_term` 为真且带 `user_id` 时召回并写回） | 是 | 否（真实模型未实测） |
 | 会话 CRUD + 他人会话 403 | 是 | 是 | 否 |
 | 无效 kb 静默丢弃 | 是（行为如此） | 是 | 否 |
 | metrics（首字/总时延）对外暴露 | **否**（落库写 `{}`，响应不含） | — | — |
@@ -335,7 +335,7 @@ flowchart TD
 6. **`RAG_MIN_SCORE` / `TOP_K` 死配置**（`src/settings.py:108-110`），低分片段不过滤。
 7. **无效 kb 静默丢弃**（`src/api/routers/chat.py:89-94`）：应报错还是静默降级，需产品决定。
 8. **错误字符串当正常答案返回**（`src/llm/llm_client.py:174`）：HTTP 200 + `Error generating response: …`。
-9. **长期记忆空实现**（`src/services/memory_service.py:72-73` 仅 `pass`），且 `LONG_TERM_MEMORY_COLLECTION`（`src/settings.py:195`）无引用；`retrieve_long_term_memory` 复用的是文档向量库（`src/services/memory_service.py:75-76`），语义上不是"用户画像"。
+9. ~~**长期记忆空实现**~~（2026-12-02 已接通）：`add_long_term_memory` / `retrieve_long_term_memory` 已是真实读写，`RAGService.query` 在 `enable_long_term` 为真且带 `user_id` 时召回并写回（`src/services/rag_service.py:153-162,219-227`）；存储是独立的 `src/database/long_term_memory_store.py`（`data/memory/`），**不再复用文档向量库**。`LONG_TERM_MEMORY_COLLECTION`（`src/settings.py:215`）仍是零引用——存储改用了本地独立文件，这个 settings 字段可以删。剩余限制：召回条数固定 3 条、无时间衰减、无去重与容量上限。
 10. **Celery / Milvus / Redis / DashScope 在线状态**：本轮不联网，一律 `unresolved`（对应 `specs/questions.md` Q-21）。
 
 ---

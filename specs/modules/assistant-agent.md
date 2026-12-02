@@ -162,12 +162,12 @@
 - **requirement_refs**：REQ-AGENT-004
 - **basis**：observed
 
-### RULE-AGENT-013 长期记忆为空实现
+### RULE-AGENT-013 长期记忆按用户召回并在回答后写回
 
-- **要求**：`enable_long_term` 只写 `logger.info`，`long_term_context` 恒为空串；`add_long_term_memory` 函数体为 `pass`。
+- **要求**：`memory_config.enable_long_term` 为真且请求带 `user_id` 时，`RAGService.query` 必须先 `await memory.recall(user_id, query_text)` 按语义召回，并把结果拼进生成上下文（通用对话拼 `context` 前、RAG 路径拼 `history_str` 前、Agent 路径拼进 `augmented_query`）；回答返回前必须 `await memory.remember_turn(user_id, query_text, answer)` 写回这一轮问答。没有 `user_id` 时不得召回、也不得写入。存储必须独立（`data/memory/`），不得写入 `settings.MILVUS_COLLECTION_NAME` 或 `data/vectors`。
 - **适用条件**：`memory_config.enable_long_term=True`。
-- **可观察**：开启后问答内容与关闭时一致；`src/services/memory_service.py:72-73` 无副作用。
-- **source**：`src/services/rag_service.py:100-103`、`src/services/memory_service.py:71-73`
+- **可观察**：开启后第二次提问的 prompt 里出现 `长期记忆:` 段并含首轮要点，`data/memory/long_term.npy` 行数增长；关闭时该段消失且文件不增长；同一 `user_id` 换 `session_id` 仍能召回，换 `user_id` 则召回为空。
+- **source**：`src/services/rag_service.py:153-162,219-227,240-241,266-268,294-295`、`src/services/memory_service.py:77-140`、`src/database/long_term_memory_store.py`
 - **requirement_refs**：REQ-AGENT-004
 - **basis**：observed
 
@@ -340,7 +340,7 @@
 | ASRT-AGENT-010 | 把助手 `rag_config.top_k` 从 1 改到 20，聊天页「检索数量」留空，同一问题两次 `POST /api/v1/chat/` 的 `source_documents` 条数随助手配置变化；显式传 `top_k` 时被请求值覆盖 | RULE-AGENT-010 | REQ-AGENT-003 | observed（单测锁定 `tests/test_assistant_rag_config.py`） |
 | ASRT-AGENT-011 | `grep -rn "hybrid_weight" src/` 与 `grep -rn "rerank_top_n" src/` 均无输出 | RULE-AGENT-011 | REQ-AGENT-003 | observed |
 | ASRT-AGENT-012 | 在同一 `session_id` 连问两轮后，Redis 键 `session:{session_id}:history` 的 `LLEN` 大于 0 且不超过 `MEMORY_HISTORY_LIMIT` | RULE-AGENT-012 | REQ-AGENT-004 | observed |
-| ASRT-AGENT-013 | 把 `memory_config.enable_long_term` 设为 true 与 false 各问一次，两次回答的 context 中均不含长期记忆片段（`long_term_context` 恒空） | RULE-AGENT-013 | REQ-AGENT-004 | observed |
+| ASRT-AGENT-013 | 同一 `user_id` 下 `enable_long_term=true` 连问两轮：第二轮服务端拼出的上下文出现 `长期记忆:` 段且含首轮问答要点；改为 `false` 复测该段消失；换一个 `user_id` 提问则召回为空 | RULE-AGENT-013 | REQ-AGENT-004 | observed |
 | ASRT-AGENT-014 | 停掉 Redis 后 `POST /api/v1/chat/` 仍返回 200，服务端日志出现 `Error getting short term memory` | RULE-AGENT-014 | REQ-AGENT-004 | observed |
 | ASRT-AGENT-015 | `POST /api/v1/agents/` 传 `type: "whatever"` 返回 200，`GET /api/v1/agents/{id}` 回读 `type` 为 `"whatever"` | RULE-AGENT-015 | REQ-AGENT-005 | observed |
 | ASRT-AGENT-016 | `POST /api/v1/agents/` 的 `tools_config` 条目传 `transport: "ws"` 返回 422；传 `url: "http://169.254.169.254/latest"` 返回 422；传 `extra_key: 1` 返回 422 | RULE-AGENT-016 | REQ-AGENT-005 | observed |

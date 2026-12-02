@@ -147,7 +147,8 @@ async def chat(
         top_k=request.top_k,
         session_id=session_uid,
         kb_ids=valid_kb_ids, # Pass list of IDs
-        assistant_config=assistant_config
+        assistant_config=assistant_config,
+        user_id=str(current_user.id),  # 长期记忆按用户隔离，session 会变、用户不会
     )
     
     # 4. Save Interaction

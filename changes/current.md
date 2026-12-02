@@ -42,7 +42,7 @@
 2. **"已实现 / 已启用 / 已验证"三态必须分开读。** 例如：HITL 已实现、有 HTTP 审批端点（`POST /runs/{thread_id}/review`），但默认关闭（`ENABLE_HITL=false`）；`/steps` 端点存在但 `ENABLE_STEP_SNAPSHOTS=False` 使 `total` 恒为 0；动态分类策略已实现但默认不生效；`ENABLE_SUPERVISOR` 只有两行注释、端点未实现。
 3. **AIOps 链路的真实验收状态是"10/15 通过"，不是"稳定复现"。** 数字只按 `docs/aiops-goal-handover-20261108.md` 的四个分母写（含全部 15 轮 10/15、修复一后 7/11、修复二后 6/9、修复三后 0/1），并如实转述该文档的五项"别宣称"。
 4. **一批"界面有、后端不认"的配置**：`assistant.rag_config` 的 `top_k` / `enable_rerank` 已于 2026-12-02 接线（`src/services/rag_service.py:52-71,135-140`，回退顺序「请求 > 助手 > 全局」，`ChatRequest.top_k` 默认值改为 `None`），同批的 `hybrid_weight` / `rerank_top_n` 仍无消费者；`chunking_config.method`/`separator` 前端可选但后端不消费；`RAG_MIN_SCORE`/`TOP_K`/`CHUNK_SIZE`/`LONG_TERM_MEMORY_COLLECTION` 四个 settings 字段在 `src/` 内零业务引用。
-5. **一批"声称接通、实际未接"的能力**：`aiops_approvals` 有写入点（`src/agent/aiops/graph.py:618-620`）但 `mark_approved`/`mark_rejected` 无调用方，`approved`/`rejected` 状态仍不可达（见 Q-31）；`aiops_runs.degraded` 恒 NULL（Q-36）；长期记忆 `add_long_term_memory` 函数体只有 `pass`；`query.py` / `tasks.py` 两条路由未挂载（Q-19）。（前端监控页下载/预览不带 `Authorization` 这一条已于 `c9610a1` 修复，见 Q-09。）
+5. **一批"声称接通、实际未接"的能力**：`aiops_approvals` 有写入点（`src/agent/aiops/graph.py:618-620`）但 `mark_approved`/`mark_rejected` 无调用方，`approved`/`rejected` 状态仍不可达（见 Q-31）；`aiops_runs.degraded` 恒 NULL（Q-36）；`query.py` / `tasks.py` 两条路由未挂载（Q-19）。（前端监控页下载/预览不带 `Authorization` 这一条已于 `c9610a1` 修复，见 Q-09。）长期记忆已于 2026-12-02 接通（`src/services/memory_service.py:77-140` + `src/database/long_term_memory_store.py`，按 `user_id` 隔离、独立 `data/memory/` 存储，见 REQ-AGENT-004）。
 
 ### 本轮明确没做的事（避免误读为"已完成"）
 

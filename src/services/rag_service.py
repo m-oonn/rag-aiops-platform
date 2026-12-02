@@ -121,7 +121,8 @@ class RAGService:
         top_k: Optional[int] = None,
         session_id: str = "default",
         kb_ids: Optional[List[int]] = None,
-        assistant_config: Optional[Dict[str, Any]] = None
+        assistant_config: Optional[Dict[str, Any]] = None,
+        user_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         async with trace_span("rag_service.query", session_id=session_id):
             system_prompt = assistant_config.get("system_prompt") if assistant_config else None
@@ -152,7 +153,13 @@ class RAGService:
             enable_long_term = memory_config.get("enable_long_term", False)
             long_term_context = ""
             if enable_long_term:
-                logger.info(f"Long-term memory enabled for session {session_id}")
+                if user_id:
+                    long_term_context = await self.memory.recall(user_id, query_text)
+                else:
+                    # 没有 user_id 就无法按用户隔离，宁可不用也不跨用户串记忆
+                    logger.warning(
+                        "Long-term memory is enabled but no user_id was supplied; skipping recall"
+                    )
 
             # ── 意图路由（Step 6） ──
             # 第一层：规则快过滤（0ms）
@@ -175,36 +182,51 @@ class RAGService:
 
             # chat 意图 → 永远走 General Chat
             if intent == "chat":
-                return self._general_chat(query_text, history, history_str, long_term_context,
-                                          system_prompt, session_id, llm_model, temperature)
+                result = self._general_chat(query_text, history, history_str, long_term_context,
+                                            system_prompt, session_id, llm_model, temperature)
 
             # knowledge 意图
-            if intent == "knowledge":
+            elif intent == "knowledge":
                 if has_kb:
-                    return self._rag_path(query_text, top_k, history_str, kb_ids,
-                                             system_prompt, session_id, llm_model, analysis, temperature,
-                                             enable_rerank)
+                    result = self._rag_path(query_text, top_k, history_str, kb_ids,
+                                            system_prompt, session_id, llm_model, analysis, temperature,
+                                            enable_rerank, long_term_context)
                 else:
-                    return self._general_chat(query_text, history, history_str, long_term_context,
-                                              system_prompt, session_id, llm_model, temperature)
+                    result = self._general_chat(query_text, history, history_str, long_term_context,
+                                                system_prompt, session_id, llm_model, temperature)
 
             # diagnosis 意图
-            if intent == "diagnosis":
+            elif intent == "diagnosis":
                 if has_agent:
-                    return await self._agent_path(query_text, top_k, kb_ids, session_id,
-                                                  agent_ids, agents, enable_rerank)
+                    result = await self._agent_path(query_text, top_k, kb_ids, session_id,
+                                                    agent_ids, agents, enable_rerank,
+                                                    long_term_context)
                 elif has_kb:
                     # 无 Agent 但有 KB → 从知识库找排查文档
-                    return self._rag_path(query_text, top_k, history_str, kb_ids,
-                                          system_prompt, session_id, llm_model, analysis, temperature,
-                                          enable_rerank)
+                    result = self._rag_path(query_text, top_k, history_str, kb_ids,
+                                            system_prompt, session_id, llm_model, analysis, temperature,
+                                            enable_rerank, long_term_context)
                 else:
-                    return self._general_chat(query_text, history, history_str, long_term_context,
-                                              system_prompt, session_id, llm_model, temperature)
+                    result = self._general_chat(query_text, history, history_str, long_term_context,
+                                                system_prompt, session_id, llm_model, temperature)
 
             # 兜底 → General Chat
-            return self._general_chat(query_text, history, history_str, long_term_context,
-                                      system_prompt, session_id, llm_model, temperature)
+            else:
+                result = self._general_chat(query_text, history, history_str, long_term_context,
+                                            system_prompt, session_id, llm_model, temperature)
+
+            # 长期记忆：把这一轮问答沉淀下来，供后续问题召回。
+            if enable_long_term and user_id:
+                await self._remember_turn_safely(user_id, query_text, result.get("answer", ""))
+
+            return result
+
+    async def _remember_turn_safely(self, user_id: str, question: str, answer: str) -> None:
+        """写长期记忆失败不影响回答，只记日志。"""
+        try:
+            await self.memory.remember_turn(user_id, question, answer)
+        except Exception as e:
+            logger.warning(f"Long-term memory write failed: {e}")
 
     # ── 路由路径实现 ──
 
@@ -232,13 +254,18 @@ class RAGService:
         analysis: Optional[Dict] = None,
         temperature: Optional[float] = None,
         enable_rerank: Optional[bool] = None,
+        long_term_context: str = "",
     ) -> Dict[str, Any]:
         """RAG 路径：混合检索 + 生成。支持单跳和多跳。
 
         enable_rerank 由 query() 按「助手 rag_config > 全局开关」解析后传入；
         直接调用本方法的旧代码传 None 时仍回落到 settings.ENABLE_RERANK。
+        long_term_context 是 query() 召回的长期记忆，拼在历史背景之前。
         """
         rerank = settings.ENABLE_RERANK if enable_rerank is None else enable_rerank
+        if long_term_context:
+            history_str = f"长期记忆:\n{long_term_context}\n\n历史对话:\n{history_str}" if history_str \
+                else f"长期记忆:\n{long_term_context}"
         if analysis and settings.ENABLE_MULTI_HOP and analysis.get("is_multi_hop"):
             result = self._multi_hop_query(
                 query_text, analysis.get("sub_queries", []),
@@ -257,11 +284,15 @@ class RAGService:
         self, query_text: str, top_k: int, kb_ids: Optional[List[int]],
         session_id: str, agent_ids: list, agents: list,
         enable_rerank: Optional[bool] = None,
+        long_term_context: str = "",
     ) -> Dict[str, Any]:
         """Agent 路径：MCP 工具调用 + 可选 RAG 增强。"""
         agent = agents[0]
         augmented_query = query_text
         rerank = settings.ENABLE_RERANK if enable_rerank is None else enable_rerank
+
+        if long_term_context:
+            augmented_query = f"{query_text}\n\n【长期记忆】\n{long_term_context}"
 
         if kb_ids:
             try:
@@ -271,7 +302,7 @@ class RAGService:
                         rag_results = self.reranker.rerank(query_text, rag_results)
                     context_snippets = [r.text for r in rag_results[:top_k]]
                     augmented_query = (
-                        f"{query_text}\n\n"
+                        f"{augmented_query}\n\n"
                         f"【知识库参考资料】\n" +
                         "\n---\n".join(context_snippets)
                     )

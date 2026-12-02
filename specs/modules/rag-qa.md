@@ -257,11 +257,11 @@
 - **source**：`src/services/rag_service.py:282-288`、`src/api/routers/chat.py:153-162`
 - **requirement_refs**：REQ-RAG-005　**basis**：observed
 
-### RULE-RAG-027 长期记忆为空实现
-- **要求**：`add_long_term_memory` 必须无副作用（仅 `pass`）；`retrieve_long_term_memory` 复用文档向量库；`enable_long_term` 为真时只记日志。
+### RULE-RAG-027 长期记忆按用户召回并写回，不跨用户
+- **要求**：`enable_long_term` 为真且带 `user_id` 时，问答前按 query 语义召回该用户的长期记忆并拼进上下文，问答后把这一轮写回；存储必须独立（`data/memory/`），不得复用文档向量库；没有 `user_id` 时不召回也不写入。
 - **适用条件**：`memory_config.enable_long_term=True`。
-- **可观察**：跨会话的"用户偏好记忆"不生效；开启开关后行为与关闭相同。
-- **source**：`src/services/memory_service.py:72-76`、`src/services/rag_service.py:100-103`
+- **可观察**：同一 `user_id` 换新会话仍能召回上一轮要点；换 `user_id` 召回为空；`data/memory/long_term.npy` 随问答行数增长，`data/vectors` 不受影响。
+- **source**：`src/services/rag_service.py:153-162,219-227,266-268`、`src/services/memory_service.py:77-140`、`src/database/long_term_memory_store.py`
 - **requirement_refs**：REQ-RAG-008　**basis**：observed
 
 ---
@@ -294,7 +294,7 @@
 | ASRT-RAG-022 | 删除一个会话后：`GET /chat/sessions/{session_id}/messages` → 404/空；`data/vectors/vectors_meta.json` 的条数不变 | RULE-RAG-024 | REQ-RAG-008 | observed |
 | ASRT-RAG-023 | 检索结果的最高 `score` 低于 0.2 时仍出现在 `source_documents` 中（未被 `RAG_MIN_SCORE=0.10` 以外的逻辑过滤） | RULE-RAG-025 | REQ-RAG-003 | observed |
 | ASRT-RAG-024 | `POST /api/v1/chat/` 响应 JSON 的键集合为 `{session_id, query, answer, source_documents}`，**不含** `metrics` | RULE-RAG-026 | REQ-RAG-005 | observed |
-| ASRT-RAG-025 | 在助手 `memory_config.enable_long_term=true` 下完成一次问答，重启服务后同一用户新会话提问 → 无任何来自上次跨会话的偏好注入（长期记忆无副作用） | RULE-RAG-027 | REQ-RAG-008 | observed |
+| ASRT-RAG-025 | 在助手 `memory_config.enable_long_term=true` 下完成一次问答，重启服务后同一 `user_id` 新会话提问 → 上下文出现 `长期记忆:` 段并含上一轮要点；换一个 `user_id` 提问 → 该段不出现 | RULE-RAG-027 | REQ-RAG-008 | observed |
 | ASRT-RAG-026 | 多跳：构造一个经 LLM 判为 multi_hop 的问题，响应 `source_documents` 中 `id` 无重复，且条数 ≤ 3 个子查询 × 每次 top_k 的并集 | RULE-RAG-017 | REQ-RAG-006 | observed |
 | ASRT-RAG-027 | 混合检索下同一 query，`source_documents` 的 `score` 不单调对应其排序位置（因为返回的是原始分而非 RRF 分） | RULE-RAG-007 | REQ-RAG-003 | observed |
 
