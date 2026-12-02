@@ -371,7 +371,7 @@ docker 引擎已启动、演示栈 7 个服务在线的本机上完成，用 pla
   （`OpenService 拒绝访问`）走的是手工覆盖 + 重启服务。
 - **探针 runtime 已于 2026-12-02 09:56 升级到与仓库一致**（见下节），原先「部署目录是
   11-13 旧版」的限制已消除；升级前的整棵 `app/src/probe` 备份在工作区
-  `.acp-probe-backup-20261202/probe`（16 个文件）。
+  `runtime/probe-backup-20261202/probe`（16 个文件，`runtime/` 不入库）。
 
 ### 探针 runtime 升级（2026-12-02 09:56）
 
