@@ -18,7 +18,7 @@ const sessions = ref([]),
   error = ref(""),
   scrollBox = ref(null),
   sidebar = ref(false);
-const form = reactive({ assistant_id: "", kb_id: "", llm_model: "", top_k: 5 });
+const form = reactive({ assistant_id: "", kb_id: "", llm_model: "", top_k: null });
 const current = computed(() =>
   sessions.value.find((row) => row.session_uid === selectedId.value),
 );
@@ -108,7 +108,8 @@ async function send() {
         assistant_id: form.assistant_id ? Number(form.assistant_id) : null,
         kb_id: form.kb_id ? Number(form.kb_id) : null,
         llm_model: form.llm_model || null,
-        top_k: Number(form.top_k),
+        // 留空表示「跟随助手配置」：后端按助手 rag_config.top_k 再回落默认 5。
+        top_k: form.top_k === null || form.top_k === "" ? null : Number(form.top_k),
       },
     });
     messages.value[index] = {
@@ -346,9 +347,9 @@ watch(() => messages.value.length, scrollBottom);
                 type="number"
                 min="1"
                 max="50"
-                required
+                placeholder="跟随助手"
                 :disabled="busy"
-                aria-label="检索数量"
+                aria-label="检索数量（留空跟随助手配置）"
             /></label>
           </div>
           <div class="composer-box">

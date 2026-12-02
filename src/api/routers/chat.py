@@ -24,7 +24,8 @@ class ChatRequest(BaseModel):
     session_id: Optional[str] = None
     kb_id: Optional[int] = None # Deprecated/Override
     assistant_id: Optional[int] = None # New: Select Assistant
-    top_k: int = Field(5, ge=1, le=50)
+    # 留空则回落到助手 rag_config.top_k，再回落到默认 5；显式传值优先于助手配置。
+    top_k: Optional[int] = Field(None, ge=1, le=50)
     llm_model: Optional[str] = None  # 前端手动切换模型，None 则用 Assistant 默认或全局默认
 
     @field_validator("llm_model")

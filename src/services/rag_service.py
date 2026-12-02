@@ -9,6 +9,9 @@ from src.services.question_analyzer import QuestionAnalyzer
 from src.services.memory_service import MemorySystem
 from src.services.agent_tool_service import execute_agent_query
 
+# 请求与助手都没指定检索条数时的默认值，与 ChatRequest.top_k 的默认值一致。
+DEFAULT_TOP_K = 5
+
 
 # ── 意图快过滤（规则命中则跳过 LLM 分类，0ms） ──
 
@@ -44,6 +47,28 @@ def _quick_intent_check(query: str) -> Optional[str]:
         return "diagnosis"
 
     return None
+
+
+def _resolve_top_k(requested: Optional[int], rag_config: Dict[str, Any]) -> int:
+    """决定这次检索取几条：请求显式传值优先，其次助手 rag_config，最后全局默认。
+
+    只有 None 才算"调用方没指定"；`ChatRequest.top_k` 的默认值已改为 None，
+    聊天页留空时前端也不发送该字段，助手配置的 top_k 才真正有机会生效。
+    取值夹在 [1, 50]，与 `ChatRequest` 的字段约束保持一致。
+    """
+    candidates = (requested, rag_config.get("top_k"))
+    for value in candidates:
+        if value is None:
+            continue
+        try:
+            resolved = int(value)
+        except (TypeError, ValueError):
+            logger.warning("[rag_config] 非法的 top_k=%r，忽略", value)
+            continue
+        if resolved >= 1:
+            return min(resolved, 50)
+        logger.warning("[rag_config] top_k=%r 小于 1，忽略", value)
+    return DEFAULT_TOP_K
 
 
 def _filter_relevant(results: List[Any], stage: str) -> List[Any]:
@@ -93,7 +118,7 @@ class RAGService:
     async def query(
         self,
         query_text: str,
-        top_k: int = 5,
+        top_k: Optional[int] = None,
         session_id: str = "default",
         kb_ids: Optional[List[int]] = None,
         assistant_config: Optional[Dict[str, Any]] = None
@@ -104,6 +129,15 @@ class RAGService:
             agents = assistant_config.get("agents") if assistant_config else None
             llm_model = assistant_config.get("llm_model") if assistant_config else None  # 前端/助手切换的模型
             temperature = assistant_config.get("temperature") if assistant_config else None  # 助手配置的采样温度
+
+            # 助手的检索参数：请求显式给了 top_k 就用请求的，否则回落到助手 rag_config，
+            # 再否则用全局默认。重排开关同理，助手未配置时用 settings.ENABLE_RERANK。
+            rag_config = (assistant_config.get("rag_config") if assistant_config else None) or {}
+            top_k = _resolve_top_k(top_k, rag_config)
+            enable_rerank = rag_config.get("enable_rerank")
+            if enable_rerank is None:
+                enable_rerank = settings.ENABLE_RERANK
+            enable_rerank = bool(enable_rerank)
 
             memory_config = (assistant_config.get("memory_config") if assistant_config else None) or {}
             enable_short_term = memory_config.get("enable_short_term", True)
@@ -148,7 +182,8 @@ class RAGService:
             if intent == "knowledge":
                 if has_kb:
                     return self._rag_path(query_text, top_k, history_str, kb_ids,
-                                             system_prompt, session_id, llm_model, analysis, temperature)
+                                             system_prompt, session_id, llm_model, analysis, temperature,
+                                             enable_rerank)
                 else:
                     return self._general_chat(query_text, history, history_str, long_term_context,
                                               system_prompt, session_id, llm_model, temperature)
@@ -157,11 +192,12 @@ class RAGService:
             if intent == "diagnosis":
                 if has_agent:
                     return await self._agent_path(query_text, top_k, kb_ids, session_id,
-                                                  agent_ids, agents)
+                                                  agent_ids, agents, enable_rerank)
                 elif has_kb:
                     # 无 Agent 但有 KB → 从知识库找排查文档
                     return self._rag_path(query_text, top_k, history_str, kb_ids,
-                                          system_prompt, session_id, llm_model, analysis, temperature)
+                                          system_prompt, session_id, llm_model, analysis, temperature,
+                                          enable_rerank)
                 else:
                     return self._general_chat(query_text, history, history_str, long_term_context,
                                               system_prompt, session_id, llm_model, temperature)
@@ -194,17 +230,23 @@ class RAGService:
         kb_ids: List[int], system_prompt: str, session_id: str,
         llm_model: Optional[str] = None,
         analysis: Optional[Dict] = None,
-        temperature: Optional[float] = None
+        temperature: Optional[float] = None,
+        enable_rerank: Optional[bool] = None,
     ) -> Dict[str, Any]:
-        """RAG 路径：混合检索 + 生成。支持单跳和多跳。"""
+        """RAG 路径：混合检索 + 生成。支持单跳和多跳。
+
+        enable_rerank 由 query() 按「助手 rag_config > 全局开关」解析后传入；
+        直接调用本方法的旧代码传 None 时仍回落到 settings.ENABLE_RERANK。
+        """
+        rerank = settings.ENABLE_RERANK if enable_rerank is None else enable_rerank
         if analysis and settings.ENABLE_MULTI_HOP and analysis.get("is_multi_hop"):
             result = self._multi_hop_query(
                 query_text, analysis.get("sub_queries", []),
-                top_k, history_str, kb_ids, system_prompt, llm_model, temperature
+                top_k, history_str, kb_ids, system_prompt, llm_model, temperature, rerank
             )
         else:
             result = self._single_hop_query(
-                query_text, top_k, history_str, kb_ids, system_prompt, llm_model, temperature
+                query_text, top_k, history_str, kb_ids, system_prompt, llm_model, temperature, rerank
             )
 
         self.memory.add_short_term_memory(session_id, "user", query_text)
@@ -213,17 +255,19 @@ class RAGService:
 
     async def _agent_path(
         self, query_text: str, top_k: int, kb_ids: Optional[List[int]],
-        session_id: str, agent_ids: list, agents: list
+        session_id: str, agent_ids: list, agents: list,
+        enable_rerank: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """Agent 路径：MCP 工具调用 + 可选 RAG 增强。"""
         agent = agents[0]
         augmented_query = query_text
+        rerank = settings.ENABLE_RERANK if enable_rerank is None else enable_rerank
 
         if kb_ids:
             try:
                 rag_results = self.retriever.retrieve(query_text, top_k=top_k, kb_ids=kb_ids)
                 if rag_results:
-                    if settings.ENABLE_RERANK:
+                    if rerank:
                         rag_results = self.reranker.rerank(query_text, rag_results)
                     context_snippets = [r.text for r in rag_results[:top_k]]
                     augmented_query = (
@@ -253,10 +297,12 @@ class RAGService:
         kb_ids: Optional[List[int]] = None,
         system_prompt: str = None,
         llm_model: Optional[str] = None,
-        temperature: Optional[float] = None
+        temperature: Optional[float] = None,
+        enable_rerank: Optional[bool] = None,
     ) -> Dict[str, Any]:
+        rerank = settings.ENABLE_RERANK if enable_rerank is None else enable_rerank
         # 1. Retrieve
-        initial_k = top_k * 2 if settings.ENABLE_RERANK else top_k
+        initial_k = top_k * 2 if rerank else top_k
         search_results = []
         if kb_ids:
             search_results = self.retriever.retrieve(query_text, top_k=initial_k, kb_ids=kb_ids)
@@ -265,7 +311,7 @@ class RAGService:
         _assess_retrieval_quality(search_results, top_k)
 
         # 2. Rerank
-        if settings.ENABLE_RERANK and search_results:
+        if rerank and search_results:
             search_results = self.reranker.rerank(query_text, search_results)
         else:
             search_results = search_results[:top_k]
@@ -322,8 +368,10 @@ class RAGService:
         kb_ids: Optional[List[int]] = None,
         system_prompt: str = None,
         llm_model: Optional[str] = None,
-        temperature: Optional[float] = None
+        temperature: Optional[float] = None,
+        enable_rerank: Optional[bool] = None,
     ) -> Dict[str, Any]:
+        rerank = settings.ENABLE_RERANK if enable_rerank is None else enable_rerank
 
         all_results = []
         # 逐跳保存各自的检索结果，等重排与门槛判定之后再拼上下文。
@@ -343,7 +391,7 @@ class RAGService:
                 all_results.extend(new_results)
                 step_results.append((i + 1, new_results))
 
-        if settings.ENABLE_RERANK and all_results:
+        if rerank and all_results:
             all_results = self.reranker.rerank(query_text, all_results)
         else:
             all_results = all_results[:top_k]
