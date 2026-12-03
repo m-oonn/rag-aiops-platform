@@ -104,10 +104,11 @@ class InvestigationDecision(BaseModel):
     expected_observation: str = Field(default='', description='next_check非空时必填：什么实际工具结果会改变判断')
     root_cause: str = ""
     root_cause_code: Literal['', 'configured_downstream_endpoint_mismatch', 'downstream_stopped_after_request',
-                             'configuration_value_rejected', 'registered_service_stopped',
+                             'configuration_value_rejected', 'dependency_latency_exceeds_upstream_timeout',
+                             'registered_service_stopped',
                              'registered_host_rejected', 'registered_dependency_endpoint_mismatch',
                              'registered_authentication_rejected', 'registered_static_mount_mismatch'] = Field(default='',
-        description='直接原因：端点错配、下游收到停止请求后退出、配置值被拒绝加载，或登记服务当前停止造成对应访问不可用；不裁决变更者、停止发起者或动机')
+        description='直接原因：端点错配、下游收到停止请求后退出、配置值被拒绝加载、依赖响应超过应用记录的阈值，或登记服务当前停止造成对应访问不可用；不裁决变更者、停止发起者或动机')
     cause_subject: str = Field(default='', description='通用登记原因必须填写已核验链中的subject服务名；旧原因可留空')
     supporting_evidence: list[Citation] = Field(default_factory=list,
         description='最终结论必填实际证据ID及逐字引用；healthy须覆盖每个允许依赖及服务进程，不能只在hypothesis文字中叙述')
@@ -380,6 +381,31 @@ def _evidence_index(state, *, now=None, expired_only=False):
                     if key in payload.get('payload', {})},
             }
     return records
+
+
+def cause_review_state(*, correction, failure, cause_sets, claimed_cause, has_plan,
+                       next_check_error, kind, identity_conflicts):
+    """Decide whether the one terminal cause review should run, and say why not.
+
+    The reasons are recorded with the run so a chain that looked complete in the
+    artifacts but never reached the review pass can be explained afterwards
+    instead of guessed at.
+    """
+    if correction:
+        return False, 'already_reviewed'
+    if failure:
+        return False, 'investigation_failure'
+    if not (cause_sets or claimed_cause):
+        return False, 'no_complete_chain'
+    if kind == 'confirmed_cause':
+        return False, 'already_confirmed'
+    if identity_conflicts:
+        return False, 'candidate_identity_conflict'
+    if next_check_error:
+        return False, 'next_check_first'
+    if has_plan and not claimed_cause:
+        return False, 'plan_pending'
+    return True, 'requested'
 
 
 def diagnosis_result(state, decision, kind, records, reason='', *, tracking=None):
@@ -2465,7 +2491,109 @@ def _localized_findings(records, state):
             if clue.get('code') in allowed and not any(
                 clue['evidence_id'] in conflict['evidence_ids']
                 and fields.get(clue['code']) == conflict['field'] for conflict in conflicts)]
-    return clues + _configuration_error_findings(records, state) + _downstream_endpoint_mismatch_findings(records, state)
+    return clues + _configuration_error_findings(records, state) + _downstream_endpoint_mismatch_findings(records, state) + _latency_timeout_findings(records, state)
+
+
+def _latency_timeout_findings(records, state):
+    """Compare one timed-out request with the probe of the endpoint it called.
+
+    The application records its own timeout budget on the failed request and the
+    probe records how long that endpoint actually took.  The comparison is done
+    here, in code, so the model never has to infer "slow" from prose: either the
+    measured time exceeds the recorded budget or the finding does not exist.
+    """
+    scope = state.get('target_resolution') or {}
+    if scope.get('status') != 'resolved':
+        return []
+    current = current_probe_records(records)
+    probes = []
+    for evidence_id, record in current.items():
+        raw = json.loads(record['payload'])
+        body = raw.get('payload') or {}
+        if (raw.get('data_source') != 'probe_target' or raw.get('truncated')
+                or not in_business_scope(raw, scope, current)
+                or raw.get('operation') != 'dependency_probe' or body.get('error')):
+            continue
+        elapsed = body.get('elapsed_ms')
+        port = body.get('port')
+        if (type(elapsed) is not float and type(elapsed) is not int) or isinstance(elapsed, bool):
+            continue
+        if type(port) is not int:
+            continue
+        probes.append((evidence_id, raw, body, float(elapsed), port))
+
+    findings, seen = [], set()
+    for evidence_id, record in current.items():
+        raw = json.loads(record['payload'])
+        body = raw.get('payload') or {}
+        if (raw.get('operation') != 'text_logs' or raw.get('truncated') or body.get('error')
+                or not in_business_scope(raw, scope, current) or not isinstance(body.get('lines'), list)):
+            continue
+        for line in body['lines']:
+            try:
+                event = json.loads(line) if isinstance(line, str) else None
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(event, dict) or event.get('error_type') != 'TimeoutError':
+                continue
+            if not isinstance(event.get('status'), int) or event['status'] < 500:
+                continue
+            upstream = event.get('upstream') or {}
+            request = event.get('upstream_request') or {}
+            budget = request.get('timeout_seconds')
+            port = upstream.get('port')
+            if (type(budget) is not float and type(budget) is not int) or isinstance(budget, bool) or budget <= 0:
+                continue
+            if type(port) is not int:
+                continue
+            matches = [item for item in probes if item[4] == port and item[2].get('host') == upstream.get('host')]
+            if len({item[0] for item in matches}) > 1:
+                continue
+            if not matches:
+                continue
+            probe_id, probe_raw, probe_body, elapsed, _ = matches[0]
+            if elapsed <= float(budget) * 1000:
+                continue
+            service = body.get('service')
+            identity = (service, port, float(budget))
+            if identity in seen:
+                continue
+            seen.add(identity)
+            findings.append({
+                'code': 'dependency_latency_exceeds_upstream_timeout',
+                'evidence_id': evidence_id,
+                'target_id': raw['target_id'],
+                'collected_at': raw['collected_at'],
+                'operation': 'text_logs',
+                'scope': {'service': service, 'dependency': probe_body.get('dependency'), 'port': port},
+                'raw_hash': raw['raw_hash'],
+                'data_source': raw['data_source'],
+                'complete': True,
+                'causal': False,
+                'summary': (f'{service} 请求 {upstream.get("host")}:{port} 实测 {elapsed:.0f}ms，'
+                            f'超过应用记录的 {float(budget) * 1000:.0f}ms 超时阈值；'
+                            f'应用日志记录 {event["error_type"]}（HTTP {event["status"]}）'),
+                'latency_timeout': {'budget_ms': float(budget) * 1000, 'observed_ms': elapsed,
+                    'host': upstream.get('host'), 'port': port,
+                    'dependency': probe_body.get('dependency'),
+                    'error_type': event['error_type'], 'status': event['status'],
+                    'phase': request.get('phase'), 'request_id': event.get('request_id')},
+                'related_evidence': [{'evidence_id': probe_id,
+                    'quote': json.dumps(probe_body, ensure_ascii=False)}],
+                'quote': json.dumps(body, ensure_ascii=False),
+            })
+    return findings
+
+
+def _confirmed_latency_cause_evidence(records, state):
+    """The two measurements a latency conclusion must cite, or an empty set."""
+    findings = _latency_timeout_findings(records, state)
+    chains = {(finding['latency_timeout']['dependency'], finding['latency_timeout']['port'],
+               finding['latency_timeout']['budget_ms']): finding for finding in findings}
+    if len(chains) != 1:
+        return set()
+    finding = next(iter(chains.values()))
+    return {finding['evidence_id'], finding['related_evidence'][0]['evidence_id']}
 
 
 def _downstream_endpoint_mismatch_findings(records, state):
@@ -2729,7 +2857,8 @@ def _registered_cause_chains(records, state):
 def _direct_cause_evidence(records, state, *, subject=None):
     result = {'configured_downstream_endpoint_mismatch': _confirmed_endpoint_cause_evidence(records, state),
             'downstream_stopped_after_request': _confirmed_stopped_cause_evidence(records, state),
-            'configuration_value_rejected': _confirmed_configuration_cause_evidence(records, state)}
+            'configuration_value_rejected': _confirmed_configuration_cause_evidence(records, state),
+            'dependency_latency_exceeds_upstream_timeout': _confirmed_latency_cause_evidence(records, state)}
     chains = _registered_cause_chains(records, state)
     for code in {chain['code'] for chain in chains}:
         matching = [chain for chain in chains if chain['code'] == code
@@ -4060,14 +4189,20 @@ class InvestigationStrategy(BaseReplanStrategy):
             cause_sets = {code: sorted(ids) for code, ids in _direct_cause_evidence(current_records, state).items() if ids}
             claimed_cause = ((decision.root_cause_code and decision.outcome == 'root_cause') or
                 (decision.conclusion_level == 'confirmed_cause' and decision.outcome != 'healthy'))
-            if (not cause_correction and not result.get('investigation_failure') and (cause_sets or claimed_cause)
-                    and (not result.get('plan') or decision.outcome == 'root_cause'
-                         or decision.conclusion_level == 'confirmed_cause')
-                    # Correct an intended check before spending the one terminal review.
-                    and not (decision.next_check.strip() and followup_check_error(
-                        decision.model_dump(), state, require_concrete_checks=True))
-                    and result.get('diagnosis', {}).get('kind') != 'confirmed_cause'
-                    and not candidate_identity_conflicts(state, decision)):
+            cause_review_ready, cause_review_reason = cause_review_state(
+                correction=cause_correction,
+                failure=result.get('investigation_failure'),
+                cause_sets=cause_sets, claimed_cause=claimed_cause,
+                has_plan=bool(result.get('plan')),
+                # Correct an intended check before spending the one terminal review.
+                next_check_error=bool(decision.next_check.strip() and followup_check_error(
+                    decision.model_dump(), state, require_concrete_checks=True)),
+                kind=result.get('diagnosis', {}).get('kind'),
+                identity_conflicts=candidate_identity_conflicts(state, decision))
+            result.setdefault('investigation_memory', {})['cause_review'] = {
+                'status': 'requested' if cause_review_ready else 'skipped',
+                'reason': cause_review_reason, 'supported_codes': sorted(cause_sets)}
+            if cause_review_ready:
                 cause_reviewed = True
                 cause_correction = {'attempts': 1, 'status': 'requested', 'supported_causes': cause_sets,
                     'registered_chains': _registered_cause_chains(current_records, state),

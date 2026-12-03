@@ -2,7 +2,13 @@ direct:
   configured_downstream_endpoint_mismatch: 可确认的直接原因码有 configured_downstream_endpoint_mismatch：必须引用同一运行的加载配置快照、配置端点失败探测、登记端点成功探测、带同一配置哈希的应用失败请求日志、及匹配请求ID的入口503日志。缺少任一项时不得确认。
   downstream_stopped_after_request: 另一原因码 downstream_stopped_after_request：须引用下游同PID/实例的启动、停止请求、完成退出日志，退出后的配置身份进程缺失、无监听、登记端点失败探测，以及配置端口与登记一致的快照、同配置哈希的应用失败日志、同request_id入口503日志。仅无监听不能证明停止原因。
   configuration_value_rejected: 第三原因码 configuration_value_rejected：须引用同一运行的配置快照、应用自身记录该字段值被拒绝的失败请求日志（error_type 与 HTTP 状态均非空、同 source_sha256、同字段、同值）、以及匹配同一 request_id 的入口503日志。缺任一项不得确认；仅凭“值看起来不对”不能确认。
-direct_scope: 三类结论只回答本次请求的直接运行原因，不说明变更者、停止发起者、动机或完整历史；不影响当前直接原因的历史问题保留 unresolved，标为非关键并说明理由。原因齐备后，无下一项工具检查时清空next_check/next_tools/next_arguments/discriminating_question/expected_observation，不把“核对已有证据并总结”写成工具检查。
+  dependency_latency_exceeds_upstream_timeout: >-
+    第四原因码 dependency_latency_exceeds_upstream_timeout：须引用同一运行中应用自己记录的超时失败请求日志
+    （error_type=TimeoutError、HTTP 状态非空、upstream_request.timeout_seconds 为正数、configuration.source_sha256 非空），
+    以及该请求实际上游端点（同 host、同 port）的探测结果，其 elapsed_ms 须大于日志中的超时阈值。
+    两项指向同一次请求的同一端点方可确认；仅有“下游响应慢”的推测、或探测端点与日志不一致时不得确认。
+    该结论只说明本次请求因依赖响应超过应用超时阈值而失败，不说明下游为何变慢。
+direct_scope: 四类结论只回答本次请求的直接运行原因，不说明变更者、停止发起者、动机或完整历史；不影响当前直接原因的历史问题保留 unresolved，标为非关键并说明理由。原因齐备后，无下一项工具检查时清空next_check/next_tools/next_arguments/discriminating_question/expected_observation，不把“核对已有证据并总结”写成工具检查。
 registered:
   registered_service_stopped: registered_service_stopped 是独立的当前可用性契约：登记容器停止、Docker实际端口或网络别名映射与本轮对应连接失败一致；内部依赖还须有实际消费者HTTP失败，或使用消费者加载配置的固定数据库/缓存只读操作失败。不能由服务名相似推断映射。
   registered_host_rejected: registered_host_rejected 要求同服务实际加载的allowed_hosts不接受本次网址主机，且该网址HTTP400明确返回DisallowedHost。

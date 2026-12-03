@@ -74,6 +74,16 @@ def manual_recommendations(findings, *, resolution=None, records=None):
                             '操作前仍须确认当前配置版本、业务期望端口及回退方式。')
             verification = ('重新读取应用配置，独立探测配置端点与登记服务端点，再请求下游及入口业务；'
                             '确认状态、响应内容和新日志一致。')
+        elif code == 'dependency_latency_exceeds_upstream_timeout':
+            latency = finding['latency_timeout']
+            action = (f'复核 {latency["dependency"]}（{latency["host"]}:{latency["port"]}）的响应耗时：'
+                      f'本轮实测 {latency["observed_ms"]:.0f}ms 已超过应用记录的 '
+                      f'{latency["budget_ms"]:.0f}ms 超时阈值。先查明下游变慢的原因（资源、连接数、'
+                      '同步调用），不要把调大超时阈值当作修复。')
+            prerequisite = ('应用日志的超时失败请求与该端点探测指向同一 host、同一端口；'
+                            '操作前确认业务可接受的响应时间，以及超时阈值的原始取值依据。')
+            verification = ('修复后重新探测该端点耗时，并请求入口业务；确认耗时回到阈值以内、'
+                            '日志不再出现 TimeoutError，且报告中的耗时与阈值同时更新。')
         elif code == 'dependency_http_failed':
             obj = _configured_object(finding['scope'], resolution, records, finding.get('target_id'))
             if isinstance(obj, tuple) and obj[0] == 'service' and (finding.get('target_id'), obj[1]) in config_services:
