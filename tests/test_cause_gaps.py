@@ -25,7 +25,12 @@ def _config_evidence(*, edge_log=None):
         ('inventory', evidence(target_id=settings.PROBE_TARGET_ID, operation='inventory', payload={
             'configured_services': {'app': {'kind': 'process', 'process_names': ['app.exe'],
                 'event_logs_available': False, 'configuration_available': True,
-                'text_logs_available': True}},
+                'text_logs_available': True, 'text_logs': ['D:/runtime/app.log'],
+                'process_identity_configured': True},
+                'edge': {'kind': 'process', 'process_names': ['edge.exe'],
+                    'event_logs_available': False, 'configuration_available': False,
+                    'text_logs_available': True, 'text_logs': ['D:/runtime/edge.log'],
+                    'process_identity_configured': True}},
             'configured_dependencies': []})),
         ('log', evidence(target_id=settings.PROBE_TARGET_ID, operation='text_logs', payload={
             'service': 'app', 'path': 'D:/runtime/app.log', 'lines': [json.dumps(event)]})),
@@ -82,3 +87,18 @@ def test_review_opening_asks_for_the_missing_piece_not_for_confirmation():
     assert '差一项' in text and '入口服务' in text
     assert '不得直接确认原因' in text
     assert '差一项' not in module._cause_review_opening({'code': ['ev-1']}, [])
+
+
+def test_engine_derives_the_missing_entry_log_read():
+    current = _config_evidence()
+    policy = module.cause_gap_followup(current, module.evidence_index(current))
+    assert policy and policy['selection']['kind'] == 'cause_gap_entry_log_check'
+    arguments = policy['check']['next_arguments']['probe_text_log']
+    assert arguments['service'] == 'edge' and arguments['path'] == 'D:/runtime/edge.log'
+    assert policy['check']['next_tools'] == ['probe_text_log']
+
+
+def test_no_gap_check_once_the_chain_is_complete():
+    current = _config_evidence(edge_log=503)
+    policy = module.cause_gap_followup(current, module.evidence_index(current))
+    assert policy is None or policy['selection']['kind'] != 'cause_gap_entry_log_check'

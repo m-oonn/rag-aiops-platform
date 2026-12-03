@@ -1024,6 +1024,46 @@ def _configuration_history_check(state, records):
     return None
 
 
+def _cause_gap_check(state, records):
+    """Derive the single read a near-complete direct cause is missing.
+
+    This is not a new hypothesis: it only fills the one gap the engine already
+    knows by name (for a rejected config value, the entry-side 503 log for the
+    same request id).  It is skipped once a complete chain exists or once the
+    same read has already been done.
+    """
+    from src.agent.aiops.probe_checks import completed_check_error
+    tracking = (state.get('investigation_memory') or {}).get('hypothesis_tracking') or {}
+    if tracking.get('identity_issues'):
+        return None  # 身份纠正优先，补缺口排在它后面
+    if any(_direct_cause_evidence(records, state).values()):
+        return None
+    gaps = direct_cause_gaps(records, state)
+    if not gaps:
+        return None
+    scope = state.get('target_resolution') or {}
+    services = (_text_log_path_context(state, records) or {}).get('services') or {}
+    allowed = list(scope.get('allowed_services') or [])
+    for gap in gaps:
+        candidates = [name for name in allowed if name != gap.get('service') and services.get(name)]
+        entry = 'edge' if 'edge' in candidates else (candidates[0] if candidates else None)
+        if not entry:
+            continue
+        arguments = {'service': entry, 'path': (services[entry] or [None])[0], 'lines': 50}
+        if not arguments['path']:
+            continue
+        check = {'next_check': f'读取 {entry} 日志，核对同一请求的入口记录',
+                 'next_tools': ['probe_text_log'],
+                 'discriminating_question': '入口服务是否对同一 request_id 返回 503',
+                 'expected_observation': '出现同一 request_id 的 503 记录即补齐直接原因链'}
+        merged = CandidateCheck.model_validate({**check,
+            'next_arguments': {'probe_text_log': arguments}}).model_dump()
+        if completed_check_error(merged, state, records):
+            continue
+        return check, arguments, {}
+    return None
+
+
 def dependency_followup_policy(state, records):
     """A bounded check justified by observations, independent of model candidate IDs."""
     from src.agent.aiops.probe_checks import progress_error, completed_check_error
@@ -1052,6 +1092,22 @@ def dependency_followup_policy(state, records):
                   '配置异常日志尚未由白名单配置快照交叉核对' if configuration else
                   '白名单 loopback 依赖 TCP 探测失败，尚无同端口监听快照' if listener else
                   '白名单 loopback 依赖 TCP 探测失败，继续核对显式映射的进程或允许日志'}}
+
+
+def cause_gap_followup(state, records):
+    """The one bounded read that completes a near-complete direct cause."""
+    from src.agent.aiops.probe_checks import completed_check_error
+    selected = _cause_gap_check(state, records)
+    if not selected:
+        return None
+    check, arguments, _ = selected
+    check = CandidateCheck.model_validate({**check,
+        'next_arguments': {check['next_tools'][0]: arguments}}).model_dump()
+    if completed_check_error(check, state, records) or followup_check_error(check, state):
+        return None
+    return {'check': check, 'selection': {
+        'kind': 'cause_gap_entry_log_check', 'arguments': arguments,
+        'reason': '直接原因链只差入口侧的同一请求 503 日志，读取入口日志补齐这条证据'}}
 
 
 def saved_candidate_followup(state, records):
@@ -4581,6 +4637,12 @@ def decide_from_evidence(state, proposed, records, *, previous_records=None,
     recovery_check = policy_check
     if tracking['identity_issues'] and not recovery_check:
         recovery_check = saved_candidate_followup(state, scoped_records)
+    # 补缺口只在前面的派生与身份纠正都没有结果、且模型自己提不出检查时接管这一轮。
+    if (settings.CAUSE_GAP_CHECK_ENABLED and not recovery_check and not tracking['identity_issues']
+            and not (decision.next_check.strip() or decision.next_tools or decision.next_arguments)):
+        gap_check = cause_gap_followup(state, scoped_records)
+        if gap_check:
+            recovery_check = policy_check = gap_check
     if recovery_check:
         for name, value in recovery_check['check'].items():
             setattr(decision, name, value)
