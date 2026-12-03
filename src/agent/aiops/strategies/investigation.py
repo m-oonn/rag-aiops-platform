@@ -2506,6 +2506,12 @@ def _latency_timeout_findings(records, state):
     if scope.get('status') != 'resolved':
         return []
     current = current_probe_records(records)
+    # 只认本轮观测窗口内的失败请求：日志文件可能被同一台机器上更早的轮次写过，
+    # 那些行虽然还在文件里，但不属于本次现场。窗口起点取本轮最早的非日志证据时间。
+    starts = [probe_collection_time(raw['collected_at']) for raw in
+              (json.loads(record['payload']) for record in current.values())
+              if raw.get('operation') != 'text_logs' and raw.get('collected_at')]
+    window_start = min(starts) if starts else None
     probes = []
     for evidence_id, record in current.items():
         raw = json.loads(record['payload'])
@@ -2513,6 +2519,9 @@ def _latency_timeout_findings(records, state):
         if (raw.get('data_source') != 'probe_target' or raw.get('truncated')
                 or not in_business_scope(raw, scope, current)
                 or raw.get('operation') != 'dependency_probe' or body.get('error')):
+            continue
+        # 只有“连得上但慢”才叫响应超时；连不上是可达性问题，耗时不能当响应时间用。
+        if body.get('tcp') != 'ok':
             continue
         elapsed = body.get('elapsed_ms')
         port = body.get('port')
@@ -2536,17 +2545,29 @@ def _latency_timeout_findings(records, state):
                 continue
             if not isinstance(event, dict) or event.get('error_type') != 'TimeoutError':
                 continue
+            if window_start is not None:
+                try:
+                    # 5 秒容差只吸收应用与采集侧的时间戳先后误差；更早的行属于历史。
+                    if (window_start - probe_collection_time(event.get('at') or '')).total_seconds() > 5:
+                        continue
+                except (TypeError, ValueError):
+                    continue
             if not isinstance(event.get('status'), int) or event['status'] < 500:
                 continue
             upstream = event.get('upstream') or {}
             request = event.get('upstream_request') or {}
+            service = body.get('service')
             budget = request.get('timeout_seconds')
             port = upstream.get('port')
             if (type(budget) is not float and type(budget) is not int) or isinstance(budget, bool) or budget <= 0:
                 continue
             if type(port) is not int:
                 continue
-            matches = [item for item in probes if item[4] == port and item[2].get('host') == upstream.get('host')]
+            # 探测对象不能是报错服务自己：同一端口上探自己也会“很慢”，
+            # 那是本服务的问题，不能当作它调用的下游很慢。
+            matches = [item for item in probes if item[4] == port
+                       and item[2].get('host') == upstream.get('host')
+                       and item[2].get('dependency') != service]
             if len({item[0] for item in matches}) > 1:
                 continue
             if not matches:
@@ -2554,7 +2575,6 @@ def _latency_timeout_findings(records, state):
             probe_id, probe_raw, probe_body, elapsed, _ = matches[0]
             if elapsed <= float(budget) * 1000:
                 continue
-            service = body.get('service')
             identity = (service, port, float(budget))
             if identity in seen:
                 continue

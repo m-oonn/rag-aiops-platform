@@ -1,5 +1,6 @@
 """依赖响应超过应用超时阈值的判定：测量在代码里做，模型只能引用结论。"""
 import json
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -25,10 +26,11 @@ def decision(**kwargs):
 
 
 def _latency_evidence(*, observed_ms=1218.8, probe_port=DOWNSTREAM_PORT, budget=0.5,
-                      error_type='TimeoutError', probe_service='downstream'):
+                      error_type='TimeoutError', probe_service='downstream', age_seconds=0):
     """一次超时请求 + 它所调用端点的探测结果。"""
     log_event = {
-        'at': '2026-11-11T08:09:27Z', 'pid': 17916, 'instance_id': 'instance-1',
+        'at': (datetime.now(timezone.utc) - timedelta(seconds=age_seconds)).isoformat(),
+        'pid': 17916, 'instance_id': 'instance-1',
         'event': 'request_completed', 'path': '/health', 'request_id': 'req-timeout-1',
         'status': 503, 'detail': 'upstream connection failed', 'duration_ms': budget * 1000 + 9,
         'error_type': error_type,
@@ -88,6 +90,11 @@ def test_probe_of_another_port_does_not_confirm_the_same_upstream():
 
 def test_non_timeout_errors_are_not_turned_into_a_latency_cause():
     assert _findings(_latency_evidence(error_type='ConnectionRefusedError')) == []
+
+
+def test_a_failure_from_before_this_run_is_not_treated_as_current():
+    """日志文件里可能留着更早轮次的行；它不属于本次观测窗口。"""
+    assert _findings(_latency_evidence(age_seconds=7200)) == []
 
 
 def test_the_chain_is_the_failed_request_and_the_matching_probe():
