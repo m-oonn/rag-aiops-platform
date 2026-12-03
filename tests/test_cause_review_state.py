@@ -18,6 +18,11 @@ def test_missing_chain_is_reported_as_such():
     assert check(cause_sets={}) == (False, 'no_complete_chain')
 
 
+def test_a_chain_that_is_one_piece_short_still_earns_a_review():
+    gaps = [{'code': 'configuration_value_rejected', 'service': 'app', 'missing': ['入口日志']}]
+    assert check(cause_sets={}, gaps=gaps) == (True, 'near_complete_chain')
+
+
 def test_an_intended_check_runs_before_the_one_terminal_review():
     assert check(next_check_error=True) == (False, 'next_check_first')
 
@@ -31,7 +36,15 @@ def test_a_claimed_cause_with_a_pending_plan_still_gets_reviewed():
 
 
 def test_review_runs_at_most_once():
-    assert check(correction={'status': 'requested'}) == (False, 'already_reviewed')
+    assert check(correction={'status': 'requested', 'phase': 'confirm'}) == (False, 'already_reviewed')
+
+
+def test_the_gap_review_does_not_consume_the_confirmation_review():
+    gap = {'status': 'requested', 'phase': 'gap'}
+    # 补证后链仍未齐：不再追问第二次
+    assert check(correction=gap, cause_sets={}) == (False, 'already_reviewed')
+    # 补证后链已齐：仍可做一次确认核对
+    assert check(correction=gap) == (True, 'requested')
 
 
 def test_confirmed_and_failed_runs_are_skipped_with_their_own_reason():

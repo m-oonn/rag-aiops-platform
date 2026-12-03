@@ -81,6 +81,13 @@ async def verify_graph(tools, output: Path, log: Path, scenario: str, knowledge_
             for index, (name, args) in enumerate(selected)])
 
     async def decide(llm, schema, prompt, inputs, **kwargs):
+        if 'references' not in inputs:
+            # 一次性结论核对（补证或确认）的提示形状与调查提示不同：本用例的固定决策器
+            # 不评价根因，也不提出新检查，直接以“已定位”收尾，保证流程可走完。
+            calls['decisions'] += 1
+            return investigation.InvestigationDecision(hypothesis='替代流程不评价根因',
+                conclusion_level='localized_fault',
+                localized_fault='入口返回 503；替代模型不评价根因')
         assert '手册不是现场事实' in inputs['references']
         assert 'downstream' in inputs['references']
         calls['decisions'] += 1

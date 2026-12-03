@@ -383,19 +383,36 @@ def _evidence_index(state, *, now=None, expired_only=False):
     return records
 
 
+def _cause_review_opening(cause_sets, missing):
+    """The first system sentence of the one terminal review, chosen by chain state."""
+    if cause_sets:
+        return '当前提议准备收束或调查即将结束；已有直接原因所需证据链通过完整性检查。'
+    if missing:
+        items = [f"{gap.get('code')}（{gap.get('service')}）还缺：{'、'.join(gap.get('missing') or [])}"
+                 for gap in missing]
+        return ('当前直接原因所需证据链差一项，先补齐再收束。具体缺项：' + '；'.join(items) + '。'
+                '本轮只提出一条能补齐上述缺项的具体检查（工具名与参数），不得直接确认原因；'
+                '若现有工具无法补齐，说明限制后诚实结束。')
+    return ('当前根因提议未通过完整性检查。collection_review列出已采集类别及缺项；有结果也不等于其值支持原因。'
+            '核对目标、时间、配置哈希、停止实例、同请求传播和原始值，先提出遗漏的合法检查，不得直接确认原因。')
+
+
 def cause_review_state(*, correction, failure, cause_sets, claimed_cause, has_plan,
-                       next_check_error, kind, identity_conflicts):
+                       next_check_error, kind, identity_conflicts, gaps=None):
     """Decide whether the one terminal cause review should run, and say why not.
 
     The reasons are recorded with the run so a chain that looked complete in the
     artifacts but never reached the review pass can be explained afterwards
-    instead of guessed at.
+    instead of guessed at.  A chain that is one piece short still earns one
+    review, but only to ask for that piece — never to confirm.
     """
     if correction:
-        return False, 'already_reviewed'
+        # 补证用的那一轮不占用确认用的那一轮：链补齐后仍可再核对一次。
+        if not (correction.get('phase') == 'gap' and cause_sets):
+            return False, 'already_reviewed'
     if failure:
         return False, 'investigation_failure'
-    if not (cause_sets or claimed_cause):
+    if not (cause_sets or claimed_cause or gaps):
         return False, 'no_complete_chain'
     if kind == 'confirmed_cause':
         return False, 'already_confirmed'
@@ -405,7 +422,7 @@ def cause_review_state(*, correction, failure, cause_sets, claimed_cause, has_pl
         return False, 'next_check_first'
     if has_plan and not claimed_cause:
         return False, 'plan_pending'
-    return True, 'requested'
+    return True, ('requested' if cause_sets else 'near_complete_chain')
 
 
 def diagnosis_result(state, decision, kind, records, reason='', *, tracking=None):
@@ -2967,14 +2984,10 @@ def _configuration_error_findings(records, state):
     return findings
 
 
-def _confirmed_configuration_cause_evidence(records, state):
-    """Return the chain for a configuration value the application itself rejected.
-
-    The paired finding already proves the log line and the independently read
-    snapshot describe the same file, field and value.  The cause still needs the
-    failed request that carried the value and the entry log for that request.
-    """
+def _configuration_cause_parts(records, state):
+    """For every config finding, the app-side and entry-side events already collected."""
     current = current_probe_records(records)
+    parts = []
     for finding in _configuration_error_findings(records, state):
         error = finding['configuration_error']
         source_hash = json.loads(finding['related_evidence'][0]['quote']).get('source_sha256')
@@ -3007,12 +3020,55 @@ def _confirmed_configuration_cause_evidence(records, state):
                         and event.get('path') == '/api/availability' and type(status) is int and status >= 500
                         and event.get('request_id')):
                     edge_events.append((evidence_id, event))
-        for app_id, app_event in app_events:
-            for edge_id, edge_event in edge_events:
+        parts.append({'finding': finding, 'app_events': app_events, 'edge_events': edge_events})
+    return parts
+
+
+def _confirmed_configuration_cause_evidence(records, state):
+    """Return the chain for a configuration value the application itself rejected.
+
+    The paired finding already proves the log line and the independently read
+    snapshot describe the same file, field and value.  The cause still needs the
+    failed request that carried the value and the entry log for that request.
+    """
+    for part in _configuration_cause_parts(records, state):
+        finding = part['finding']
+        for app_id, app_event in part['app_events']:
+            for edge_id, edge_event in part['edge_events']:
                 if app_event['request_id'] == edge_event['request_id']:
                     return {finding['evidence_id'],
                         *[item['evidence_id'] for item in finding['related_evidence']], app_id, edge_id}
     return set()
+
+
+def configuration_cause_gaps(records, state):
+    """What a near-complete configuration chain is still missing, in operator words."""
+    gaps = []
+    for part in _configuration_cause_parts(records, state):
+        app_requests = {event['request_id'] for _, event in part['app_events']}
+        edge_requests = {event['request_id'] for _, event in part['edge_events']}
+        missing = []
+        if not app_requests:
+            missing.append('应用自身记录该配置值被拒绝的失败请求日志（同 source_sha256、同字段、同值）')
+        if not (app_requests & edge_requests):
+            missing.append('入口服务对同一 request_id 返回 503 的日志')
+        if missing:
+            gaps.append({'code': 'configuration_value_rejected',
+                         'service': part['finding']['scope']['service'], 'missing': missing})
+    return gaps
+
+
+def direct_cause_gaps(records, state):
+    """Chains that are close but not complete; never used to confirm a cause."""
+    gaps = configuration_cause_gaps(records, state)
+    seen, unique = set(), []
+    for gap in gaps:
+        key = (gap['code'], gap['service'])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(gap)
+    return unique
 
 
 def _observation_conflicts(records, state):
@@ -4209,6 +4265,7 @@ class InvestigationStrategy(BaseReplanStrategy):
             cause_sets = {code: sorted(ids) for code, ids in _direct_cause_evidence(current_records, state).items() if ids}
             claimed_cause = ((decision.root_cause_code and decision.outcome == 'root_cause') or
                 (decision.conclusion_level == 'confirmed_cause' and decision.outcome != 'healthy'))
+            cause_gaps = direct_cause_gaps(current_records, state)
             cause_review_ready, cause_review_reason = cause_review_state(
                 correction=cause_correction,
                 failure=result.get('investigation_failure'),
@@ -4218,13 +4275,17 @@ class InvestigationStrategy(BaseReplanStrategy):
                 next_check_error=bool(decision.next_check.strip() and followup_check_error(
                     decision.model_dump(), state, require_concrete_checks=True)),
                 kind=result.get('diagnosis', {}).get('kind'),
-                identity_conflicts=candidate_identity_conflicts(state, decision))
+                identity_conflicts=candidate_identity_conflicts(state, decision),
+                gaps=cause_gaps)
             result.setdefault('investigation_memory', {})['cause_review'] = {
                 'status': 'requested' if cause_review_ready else 'skipped',
-                'reason': cause_review_reason, 'supported_codes': sorted(cause_sets)}
+                'reason': cause_review_reason, 'supported_codes': sorted(cause_sets),
+                'missing_cause_evidence': cause_gaps if (cause_review_ready and not cause_sets) else []}
             if cause_review_ready:
                 cause_reviewed = True
                 cause_correction = {'attempts': 1, 'status': 'requested', 'supported_causes': cause_sets,
+                    'phase': 'confirm' if cause_sets else 'gap',
+                    'missing_cause_evidence': cause_gaps if not cause_sets else [],
                     'registered_chains': _registered_cause_chains(current_records, state),
                     'validation_issues': result['investigation_memory'].get('validation_issues', []),
                     'validated_alternatives': deepcopy(result['investigation_memory']['alternatives']),
@@ -4276,9 +4337,7 @@ class InvestigationStrategy(BaseReplanStrategy):
                     ('human', '诊断请求：{input}\n本次目标与业务范围：{target_resolution}\n'
                      '此前已保存候选（ID及条件）：{saved_candidates}\n已完成检查：{checks}\n'
                      '允许工具及参数契约：{capabilities}\n已公开日志路径：{text_log_paths}'),
-                    ('system', ('当前提议准备收束或调查即将结束；已有直接原因所需证据链通过完整性检查。' if cause_sets else
-                                '当前根因提议未通过完整性检查。collection_review列出已采集类别及缺项；有结果也不等于其值支持原因。'
-                                '核对目标、时间、配置哈希、停止实例、同请求传播和原始值，先提出遗漏的合法检查，不得直接确认原因。')
+                    ('system', _cause_review_opening(cause_sets, cause_correction.get('missing_cause_evidence'))
                      + '允许一次结论核对。'
                      '下条消息只是校验反馈，不是新事实或预设答案。逐项读取所列原文，判断是否支持当前请求的直接原因。'
                      '若支持，自己填写root_cause、对应root_cause_code、outcome=root_cause、conclusion_level=confirmed_cause、'

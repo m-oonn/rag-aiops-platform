@@ -105,6 +105,12 @@ async def verify_mechanism_groups(tools, output, log, knowledge_tool, knowledge_
                     name, args = 'probe_dependency_probe', {'dependency': 'downstream'}
                 return AIMessage(content='', tool_calls=[{'id': 'fixed', 'name': name, 'args': args}])
             async def decide(llm, schema, prompt, inputs, **kwargs):
+                if 'knowledge' not in inputs:
+                    # 一次性结论核对（补证或确认）的输入形状与调查提示不同；
+                    # 本用例的固定决策器不评价根因，直接以“已定位”收尾。
+                    return inv.InvestigationDecision(hypothesis='未查清',
+                        conclusion_level='localized_fault',
+                        localized_fault='入口返回 503；固定决策结束')
                 decisions.append(json.loads(inputs['knowledge']))
                 assert decisions[-1] and 'localapp-guide' not in inputs['evidence']
                 # The scripted stop is sticky: a mechanism may pre-empt it once to
