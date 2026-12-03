@@ -4631,12 +4631,14 @@ def decide_from_evidence(state, proposed, records, *, previous_records=None,
         and not decision.next_check.strip() and not decision.next_tools
         and not decision.next_arguments)
     policy_check = None if model_terminal_cause else dependency_followup_policy(state, scoped_records)
-    # 补缺口只在模型自己提不出检查、且没有身份纠正时派生，并且要作为“策略选定检查”
-    # 参与本轮，这样机制审计会把它记为 policy_preempted，而不是一条无候选的事件。
+    # 补缺口只在模型自己提不出检查时派生，并作为“策略选定检查”参与本轮，机制审计因此
+    # 记为 policy_preempted。身份冲突时先看有没有可续跑的已存检查；没有才让补证接管。
     if (policy_check is None and not model_terminal_cause and settings.CAUSE_GAP_CHECK_ENABLED
-            and not candidate_identity_conflicts(state, decision)
             and not (decision.next_check.strip() or decision.next_tools or decision.next_arguments)):
-        policy_check = cause_gap_followup(state, scoped_records)
+        if candidate_identity_conflicts(state, decision):
+            policy_check = saved_candidate_followup(state, scoped_records)
+        if policy_check is None:
+            policy_check = cause_gap_followup(state, scoped_records)
     tracking = _apply_investigation_mechanisms(state, decision, scoped_records,
                                                policy_selected=bool(policy_check))
     tracking['concrete_checks_required'] = require_concrete_checks
