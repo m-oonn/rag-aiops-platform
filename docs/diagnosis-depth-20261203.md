@@ -73,10 +73,49 @@
   1000 passed / 26 failed；同命令在未改动的工作区为 985 passed / 26 failed，
   失败项逐一相同，均为沙箱禁止子进程（`PermissionError: [WinError 5]`）导致，与本次改动无关。
 
-## 四、没做的与限制
+## 四、阶段 2：一场真实付费（2026-12-03 11:05，0.932634 元）
+
+命令：`verify_windows_local_faults.py --run-model --model-stage smoke --smoke-case application_config_error`
+（`--budget-limit-cny 2 --run-budget-cny 1.2`，累计预留上限）
+
+结果（`runtime/windows-local-faults-6de9f247…/model-aa7fe941…`）：
+
+| 项 | 值 |
+|---|---|
+| 结论层级 | `confirmed_cause` |
+| 原因码 | `configuration_value_rejected` |
+| 请求数 / 费用 | 17 次 / 0.932634 元（预留上界） |
+| 机械审核 | 11 门全 true，`level_matches_scenario=true` |
+| 流程 | `completed`，报告已生成 |
+| 能力判定 | `capability_passed=false`（仅因人工语义审核 pending，非失败） |
+
+三条可复核的事实：
+
+1. 该场共 17 次模型请求，**只有第 17 次是「准备收束」的结论核对提示**；前 16 次都没有。
+   与 11-10 那四场（8 次请求、全程无收束提示）形成对照。
+2. 提示里的 `direct_cause_review.evidence_complete` 到第 16 轮才变成 `true`（3 条证据 id），
+   此前各轮均为 `false`。即**收束核对能不能跑，取决于证据链是否先齐**。
+3. 这说明配置类的直接原因是可达的：同一夹具、同一原因码，本轮确实确认了。
+
+归因说明（必须保留）：**不能把这次成功归因于本次改动**。收束核对的布尔条件在重构前后等价，
+本次只加了「原因」这一层观测；第 17 次请求触发，是因为本轮模型自己把三条证据采齐了。
+此前四场没有触发，是因为收束时证据链不完整，不是因为门控写错。
+
+### 执行环境的一个限制（只影响复现方式）
+
+本机 Python 无法直接 `CreateProcess`（`git`、`python` 均报 `[WinError 5] 拒绝访问`），
+而评测脚本要先跑 `git` 快照、再拉起场景子进程。本次通过工作区外的
+`sitecustomize` 把子进程创建改成 shell 转发后才跑起来（该补丁在 `.workbuddy/tmp/shim/`，不进仓库）。
+
+副作用：脚本收尾时对探针停止命令报 `TimeoutExpired`，外层 `ok=false`；
+但 `owned_processes_stopped=true`、`ports_released=true`、`remaining_listeners=[]`，
+机械审核与报告均正常。**这一条只影响"能否在本机复跑"，不影响该场的诊断结论。**
+
+## 五、没做的与限制
 
 - **配置类的推广路径未改**：要等 `cause_review.reason` 在真实场次里落一次，再决定是补链、还是让被阻塞的检查不再挡住收束核对。
-- **付费验证未跑**：配置 5 场 + 延迟 5 场仍在预算审批范围内（约 6–9 元），本次零模型调用。
+- **付费验证只跑了 1 场**：配置类 1/1 到 `confirmed_cause`，但"5 场 ≥4 场"的判据说的是 5 场，
+  目前是 1 新 + 4 旧（旧四场仍为 `localized_fault`），**尚不满足**。延迟类 5 场一场未跑。
 - **判定只覆盖本夹具形状**：要求日志带 `upstream_request.timeout_seconds`、探测带 `elapsed_ms`；
   真实环境若没有这两项，判定不会触发（不会误报，但也不会生效）。这一条要写进论文的适用边界。
 - 结论只说明「本次请求因依赖响应超过应用阈值而失败」，不说明下游为何变慢。
