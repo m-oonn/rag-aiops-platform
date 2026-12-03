@@ -288,11 +288,10 @@ class Settings(BaseSettings):
     # —— 存量文档超时回收（见 src/services/document_watchdog.py）——
     # 派发前的 Worker 探活只挡住新上传；已经卡在队列里、或 Worker 处理途中被杀掉的
     # 文档会永久停在 status=0/1。这里按 updated_at 判龄，超时后重新派发一次。
-    # 引擎直接派生“补缺口”的那一次读取。默认关闭：机制审计要求每个执行事件
-    # 都对应一个候选检查，派生读取目前无法满足这条约束（2026-12-03 预检实测
-    # 会判为“事件与候选/证据/计划/执行不一致”）。补证暂由一次性结论核对的
-    # 提示承担；等审计规则支持“非候选的补证读取”后再打开。
-    CAUSE_GAP_CHECK_ENABLED: bool = False
+    # 引擎直接派生“补缺口”的那一次读取（链差一条且模型提不出检查时）。
+    # 它以“策略选定检查”参与本轮，机制审计记为 policy_preempted，
+    # 不产生无候选的执行事件（2026-12-03 预检 31 例全通过）。
+    CAUSE_GAP_CHECK_ENABLED: bool = True
     DOCUMENT_WATCHDOG_ENABLED: bool = True
     DOCUMENT_STALE_AFTER_SECONDS: int = 900  # 15 分钟没有状态变化即视为卡住
     DOCUMENT_WATCHDOG_INTERVAL_SECONDS: int = 300

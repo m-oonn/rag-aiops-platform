@@ -190,6 +190,13 @@ async def verify_mechanism_groups(tools, output, log, knowledge_tool, knowledge_
                     planning_tools = ['probe_inventory'] + (['probe_list_evidence'] if 'probe_list_evidence' in tools else [])
                     assert [c['tool'] for c in calls[:len(planning_tools)]] == planning_tools
                     checks = calls[len(planning_tools):]
+                    # 引擎在“链差一条且模型提不出检查”时会派生一次入口日志补读；
+                    # 它是补证而不是候选检查，顺序校验前先摘出来，且最多一次。
+                    gap_reads = [item for item in checks
+                                 if item['tool'] == 'probe_text_log'
+                                 and (item.get('args') or {}).get('service') == 'edge']
+                    assert len(gap_reads) <= 1, gap_reads
+                    checks = [item for item in checks if item not in gap_reads]
                     expected_checks = [{'tool': 'search_knowledge_base', 'args': {'query': 'localapp availability', 'kb_id': 14}}]
                     if case != 'no_live_refutation' and 'probe_config_snapshot' in tools:
                         expected_checks.append({'tool': 'probe_config_snapshot', 'args': {'service': 'localapp'}})
@@ -215,7 +222,7 @@ async def verify_mechanism_groups(tools, output, log, knowledge_tool, knowledge_
                     ledger = run_store.list_evidence(tid, 1)
                     records = inv.evidence_index(final)
                     planned_evidence = (4 if case != 'no_live_refutation' and 'probe_config_snapshot' in tools else 3)
-                    assert len(ledger) == len(records) == planned_evidence + len(extra)
+                    assert len(ledger) == len(records) == planned_evidence + len(extra) + len(gap_reads)
                     for item in ledger:
                         saved = run_store.get_evidence(tid, item['evidence_id'], 1, include_raw=True)
                         validate_evidence(saved['raw'], target_id=settings.PROBE_TARGET_ID)

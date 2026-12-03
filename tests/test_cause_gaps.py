@@ -102,3 +102,13 @@ def test_no_gap_check_once_the_chain_is_complete():
     current = _config_evidence(edge_log=503)
     policy = module.cause_gap_followup(current, module.evidence_index(current))
     assert policy is None or policy['selection']['kind'] != 'cause_gap_entry_log_check'
+
+
+def test_engine_takes_over_the_round_when_the_model_has_no_check():
+    current = _config_evidence()
+    idle = module.InvestigationDecision(hypothesis='入口异常，暂不确定原因')
+    result = module.decide_from_evidence(current, idle, module.evidence_index(current))
+    assert result['plan'], result
+    memory = result['investigation_memory']
+    assert memory['policy_selected_check']['kind'] == 'cause_gap_entry_log_check'
+    assert memory['next_arguments']['probe_text_log']['service'] == 'edge'
