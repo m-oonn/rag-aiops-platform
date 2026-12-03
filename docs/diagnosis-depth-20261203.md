@@ -111,11 +111,35 @@
 但 `owned_processes_stopped=true`、`ports_released=true`、`remaining_listeners=[]`，
 机械审核与报告均正常。**这一条只影响"能否在本机复跑"，不影响该场的诊断结论。**
 
-## 五、没做的与限制
+## 五、延迟类两场：新原因码在真实运行中成立（2026-12-03 11:20）
+
+命令：`--run-model --model-stage latency --previous-cost <上一场 cost.json> --budget-limit-cny 4`
+批次：`runtime/windows-local-faults-b06d1d58…`
+
+| 场次 | 结论层级 | 原因码 | 请求 | 累计预留 | 机械审核 |
+|---|---|---|---|---|---|
+| 1 | `confirmed_cause` | `dependency_latency_exceeds_upstream_timeout` | 33 | 1.855276 元 | passed |
+| 2 | `confirmed_cause` | `dependency_latency_exceeds_upstream_timeout` | 41 | 2.193474 元 | passed |
+
+两场报告的开头都写清了同一组事实：请求在 `phase=receive_headers` 等响应头超时、
+应用记录的阈值 0.5s、上游是登记依赖 `downstream 127.0.0.1:11440`。
+这正是此前两场（8 月 11 日那批）只能写进 `limitations` 的那句话——现在它是一条可引用的结论。
+
+三点必须写清楚：
+
+1. **这是新增判定第一次在真实付费运行里生效**，不是回放；两场都通过 11 门机械审核。
+2. 判定链仍只有两条证据（失败请求日志 + 同一 host/port 的探测），模型不能只引其一：
+   `required_cause_evidence <= cited` 的既有守卫没放宽。
+3. 代价是每场多花约 0.6 元（本批 24 次请求 / 1.260840 元），因为确认前要多读一次配置与日志。
+
+至此今日累计：**3 场真实付费，3 场 `confirmed_cause`**（配置 1 + 延迟 2），
+累计预留 2.193474 元（41 次请求）。
+
+## 六、没做的与限制
 
 - **配置类的推广路径未改**：要等 `cause_review.reason` 在真实场次里落一次，再决定是补链、还是让被阻塞的检查不再挡住收束核对。
-- **付费验证只跑了 1 场**：配置类 1/1 到 `confirmed_cause`，但"5 场 ≥4 场"的判据说的是 5 场，
-  目前是 1 新 + 4 旧（旧四场仍为 `localized_fault`），**尚不满足**。延迟类 5 场一场未跑。
+- **付费验证只到 3 场**：配置 1/1、延迟 2/2 都到 `confirmed_cause`，但"每类 5 场"的判据还没凑满
+  （配置 1 新 + 4 旧，旧四场仍是 `localized_fault`；延迟 2 场）。按今日样本不能外推成功率。
 - **判定只覆盖本夹具形状**：要求日志带 `upstream_request.timeout_seconds`、探测带 `elapsed_ms`；
   真实环境若没有这两项，判定不会触发（不会误报，但也不会生效）。这一条要写进论文的适用边界。
 - 结论只说明「本次请求因依赖响应超过应用阈值而失败」，不说明下游为何变慢。
