@@ -91,6 +91,9 @@ _LEVEL_TAG_RE = re.compile(r"\[(error|warn|info)\]\s*", flags=re.IGNORECASE)
 #   - 窗口按标点切分，避免 `未发现异常，依赖不可用` 的否定串到下一个分句。
 _NEGATION_MARKERS = (
     "未复现", "未出现", "未发生", "未发现", "未检测到", "未观察到", "未被发现", "未见", "未找到",
+    # 裸「没有」「未有」本身即「无此现象」，不撞「无法连接」这类故障正证；
+    # 裸「无」仍不收（「无响应」「无法连接」是故障表述）。
+    "没有", "未有",
     "没有复现", "没有出现", "没有发生", "没有发现", "并未",
     "不存在", "未能", "无任何",
     "无关", "不相关", "不相干",
@@ -101,12 +104,32 @@ _NEGATION_MARKERS = (
 # 命中点前后各取多长文本来找否定标记（按分句截断后再判断）。
 _NEGATION_WINDOW = 12
 _CLAUSE_SPLIT_RE = re.compile(r"[，。；;、:：!?！？\n]")
+# 另起一行：顿号 **不是** 另起一个否定作用域。中文的并列项共享同一个前缀否定：
+#   「未发现线程池耗尽、堆栈异常或请求超时」
+# 里的「堆栈异常」「请求超时」同样被「未发现」管辖。
+# 第 7 次真实运行（default-3e45ec4c）在健康现场就是这样把这句读成了 h_app 的 support 1.0。
+# 转折词（但/却/然而/不过）算断开：「未发现异常，但接口又 503」的后半句不能被前半句否定。
+# 値得注意：这里**不**把裸「无」当否定标记。「无法连接」「服务无响应」是故障正证，
+# 把它们读成否定就是反向误伤。「无 A、无 B」形式建议写成「未发现 A、B」或「均无异常」。
+_CLAUSE_BREAK_RE = re.compile(r"[，。；;：：!?！？\n]|但|却|然而|不过")
+# 并列项共享前缀否定时，向左回溯的最大字符数。
+_NEGATION_LOOKBACK = 80
 
 
 def _clause_tail(text: str, start: int, width: int) -> str:
     """取 start 之前、同一分句内的最后 width 个字符。"""
     chunk = text[max(0, start - width):start]
     return _CLAUSE_SPLIT_RE.split(chunk)[-1]
+
+
+def _clause_prefix(text: str, start: int, width: int = _NEGATION_LOOKBACK) -> str:
+    """取 start 之前、同一分句内的文本（顿号不算分句边界）。
+
+    命中点在并列串的后几项时也要能回溯到整串的否定前缀，
+    所以这里用 80 字的宽度，不用 12 字的短窗口。
+    """
+    chunk = text[max(0, start - width):start]
+    return _CLAUSE_BREAK_RE.split(chunk)[-1]
 
 
 def _clause_head(text: str, end: int, width: int) -> str:
@@ -121,7 +144,7 @@ def _is_negated(text: str, start: int, end: int) -> bool:
     中文的否定标记可在词前（「未复现 503」）也可在词后（「503 未复现」「依赖不可用无关」），
     所以前后都要看；英文只收明确的"未观察到"型短语，不看裸 not。
     """
-    before = _clause_tail(text, start, _NEGATION_WINDOW)
+    before = _clause_prefix(text, start)
     after = _clause_head(text, end, _NEGATION_WINDOW)
     return any(m in before for m in _NEGATION_MARKERS) or any(
         m in after for m in _NEGATION_MARKERS
@@ -155,6 +178,10 @@ _SHELL_KEYS = ("query", "id", "call_uid", "tool_call_id")
 _SHELL_PAIR_RE = re.compile(
     r'\\*"(?:%s)\\*"\s*:\s*(?:\\*"(?:[^"\\]|\\.)*\\*"|[-+0-9.eE]+|true|false|null)' % "|".join(_SHELL_KEYS)
 )
+# 解析不了（被截断）时只能按行正则兜底。此时不仅要删 `query`/`id` 这些值，
+# 连**键名本身**也要删：`"endpoint": "http://…/health"` 的键名 `endpoint` 会命中
+# 服务接口假设的裸词，制造一条毫无现场依据的支持（web-c86594b3 报告第 8 步实测）。
+_KEY_NAME_RE = re.compile(r'\\*"[A-Za-z_][A-Za-z0-9_]*\\*"\s*:')
 # 助手的转述摘要会把查询语句原样回显成「搜索词「database OR redis」」（report_text.py
 # 的空结果模板）。那是我们怎么问的，不是现场观测，同样要在匹配前剥掉。
 _QUERY_ECHO_RE = re.compile(r"[，,]?\s*搜索词「[^」]*」")
@@ -211,10 +238,15 @@ def _strip_payload_shell(text: str) -> str:
         try:
             parsed = json.loads(stripped)
         except ValueError:
-            lines.append(_SHELL_PAIR_RE.sub(" ", stripped))
+            # 先删 query/id 的键值对，再删剩下的键名；顺序反了会让值失去键名可锚点。
+            lines.append(_KEY_NAME_RE.sub(" ", _SHELL_PAIR_RE.sub(" ", stripped)))
             continue
         leaves = _payload_leaves(parsed)
-        lines.append("\n".join(leaves) if leaves else stripped)
+        if not leaves:
+            # 结构能解析但全是布尔/空值：仍要把键名去掉再交给关键词匹配。
+            lines.append(_KEY_NAME_RE.sub(" ", _SHELL_PAIR_RE.sub(" ", stripped)))
+            continue
+        lines.append("\n".join(leaves))
     return "\n".join(lines) if lines else text
 
 

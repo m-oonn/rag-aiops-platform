@@ -1,0 +1,36 @@
+# 诊断结果
+
+<!-- diagnostic_meta: {"evidence_sufficiency": "ok", "note": "", "conclusion_state": "conclusive", "top_hypothesis": "外部依赖故障", "top_probability": 0.8172, "evidence_sources_missing": [], "ablation": {"hypothesis_protection": true, "evidence_gate": true, "degradation_label": true}} -->
+
+## 这次要查什么
+入口 6988 持续返回 HTTP 503，下游 6989 疑似不可达，请核查入口、下游依赖与日志。
+
+## 结论
+查下来，最像是 **外部依赖故障**（把握 82%）。依据在下面。
+
+## 关键证据
+- **先确认入口服务本身是否还活着：检查本机 6988 端口是否有服务在监听，并实际访问入口地址，记录返回的状态码和错误摘要。**——诊断结果：入口服务存活，但返回 503 1. 端口监听检查（127.0.0.1:6988） - **状态：open（有进程监听）** - 延迟 0 ms，无错误 - 结论：**入口服务进程仍在运行，未退出、未崩溃**，端口层面正常。 2. 入口地址实际访问（http://127.0.0.…
+- **接着探测本机 6989 端口是否有服务在监听，判断下游是连接被拒绝（服务没起来）还是连接超时（网络层不通）。**——诊断结果：下游 6989 端口连接被拒绝（服务未启动） 探测结果（127.0.0.1:6989）…
+- **如果下游端口有监听，再实际请求下游服务的健康检查地址，确认它自身是否健康、是否超时或报错。**——诊断结果：下游健康检查无法执行——服务未启动（TCP 层即被拒绝） 1. 前置条件复核（127.0.0.1:6989）…
+- **先找到入口服务对应的日志主题，再查看最近 15 分钟内的错误日志，重点看 503 报错和下游连接相关的错误信息。**——日志库里找到 0 个相关日志主题。（数据源备注：未找到服务 'web' 的日志主题）
+- **同时查看入口服务和下游服务最近 15 分钟的 CPU、内存使用情况，排除资源耗尽导致无法处理请求的可能。**——{"service_name":"downstream","metric_name":"memory_usage_percent","scenario":"prometheus","interval":"1m","data_source":"unavailable","aggregation":"per_series","data_points":[],"statistics":{"count":0,"mean":0.0,"max":0.0,"min":0.0,"p95":0.…
+
+## 参考知识库
+- 01-downstream-connectivity.pdf，第 1 页，chunk doc_21dcc03f-c5fe-40f5-9b1a-39f2faa6314e_chunk_0
+- demo-note.md，第 1 页，chunk doc_7ca48537-d27b-4684-b888-640b7afed913_chunk_0
+
+以上内容仅用于排查方向参考，现场指标、日志和变更证据优先。
+
+## 其他可能（目前证据不支持）
+- **基础设施/资源瓶颈**（把握 4%）
+- **应用层异常**（把握 4%）
+- **网络/连通性问题**（把握 4%）
+
+## 证据来源
+- 指标(Prometheus)：unavailable
+- 日志(Elasticsearch)：callable
+- 变更/发布事件：已注册（未核验）
+- 知识库/经验检索：已注册（未核验）
+- 站点/端口/接口探测：callable
+
+_——以上判断都基于本次真实采集的证据，可在证据时间线里逐条核对。_

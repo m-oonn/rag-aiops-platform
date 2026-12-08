@@ -787,3 +787,62 @@ def test_local_respond_does_not_claim_evidence_when_all_steps_empty():
     report = _local_respond(state, space)["response"]
     assert "没有拿到可核对的现场数据" in report
     assert "都基于本次真实采集的证据" not in report
+
+
+# ── F. 归一化陷阱: 零支持的假设不能靠 softmax 胜出 (2026-12-08) ──
+
+def test_local_respond_rejects_top_without_support_evidence():
+    """top 概率高但信念日志里没有任何 support → 不能写成根因结论。
+
+    真实事故 web-c86594b3: 全部假设 support 为空, 容器问题只因其余假设被泛词
+    contradictions 压低, softmax 后浮到 0.695 被当成结论。
+    """
+    state = {"input": "服务异常", "plan": [], "past_steps": [("检查服务", "5xx 上升")], "response": ""}
+    space = [{"id": "h_container", "name": "容器问题", "probability": 0.695,
+              "evidence_log": [{"relation": "contradict", "strength": 0.5, "step": 4}]},
+             {"id": "h_infra", "name": "基础设施/资源瓶颈", "probability": 0.102,
+              "evidence_log": [{"relation": "contradict", "strength": 0.55, "step": 4}]}]
+    result = _local_respond(state, space)
+    report = result["response"]
+    assert "## 结论（未获支持）" in report
+    assert "最像是" not in report
+    assert '"conclusion_state": "no_support"' in report
+
+
+def test_local_respond_accepts_top_with_support_evidence():
+    """有真实支持证据时, 高概率照常给结论(门禁只挡"零支持")。"""
+    state = {"input": "服务异常", "plan": [], "past_steps": [("检查服务", "5xx 上升")], "response": ""}
+    space = [{"id": "h_dep", "name": "外部依赖故障", "probability": 0.72,
+              "evidence_log": [{"relation": "support", "strength": 0.8, "step": 2},
+                               {"relation": "contradict", "strength": 0.5, "step": 4}]}]
+    result = _local_respond(state, space)
+    report = result["response"]
+    assert "## 结论（未获支持）" not in report
+    assert "最像是 **外部依赖故障**" in report
+    assert '"conclusion_state": "conclusive"' in report
+
+
+def test_local_respond_tolerates_space_without_evidence_log():
+    """旧快照/手工构造的假设 dict 没有 evidence_log 键时不做门禁, 保持原行为。"""
+    state = {"input": "服务异常", "plan": [], "past_steps": [("检查服务", "5xx 上升")], "response": ""}
+    space = [{"id": "h_app", "name": "应用层异常", "probability": 0.80}]
+    report = _local_respond(state, space)["response"]
+    assert "## 结论（未获支持）" not in report
+    assert "最像是 **应用层异常**" in report
+
+
+def test_local_respond_does_not_claim_evidence_when_top_unsupported():
+    """观测存在但没一条支持 top 时, 结尾不能说"都基于本次真实采集的证据"。
+
+    round9 真实页面: 报告已写「结论（未获支持）」，结尾却仍宣称基于真实证据，
+    同一份报告自相矛盾。
+    """
+    state = {"input": "服务异常", "plan": [], "past_steps": [("检查端口", "端口均在监听")], "response": ""}
+    space = [{"id": "h_infra", "name": "基础设施/资源瓶颈", "probability": 0.22,
+              "evidence_log": [{"relation": "contradict", "strength": 0.55, "step": 2}]},
+             {"id": "h_net", "name": "网络/连通性问题", "probability": 0.22,
+              "evidence_log": [{"relation": "contradict", "strength": 0.55, "step": 2}]}]
+    report = _local_respond(state, space)["response"]
+    assert "## 结论（未获支持）" in report
+    assert "都基于本次真实采集的证据" not in report
+    assert "不是根因结论" in report

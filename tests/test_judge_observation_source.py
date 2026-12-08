@@ -70,8 +70,32 @@ def test_judge_uses_raw_evidence_when_switch_on(monkeypatch) -> None:
 
     asyncio.run(strat.decide(_make_state()))
     assert len(j.seen) == 1
-    assert "dial tcp 10.0.4.55:443 handshake stalled" in j.seen[0]  # 优先吃原文
-    assert "LLM 转述" in j.seen[0]                                  # 转述作为补充仍在
+    assert j.seen[0] == "dial tcp 10.0.4.55:443 handshake stalled"  # 只吃原文
+    assert "LLM 转述" not in j.seen[0]                              # 摘要不得混入证据
+
+
+def test_transcript_is_not_mixed_into_evidence(monkeypatch) -> None:
+    """转述里的假设清单/待排查项不是现场观测，不能进裁判输入。
+
+    round8 实测：原始返回干净，但 LLM 总结写了「线程池耗尽 / GC 停顿 / 5xx」，
+    拼接进裁判后健康现场被判成应用层异常 70%。
+    """
+    j = _RecordingJudge()
+    strat = DynamicClassificationStrategy(judge=j)
+    monkeypatch.setattr(settings, "ENABLE_RAW_EVIDENCE_FOR_JUDGE", True)
+    monkeypatch.setattr(strat, "_init_hypotheses", lambda *a, **k: None)
+    strat.manager.add_hypotheses([Hypothesis(id="h1", name="应用层异常", probability=0.2)])
+    state = {
+        "input": "服务异常",
+        "plan": ["检查端口"],
+        "past_steps": [("检查端口", "进程可能卡死、线程池耗尽、GC 停顿、出现 5xx")],
+        "raw_evidence": [("检查端口", '{"port": 6988, "open": true, "status": "healthy"}')],
+    }
+
+    asyncio.run(strat.decide(state))
+    assert "线程池" not in j.seen[0]
+    assert "5xx" not in j.seen[0]
+    assert "healthy" in j.seen[0]
 
 
 def test_missing_raw_does_not_borrow_other_step(monkeypatch):

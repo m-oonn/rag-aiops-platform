@@ -73,3 +73,46 @@ def test_fallback_keywords_are_negation_aware() -> None:
     h = Hypothesis(id="x", name="网络/连通性问题")
     evidences = judge.judge([h], "connection refused 未出现，网络正常")
     assert not any(ev.relation == "support" for ev in evidences)
+
+
+# ── 枚举否定：并列短语共享同一个否定前缀（2026-12-08）────────────
+# 第 7 次真实运行（default-3e45ec4c）在健康现场把
+#   「未发现线程池耗尽、堆栈异常或请求超时」
+# 读成 h_app 的 support 1.0：顿号 `、` 被当成分句边界，后半句脱离了
+# 「未发现」的管辖范围。中文的并列项共享前缀否定，顿号不是分句边界。
+ENUMERATED_NEGATIONS = [
+    "未发现线程池耗尽、堆栈异常或请求超时",
+    "健康检查结果：两个服务探测全部通过，未发现线程池耗尽、堆栈异常或请求超时。",
+    "没有线程池耗尽、堆栈异常或请求超时",
+    "未见 database、redis 或连接池异常",
+]
+
+
+@pytest.mark.parametrize("observation", ENUMERATED_NEGATIONS)
+def test_enumerated_negation_covers_all_items(observation: str) -> None:
+    """并列项共享否定前缀：`未发现 A、B 或 C` 里的 B、C 同样被否定。"""
+    judge = EvidenceJudge()
+    h = Hypothesis(
+        id="h_app",
+        name="应用层异常",
+        expected_findings=["线程", "线程池", "堆栈", "请求超时", "死锁"],
+        contradictions=["应用正常", "接口正常"],
+    )
+    evidences = judge.judge([h], observation)
+    assert not any(ev.relation == "support" for ev in evidences), (
+        f"枚举否定仍被判为支持：{observation}"
+    )
+
+
+def test_enumerated_negation_does_not_swallow_later_clause() -> None:
+    """否定只覆盖并列项，不能越过逗号/转折词污染后面的真故障分句。"""
+    judge = EvidenceJudge()
+    h = Hypothesis(
+        id="h_app",
+        name="应用层异常",
+        expected_findings=["线程池", "堆栈"],
+        contradictions=["应用正常"],
+    )
+    # 转折词之后的真故障分句必须仍然构成支持：否定只覆盖它自己的并列串。
+    evidences = judge.judge([h], "未发现堆栈异常、线程池正常，但线程池耗尽了")
+    assert any(ev.relation == "support" for ev in evidences), "转折后的正向证据被误伤"

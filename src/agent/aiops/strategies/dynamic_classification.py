@@ -74,13 +74,11 @@ _DEFAULT_HYPOTHESES: List[Hypothesis] = [
             # 症状-根因降级：观测已明确指向应用层根因(死循环/死锁)时,
             # CPU/内存高只是**次生症状**, 不再作为独立根因证据(late_surge 对抗场景)。
             "死循环", "死锁",
-            # 容器层明确信号(kubelet/驱逐/OOMKilled/Pod)出现时, 不是泛资源瓶颈
-            "kubelet", "evicted", "oomkilled", "被驱逐", "驱逐", "容器", "pod",
+            # 容器层明确信号(kubelet/驱逐/OOMKilled)出现时, 不是泛资源瓶颈
+            "kubelet", "evicted", "oomkilled", "被驱逐", "驱逐",
             # 容器驱逐触发条件(node/disk/memory pressure)属容器层现象, 非泛资源瓶颈
             # (修复 909 盲测: LLM/规则裁判曾把 "node memory pressure" 当资源瓶颈支持)
             "memory pressure", "disk pressure", "node pressure",
-            # 接口层症状(p99/fallback/错误率)→ 非资源瓶颈(单观测下压先验优势)
-            "p99", "fallback", "错误率",
         ],
         probability=0.20,
         protection_rounds=2,
@@ -108,9 +106,9 @@ _DEFAULT_HYPOTHESES: List[Hypothesis] = [
         ],
         contradictions=["app 正常", "应用正常", "无错误", "线程正常", "无死锁",
                         # 接口场景旁证: 熔断/降级/接口恢复 → 接口层而非应用代码异常
-                        "熔断", "降级", "fallback", "接口正常", "接口恢复", "错误率回落",
+                        "熔断", "降级", "接口正常", "接口恢复",
                         # 容器层明确信号 → 非应用代码异常(防 crash 单命中抢容器场景)
-                        "kubelet", "evicted", "oomkilled", "被驱逐", "驱逐", "容器", "pod",
+                        "kubelet", "evicted", "oomkilled", "被驱逐", "驱逐",
                         # GC/内存分配阻塞 → 资源瓶颈而非应用层线程问题(707 修复, 2026-09-16)
                         "gc pause", "blocked on allocation"],
         probability=0.20,
@@ -137,9 +135,7 @@ _DEFAULT_HYPOTHESES: List[Hypothesis] = [
             # 中文网络症状词(修复 e2e_net/firewall 场景):
             "网络超时", "连接超时", "连接失败", "连接中断",
         ],
-        contradictions=["网络正常", "连接正常", "无超时",
-                        # 接口层症状 → 非链路/传输层问题
-                        "p99", "fallback", "错误率"],
+        contradictions=["网络正常", "连接正常", "无超时"],
         probability=0.20,
         protection_rounds=2,
     ),
@@ -168,9 +164,7 @@ _DEFAULT_HYPOTHESES: List[Hypothesis] = [
             "config revision", "config mismatch", "rate limit",
             "timeout setting", "throttl",
         ],
-        contradictions=["配置正确", "配置匹配", "阈值合理", "无明显异常",
-                        # 接口层症状 → 非配置错误
-                        "p99", "fallback", "错误率"],
+        contradictions=["配置正确", "配置匹配", "阈值合理", "无明显异常"],
         probability=0.20,
         protection_rounds=2,
     ),
@@ -203,8 +197,6 @@ _DEFAULT_HYPOTHESES: List[Hypothesis] = [
             "查询正常", "响应正常", "无慢查询", "无锁等待", "无降级", "无异常",
             # 接口场景旁证: 接口已恢复/错误率回落 → 不是依赖持续故障
             "接口正常", "接口恢复", "错误率回落",
-            # 接口层症状词 → 非外部依赖故障(服务自身接口熔断/降级 ≠ 依赖故障):
-            "p99", "fallback", "接口 错误率", "接口 耗时", "接口 平均", "错误率",
         ],
         probability=0.20,
         protection_rounds=2,
@@ -372,6 +364,20 @@ def _observation_is_empty(result: object) -> bool:
     return any(marker in text for marker in _EMPTY_OBSERVATION_MARKERS)
 
 
+def _hypothesis_has_support(top: dict | None) -> bool | None:
+    """top 假设是否握有正面支持证据。
+
+    返回 None = 这条假设没有信念日志可查（旧快照/手工构造的调用方），不做判定，
+    以免把"没带证据日志"误当成"没有支持证据"。
+    """
+    if not top:
+        return None
+    log = top.get("evidence_log")
+    if not isinstance(log, list):
+        return None
+    return any(isinstance(ev, dict) and ev.get("relation") == "support" for ev in log)
+
+
 # ── 变更观测边界 ────────────────────────────────────────────────
 _CHANGE_ABSENT_MARKERS = ("无变更", "未发现变更", "没有变更", "无发布记录", "无部署记录",
                           "未发生变更", "窗口内无变更", "无任何变更", "未命中")
@@ -464,11 +470,18 @@ def _local_respond(
     # 结论判定优先复用:提前计算 top 假设,供报告正文与结构化元数据共用
     ranked = sorted(hypothesis_space, key=lambda h: h["probability"], reverse=True) if hypothesis_space else []
     top = ranked[0] if ranked else None
+    # 归一化陷阱: 全部假设都没拿到支持证据时, 唯一没被打成反证的那个会靠 softmax
+    # 浮到 top（web-c86594b3 实测 0.695，其支持证据数为 0）。这种"只是没被否定"
+    # 不能当成结论。
+    top_has_support = _hypothesis_has_support(top)
+    top_unsupported = top_has_support is False
 
     # 结构化元数据(供程序消费,不渲染): 证据充分性状态 + 结论类型 + 判定结果。
     # 以 Markdown HTML 注释块嵌入报告头部,人类阅读不受影响,程序可用正则/JSON 提取。
     if top is None:
         conclusion_state = "no_hypothesis"
+    elif top_unsupported:
+        conclusion_state = "no_support"
     elif has_sufficiency_issue:
         conclusion_state = ("insufficient" if top["probability"] < _RESPOND_CONFIDENCE_FLOOR
                             else "conclusive_uncertain")
@@ -499,7 +512,15 @@ def _local_respond(
 
     # 结论：优先给出根因判定与置信度，避免只给步骤清单不给结论
     if hypothesis_space:
-        if top and top["probability"] >= _RESPOND_CONFIDENCE_FLOOR and not has_sufficiency_issue:
+        if top and top_unsupported:
+            # 没有正面支持证据，概率只是"别人被否掉"后的相对排序，不能当结论。
+            report += (
+                f"## 结论（未获支持）\n"
+                f"这次没法把根因咬死：**{top['name']}** 虽然排在第一（{top['probability']:.0%}），"
+                f"但没有任何观测是支持它的——它只是别的假设被否定后排上来的，"
+                f"这个排序不是根因结论。建议补齐能区分这几类问题的观测后再判断。\n\n"
+            )
+        elif top and top["probability"] >= _RESPOND_CONFIDENCE_FLOOR and not has_sufficiency_issue:
             # 正常或"降级但证据充分":都输出结论;降级时附加可审计标注
             if is_degraded:
                 report += (
@@ -564,8 +585,15 @@ def _local_respond(
     # 证据来源标注: 明确本次可用/缺席的证据源,让结论的可信边界可见(静默失效可见化)
     report += format_availability_note(availability)
     # 没有任何可核对数据时不能宣称"基于本次真实采集的证据"——本轮就没有证据。
+    # 观测都不为空、却没有任何一条能支持 top 时同样不能说"都基于真实证据"：
+    # 那种结论是归一化排出来的，不是证据推出来的（round9 实测）。
     if past_steps and all(_observation_is_empty(result) for _, result in past_steps):
         report += "_——以上判断没有拿到可核对的现场数据，把握来自症状先验，请补齐观测后再复核。_"
+    elif top_unsupported:
+        report += (
+            "_——本次观测已经采集到，但没有一条指向上面的排序；"
+            "该排序只是排除法之后剩下的候选，不是根因结论。_"
+        )
     else:
         report += "_——以上判断都基于本次真实采集的证据，可在证据时间线里逐条核对。_"
     return {"response": report}
@@ -707,15 +735,17 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
             #   past_steps 存的是 executor 让 LLM 写的自然语言总结，原始日志的鉴别关键词
             #   （kubelet/evicted/dial tcp 等）会在转述时被稀释成中文通用词，导致规则裁判
             #   关键词匹配失效、全倒向"外部依赖故障"（实测命中率 25%）。
-            #   ENABLE_RAW_EVIDENCE_FOR_JUDGE 开启时优先采信未加工的原始工具返回，
-            #   并把转述文本作为补充拼接（保留 LLM 可能抽取出的、原文没有的语义线索）。
+            #   ENABLE_RAW_EVIDENCE_FOR_JUDGE 开启时**只**采信未加工的原始工具返回；
+            #   取不到原文（旧状态、工具无返回）时才回退到转述文本。
+            #   2026-12-08 修正：原先把转述作为"补充"拼接，但转述里含
+            #   「线程池耗尽 / GC 停顿 / 5xx」这类**假设清单与待排查项**，不是现场观测，
+            #   规则裁判会把它当支持证据（round8 健康现场因此判出应用层异常 70%）。
+            #   摘要是"模型对观测的解释"，让解释与观测一起进裁判等于自证，故不再拼接。
             judge_observation = latest_result
             raw_for_step = self._raw_evidence_for(latest_step, state, index)
             if getattr(settings, "ENABLE_RAW_EVIDENCE_FOR_JUDGE", False):
                 if raw_for_step:
-                    judge_observation = (
-                        f"{raw_for_step}\n\n[补充: 助手对该步骤的文字总结]\n{latest_result}"
-                    )
+                    judge_observation = raw_for_step
 
             evidences = await self.judge.judge_async(
                 (self.manager.get_active_hypotheses() if settings.ABLATION_DISABLE_HYPOTHESIS_PROTECTION

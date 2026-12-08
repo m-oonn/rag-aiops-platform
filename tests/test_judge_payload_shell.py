@@ -79,9 +79,16 @@ def test_plain_transcript_passes_through() -> None:
 
 
 def test_truncated_payload_falls_back_to_key_stripping() -> None:
-    """整块 JSON 解析不了时，仍要删掉查询回显，且不因解析失败而抛错。"""
+    """整块 JSON 解析不了时，仍要删掉查询回显与键名，且不因解析失败而抛错。
+
+    截断串走的是正则兜底：`query` 的键值对删掉，剩余键名（`topic_id`/`logs`）也删掉——
+    键名会命中假设的裸词（`endpoint`、`fd` 就是这么来的），值本身才是现场内容。
+    """
     truncated = '{"topic_id": "x", "query": "database OR redis", "logs": [{"messa'
     cleaned = _strip_payload_shell(truncated)
     assert '"query"' not in cleaned
     assert "database OR redis" not in cleaned
-    assert "topic_id" in cleaned  # 正文部分保留，不做二次破坏
+    assert "topic_id" not in cleaned
+    assert "logs" not in cleaned
+    assert '"x"' in cleaned  # 值保留，不做二次破坏
+    assert "messa" in cleaned
