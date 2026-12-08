@@ -25,7 +25,8 @@ MODEL_CONTRACT = 'core-facts-v1'
 _session = ContextVar('report_model_session', default=None)
 _DIRECT_CODES = {'configuration_error_log_matches_snapshot', 'service_not_running',
     'configured_process_not_observed', 'port_not_listening', 'expected_port_not_listening',
-    'dependency_tcp_failed', 'port_owner_mismatch', 'configured_downstream_endpoint_mismatch'}
+    'dependency_tcp_failed', 'port_owner_mismatch', 'configured_downstream_endpoint_mismatch',
+    'dependency_latency_exceeds_upstream_timeout'}
 
 
 class ReportLayout(BaseModel):
@@ -78,6 +79,11 @@ def _fact_text(finding, record):
             detail += f'（HTTP {status}）'
     elif code == 'configured_downstream_endpoint_mismatch':
         detail = finding['summary']
+    elif code == 'dependency_latency_exceeds_upstream_timeout':
+        latency = finding['latency_timeout']
+        detail = (f'{latency["dependency"]} {latency["host"]}:{latency["port"]} 实测 '
+                  f'{latency["observed_ms"]:.0f}ms，超过应用记录的 {latency["budget_ms"]:.0f}ms '
+                  f'超时阈值；应用日志记录 {latency["error_type"]}（HTTP {latency["status"]}）')
     else:
         detail = finding['summary']
     return f"{label}：{detail} [{finding['evidence_id']}]"

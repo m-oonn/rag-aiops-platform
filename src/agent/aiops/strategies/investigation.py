@@ -104,10 +104,11 @@ class InvestigationDecision(BaseModel):
     expected_observation: str = Field(default='', description='next_check非空时必填：什么实际工具结果会改变判断')
     root_cause: str = ""
     root_cause_code: Literal['', 'configured_downstream_endpoint_mismatch', 'downstream_stopped_after_request',
-                             'configuration_value_rejected', 'registered_service_stopped',
+                             'configuration_value_rejected', 'dependency_latency_exceeds_upstream_timeout',
+                             'registered_service_stopped',
                              'registered_host_rejected', 'registered_dependency_endpoint_mismatch',
                              'registered_authentication_rejected', 'registered_static_mount_mismatch'] = Field(default='',
-        description='直接原因：端点错配、下游收到停止请求后退出、配置值被拒绝加载，或登记服务当前停止造成对应访问不可用；不裁决变更者、停止发起者或动机')
+        description='直接原因：端点错配、下游收到停止请求后退出、配置值被拒绝加载、依赖响应超过应用记录的阈值，或登记服务当前停止造成对应访问不可用；不裁决变更者、停止发起者或动机')
     cause_subject: str = Field(default='', description='通用登记原因必须填写已核验链中的subject服务名；旧原因可留空')
     supporting_evidence: list[Citation] = Field(default_factory=list,
         description='最终结论必填实际证据ID及逐字引用；healthy须覆盖每个允许依赖及服务进程，不能只在hypothesis文字中叙述')
@@ -380,6 +381,48 @@ def _evidence_index(state, *, now=None, expired_only=False):
                     if key in payload.get('payload', {})},
             }
     return records
+
+
+def _cause_review_opening(cause_sets, missing):
+    """The first system sentence of the one terminal review, chosen by chain state."""
+    if cause_sets:
+        return '当前提议准备收束或调查即将结束；已有直接原因所需证据链通过完整性检查。'
+    if missing:
+        items = [f"{gap.get('code')}（{gap.get('service')}）还缺：{'、'.join(gap.get('missing') or [])}"
+                 for gap in missing]
+        return ('当前直接原因所需证据链差一项，先补齐再收束。具体缺项：' + '；'.join(items) + '。'
+                '本轮只提出一条能补齐上述缺项的具体检查（工具名与参数），不得直接确认原因；'
+                '若现有工具无法补齐，说明限制后诚实结束。')
+    return ('当前根因提议未通过完整性检查。collection_review列出已采集类别及缺项；有结果也不等于其值支持原因。'
+            '核对目标、时间、配置哈希、停止实例、同请求传播和原始值，先提出遗漏的合法检查，不得直接确认原因。')
+
+
+def cause_review_state(*, correction, failure, cause_sets, claimed_cause, has_plan,
+                       next_check_error, kind, identity_conflicts, gaps=None):
+    """Decide whether the one terminal cause review should run, and say why not.
+
+    The reasons are recorded with the run so a chain that looked complete in the
+    artifacts but never reached the review pass can be explained afterwards
+    instead of guessed at.  A chain that is one piece short still earns one
+    review, but only to ask for that piece — never to confirm.
+    """
+    if correction:
+        # 补证用的那一轮不占用确认用的那一轮：链补齐后仍可再核对一次。
+        if not (correction.get('phase') == 'gap' and cause_sets):
+            return False, 'already_reviewed'
+    if failure:
+        return False, 'investigation_failure'
+    if not (cause_sets or claimed_cause or gaps):
+        return False, 'no_complete_chain'
+    if kind == 'confirmed_cause':
+        return False, 'already_confirmed'
+    if identity_conflicts:
+        return False, 'candidate_identity_conflict'
+    if next_check_error:
+        return False, 'next_check_first'
+    if has_plan and not claimed_cause:
+        return False, 'plan_pending'
+    return True, ('requested' if cause_sets else 'near_complete_chain')
 
 
 def diagnosis_result(state, decision, kind, records, reason='', *, tracking=None):
@@ -981,6 +1024,46 @@ def _configuration_history_check(state, records):
     return None
 
 
+def _cause_gap_check(state, records):
+    """Derive the single read a near-complete direct cause is missing.
+
+    This is not a new hypothesis: it only fills the one gap the engine already
+    knows by name (for a rejected config value, the entry-side 503 log for the
+    same request id).  It is skipped once a complete chain exists or once the
+    same read has already been done.
+    """
+    from src.agent.aiops.probe_checks import completed_check_error
+    tracking = (state.get('investigation_memory') or {}).get('hypothesis_tracking') or {}
+    if tracking.get('identity_issues'):
+        return None  # 身份纠正优先，补缺口排在它后面
+    if any(_direct_cause_evidence(records, state).values()):
+        return None
+    gaps = direct_cause_gaps(records, state)
+    if not gaps:
+        return None
+    scope = state.get('target_resolution') or {}
+    services = (_text_log_path_context(state, records) or {}).get('services') or {}
+    allowed = list(scope.get('allowed_services') or [])
+    for gap in gaps:
+        candidates = [name for name in allowed if name != gap.get('service') and services.get(name)]
+        entry = 'edge' if 'edge' in candidates else (candidates[0] if candidates else None)
+        if not entry:
+            continue
+        arguments = {'service': entry, 'path': (services[entry] or [None])[0], 'lines': 50}
+        if not arguments['path']:
+            continue
+        check = {'next_check': f'读取 {entry} 日志，核对同一请求的入口记录',
+                 'next_tools': ['probe_text_log'],
+                 'discriminating_question': '入口服务是否对同一 request_id 返回 503',
+                 'expected_observation': '出现同一 request_id 的 503 记录即补齐直接原因链'}
+        merged = CandidateCheck.model_validate({**check,
+            'next_arguments': {'probe_text_log': arguments}}).model_dump()
+        if completed_check_error(merged, state, records):
+            continue
+        return check, arguments, {}
+    return None
+
+
 def dependency_followup_policy(state, records):
     """A bounded check justified by observations, independent of model candidate IDs."""
     from src.agent.aiops.probe_checks import progress_error, completed_check_error
@@ -1009,6 +1092,22 @@ def dependency_followup_policy(state, records):
                   '配置异常日志尚未由白名单配置快照交叉核对' if configuration else
                   '白名单 loopback 依赖 TCP 探测失败，尚无同端口监听快照' if listener else
                   '白名单 loopback 依赖 TCP 探测失败，继续核对显式映射的进程或允许日志'}}
+
+
+def cause_gap_followup(state, records):
+    """The one bounded read that completes a near-complete direct cause."""
+    from src.agent.aiops.probe_checks import completed_check_error
+    selected = _cause_gap_check(state, records)
+    if not selected:
+        return None
+    check, arguments, _ = selected
+    check = CandidateCheck.model_validate({**check,
+        'next_arguments': {check['next_tools'][0]: arguments}}).model_dump()
+    if completed_check_error(check, state, records) or followup_check_error(check, state):
+        return None
+    return {'check': check, 'selection': {
+        'kind': 'cause_gap_entry_log_check', 'arguments': arguments,
+        'reason': '直接原因链只差入口侧的同一请求 503 日志，读取入口日志补齐这条证据'}}
 
 
 def saved_candidate_followup(state, records):
@@ -2465,7 +2564,129 @@ def _localized_findings(records, state):
             if clue.get('code') in allowed and not any(
                 clue['evidence_id'] in conflict['evidence_ids']
                 and fields.get(clue['code']) == conflict['field'] for conflict in conflicts)]
-    return clues + _configuration_error_findings(records, state) + _downstream_endpoint_mismatch_findings(records, state)
+    return clues + _configuration_error_findings(records, state) + _downstream_endpoint_mismatch_findings(records, state) + _latency_timeout_findings(records, state)
+
+
+def _latency_timeout_findings(records, state):
+    """Compare one timed-out request with the probe of the endpoint it called.
+
+    The application records its own timeout budget on the failed request and the
+    probe records how long that endpoint actually took.  The comparison is done
+    here, in code, so the model never has to infer "slow" from prose: either the
+    measured time exceeds the recorded budget or the finding does not exist.
+    """
+    scope = state.get('target_resolution') or {}
+    if scope.get('status') != 'resolved':
+        return []
+    current = current_probe_records(records)
+    # 只认本轮观测窗口内的失败请求：日志文件可能被同一台机器上更早的轮次写过，
+    # 那些行虽然还在文件里，但不属于本次现场。窗口起点取本轮最早的非日志证据时间。
+    starts = [probe_collection_time(raw['collected_at']) for raw in
+              (json.loads(record['payload']) for record in current.values())
+              if raw.get('operation') != 'text_logs' and raw.get('collected_at')]
+    window_start = min(starts) if starts else None
+    probes = []
+    for evidence_id, record in current.items():
+        raw = json.loads(record['payload'])
+        body = raw.get('payload') or {}
+        if (raw.get('data_source') != 'probe_target' or raw.get('truncated')
+                or not in_business_scope(raw, scope, current)
+                or raw.get('operation') != 'dependency_probe' or body.get('error')):
+            continue
+        # 只有“连得上但慢”才叫响应超时；连不上是可达性问题，耗时不能当响应时间用。
+        if body.get('tcp') != 'ok':
+            continue
+        elapsed = body.get('elapsed_ms')
+        port = body.get('port')
+        if (type(elapsed) is not float and type(elapsed) is not int) or isinstance(elapsed, bool):
+            continue
+        if type(port) is not int:
+            continue
+        probes.append((evidence_id, raw, body, float(elapsed), port))
+
+    findings, seen = [], set()
+    for evidence_id, record in current.items():
+        raw = json.loads(record['payload'])
+        body = raw.get('payload') or {}
+        if (raw.get('operation') != 'text_logs' or raw.get('truncated') or body.get('error')
+                or not in_business_scope(raw, scope, current) or not isinstance(body.get('lines'), list)):
+            continue
+        for line in body['lines']:
+            try:
+                event = json.loads(line) if isinstance(line, str) else None
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(event, dict) or event.get('error_type') != 'TimeoutError':
+                continue
+            if window_start is not None:
+                try:
+                    # 5 秒容差只吸收应用与采集侧的时间戳先后误差；更早的行属于历史。
+                    if (window_start - probe_collection_time(event.get('at') or '')).total_seconds() > 5:
+                        continue
+                except (TypeError, ValueError):
+                    continue
+            if not isinstance(event.get('status'), int) or event['status'] < 500:
+                continue
+            upstream = event.get('upstream') or {}
+            request = event.get('upstream_request') or {}
+            service = body.get('service')
+            budget = request.get('timeout_seconds')
+            port = upstream.get('port')
+            if (type(budget) is not float and type(budget) is not int) or isinstance(budget, bool) or budget <= 0:
+                continue
+            if type(port) is not int:
+                continue
+            # 探测对象不能是报错服务自己：同一端口上探自己也会“很慢”，
+            # 那是本服务的问题，不能当作它调用的下游很慢。
+            matches = [item for item in probes if item[4] == port
+                       and item[2].get('host') == upstream.get('host')
+                       and item[2].get('dependency') != service]
+            if len({item[0] for item in matches}) > 1:
+                continue
+            if not matches:
+                continue
+            probe_id, probe_raw, probe_body, elapsed, _ = matches[0]
+            if elapsed <= float(budget) * 1000:
+                continue
+            identity = (service, port, float(budget))
+            if identity in seen:
+                continue
+            seen.add(identity)
+            findings.append({
+                'code': 'dependency_latency_exceeds_upstream_timeout',
+                'evidence_id': evidence_id,
+                'target_id': raw['target_id'],
+                'collected_at': raw['collected_at'],
+                'operation': 'text_logs',
+                'scope': {'service': service, 'dependency': probe_body.get('dependency'), 'port': port},
+                'raw_hash': raw['raw_hash'],
+                'data_source': raw['data_source'],
+                'complete': True,
+                'causal': False,
+                'summary': (f'{service} 请求 {upstream.get("host")}:{port} 实测 {elapsed:.0f}ms，'
+                            f'超过应用记录的 {float(budget) * 1000:.0f}ms 超时阈值；'
+                            f'应用日志记录 {event["error_type"]}（HTTP {event["status"]}）'),
+                'latency_timeout': {'budget_ms': float(budget) * 1000, 'observed_ms': elapsed,
+                    'host': upstream.get('host'), 'port': port,
+                    'dependency': probe_body.get('dependency'),
+                    'error_type': event['error_type'], 'status': event['status'],
+                    'phase': request.get('phase'), 'request_id': event.get('request_id')},
+                'related_evidence': [{'evidence_id': probe_id,
+                    'quote': json.dumps(probe_body, ensure_ascii=False)}],
+                'quote': json.dumps(body, ensure_ascii=False),
+            })
+    return findings
+
+
+def _confirmed_latency_cause_evidence(records, state):
+    """The two measurements a latency conclusion must cite, or an empty set."""
+    findings = _latency_timeout_findings(records, state)
+    chains = {(finding['latency_timeout']['dependency'], finding['latency_timeout']['port'],
+               finding['latency_timeout']['budget_ms']): finding for finding in findings}
+    if len(chains) != 1:
+        return set()
+    finding = next(iter(chains.values()))
+    return {finding['evidence_id'], finding['related_evidence'][0]['evidence_id']}
 
 
 def _downstream_endpoint_mismatch_findings(records, state):
@@ -2729,7 +2950,8 @@ def _registered_cause_chains(records, state):
 def _direct_cause_evidence(records, state, *, subject=None):
     result = {'configured_downstream_endpoint_mismatch': _confirmed_endpoint_cause_evidence(records, state),
             'downstream_stopped_after_request': _confirmed_stopped_cause_evidence(records, state),
-            'configuration_value_rejected': _confirmed_configuration_cause_evidence(records, state)}
+            'configuration_value_rejected': _confirmed_configuration_cause_evidence(records, state),
+            'dependency_latency_exceeds_upstream_timeout': _confirmed_latency_cause_evidence(records, state)}
     chains = _registered_cause_chains(records, state)
     for code in {chain['code'] for chain in chains}:
         matching = [chain for chain in chains if chain['code'] == code
@@ -2818,14 +3040,10 @@ def _configuration_error_findings(records, state):
     return findings
 
 
-def _confirmed_configuration_cause_evidence(records, state):
-    """Return the chain for a configuration value the application itself rejected.
-
-    The paired finding already proves the log line and the independently read
-    snapshot describe the same file, field and value.  The cause still needs the
-    failed request that carried the value and the entry log for that request.
-    """
+def _configuration_cause_parts(records, state):
+    """For every config finding, the app-side and entry-side events already collected."""
     current = current_probe_records(records)
+    parts = []
     for finding in _configuration_error_findings(records, state):
         error = finding['configuration_error']
         source_hash = json.loads(finding['related_evidence'][0]['quote']).get('source_sha256')
@@ -2858,12 +3076,55 @@ def _confirmed_configuration_cause_evidence(records, state):
                         and event.get('path') == '/api/availability' and type(status) is int and status >= 500
                         and event.get('request_id')):
                     edge_events.append((evidence_id, event))
-        for app_id, app_event in app_events:
-            for edge_id, edge_event in edge_events:
+        parts.append({'finding': finding, 'app_events': app_events, 'edge_events': edge_events})
+    return parts
+
+
+def _confirmed_configuration_cause_evidence(records, state):
+    """Return the chain for a configuration value the application itself rejected.
+
+    The paired finding already proves the log line and the independently read
+    snapshot describe the same file, field and value.  The cause still needs the
+    failed request that carried the value and the entry log for that request.
+    """
+    for part in _configuration_cause_parts(records, state):
+        finding = part['finding']
+        for app_id, app_event in part['app_events']:
+            for edge_id, edge_event in part['edge_events']:
                 if app_event['request_id'] == edge_event['request_id']:
                     return {finding['evidence_id'],
                         *[item['evidence_id'] for item in finding['related_evidence']], app_id, edge_id}
     return set()
+
+
+def configuration_cause_gaps(records, state):
+    """What a near-complete configuration chain is still missing, in operator words."""
+    gaps = []
+    for part in _configuration_cause_parts(records, state):
+        app_requests = {event['request_id'] for _, event in part['app_events']}
+        edge_requests = {event['request_id'] for _, event in part['edge_events']}
+        missing = []
+        if not app_requests:
+            missing.append('应用自身记录该配置值被拒绝的失败请求日志（同 source_sha256、同字段、同值）')
+        if not (app_requests & edge_requests):
+            missing.append('入口服务对同一 request_id 返回 503 的日志')
+        if missing:
+            gaps.append({'code': 'configuration_value_rejected',
+                         'service': part['finding']['scope']['service'], 'missing': missing})
+    return gaps
+
+
+def direct_cause_gaps(records, state):
+    """Chains that are close but not complete; never used to confirm a cause."""
+    gaps = configuration_cause_gaps(records, state)
+    seen, unique = set(), []
+    for gap in gaps:
+        key = (gap['code'], gap['service'])
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(gap)
+    return unique
 
 
 def _observation_conflicts(records, state):
@@ -4060,16 +4321,27 @@ class InvestigationStrategy(BaseReplanStrategy):
             cause_sets = {code: sorted(ids) for code, ids in _direct_cause_evidence(current_records, state).items() if ids}
             claimed_cause = ((decision.root_cause_code and decision.outcome == 'root_cause') or
                 (decision.conclusion_level == 'confirmed_cause' and decision.outcome != 'healthy'))
-            if (not cause_correction and not result.get('investigation_failure') and (cause_sets or claimed_cause)
-                    and (not result.get('plan') or decision.outcome == 'root_cause'
-                         or decision.conclusion_level == 'confirmed_cause')
-                    # Correct an intended check before spending the one terminal review.
-                    and not (decision.next_check.strip() and followup_check_error(
-                        decision.model_dump(), state, require_concrete_checks=True))
-                    and result.get('diagnosis', {}).get('kind') != 'confirmed_cause'
-                    and not candidate_identity_conflicts(state, decision)):
+            cause_gaps = direct_cause_gaps(current_records, state)
+            cause_review_ready, cause_review_reason = cause_review_state(
+                correction=cause_correction,
+                failure=result.get('investigation_failure'),
+                cause_sets=cause_sets, claimed_cause=claimed_cause,
+                has_plan=bool(result.get('plan')),
+                # Correct an intended check before spending the one terminal review.
+                next_check_error=bool(decision.next_check.strip() and followup_check_error(
+                    decision.model_dump(), state, require_concrete_checks=True)),
+                kind=result.get('diagnosis', {}).get('kind'),
+                identity_conflicts=candidate_identity_conflicts(state, decision),
+                gaps=cause_gaps)
+            result.setdefault('investigation_memory', {})['cause_review'] = {
+                'status': 'requested' if cause_review_ready else 'skipped',
+                'reason': cause_review_reason, 'supported_codes': sorted(cause_sets),
+                'missing_cause_evidence': cause_gaps if (cause_review_ready and not cause_sets) else []}
+            if cause_review_ready:
                 cause_reviewed = True
                 cause_correction = {'attempts': 1, 'status': 'requested', 'supported_causes': cause_sets,
+                    'phase': 'confirm' if cause_sets else 'gap',
+                    'missing_cause_evidence': cause_gaps if not cause_sets else [],
                     'registered_chains': _registered_cause_chains(current_records, state),
                     'validation_issues': result['investigation_memory'].get('validation_issues', []),
                     'validated_alternatives': deepcopy(result['investigation_memory']['alternatives']),
@@ -4121,9 +4393,7 @@ class InvestigationStrategy(BaseReplanStrategy):
                     ('human', '诊断请求：{input}\n本次目标与业务范围：{target_resolution}\n'
                      '此前已保存候选（ID及条件）：{saved_candidates}\n已完成检查：{checks}\n'
                      '允许工具及参数契约：{capabilities}\n已公开日志路径：{text_log_paths}'),
-                    ('system', ('当前提议准备收束或调查即将结束；已有直接原因所需证据链通过完整性检查。' if cause_sets else
-                                '当前根因提议未通过完整性检查。collection_review列出已采集类别及缺项；有结果也不等于其值支持原因。'
-                                '核对目标、时间、配置哈希、停止实例、同请求传播和原始值，先提出遗漏的合法检查，不得直接确认原因。')
+                    ('system', _cause_review_opening(cause_sets, cause_correction.get('missing_cause_evidence'))
                      + '允许一次结论核对。'
                      '下条消息只是校验反馈，不是新事实或预设答案。逐项读取所列原文，判断是否支持当前请求的直接原因。'
                      '若支持，自己填写root_cause、对应root_cause_code、outcome=root_cause、conclusion_level=confirmed_cause、'
@@ -4361,6 +4631,14 @@ def decide_from_evidence(state, proposed, records, *, previous_records=None,
         and not decision.next_check.strip() and not decision.next_tools
         and not decision.next_arguments)
     policy_check = None if model_terminal_cause else dependency_followup_policy(state, scoped_records)
+    # 补缺口只在模型自己提不出检查时派生，并作为“策略选定检查”参与本轮，机制审计因此
+    # 记为 policy_preempted。身份冲突时先看有没有可续跑的已存检查；没有才让补证接管。
+    if (policy_check is None and not model_terminal_cause and settings.CAUSE_GAP_CHECK_ENABLED
+            and not (decision.next_check.strip() or decision.next_tools or decision.next_arguments)):
+        if candidate_identity_conflicts(state, decision):
+            policy_check = saved_candidate_followup(state, scoped_records)
+        if policy_check is None:
+            policy_check = cause_gap_followup(state, scoped_records)
     tracking = _apply_investigation_mechanisms(state, decision, scoped_records,
                                                policy_selected=bool(policy_check))
     tracking['concrete_checks_required'] = require_concrete_checks

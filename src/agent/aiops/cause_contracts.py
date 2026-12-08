@@ -1,6 +1,6 @@
 """Cause-contract wording kept beside the prompt instead of inside it.
 
-The evidence-chain requirements for the eight confirmable cause codes are
+The evidence-chain requirements for the nine confirmable cause codes are
 domain knowledge: adding a fault class should be a data edit, not a prompt
 edit.  ``cause_contracts.yaml`` stores the exact text; the helpers here decide
 which sections a round actually needs.

@@ -15,6 +15,7 @@ FAULT_LABELS = {
     'port_owner_mismatch': '监听端口归属与服务 PID 不符',
     'configuration_error_log_matches_snapshot': '配置错误日志与当前独立配置快照字段及哈希一致',
     'configured_downstream_endpoint_mismatch': '应用加载的下游端点与登记端点不一致',
+    'dependency_latency_exceeds_upstream_timeout': '依赖响应耗时超过应用记录的超时阈值',
 }
 
 
