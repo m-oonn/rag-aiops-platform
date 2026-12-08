@@ -314,14 +314,19 @@ def _clean_step_result(text: str, max_len: int = 240) -> str:
     return collapsed[:max_len] + "…"
 
 
-def _evidence_sufficiency_problem(past_steps: list) -> str | None:
+def _evidence_sufficiency_problem(past_steps: list, availability: list | None = None) -> str | None:
     """检测关键证据源的状态: 整体缺失 或 降级来源(工具故障但已本地兜底)。
 
     返回的说明分两类(供 _local_respond 标注):
       - "缺失": 日志步骤被跳过(工具不存在/服务不可达)且无本地兜底 → 观测无鉴别力;
       - "降级": 日志步骤实际由本地缓存副本提供(日志服务不可达,已降级) → 证据真实但来源降级,
         报告应透明标注"日志证据来自本地副本", 供可审计而非否定结论。
-    判定依据: 观测文本中的标记词。
+      - "空洞": 整轮所有步骤都没拿到可核对的数据(不论哪个来源) → 置信度只会来自先验。
+    判定依据: 观测文本中的标记词 + 证据源可用性快照。
+
+    2026-12-08: 门控此前只看日志一个来源 (web-844ed79e 暴露: 日志"成功查询 0 条"不算缺失,
+    探针缺席、指标正常, 于是门控放行了一个 93% 的假阳性)。现在补上整轮空洞判定,
+    并把可用性快照里缺席的来源一并写进说明。
     """
     degraded = False
     for step, result in past_steps:
@@ -336,7 +341,35 @@ def _evidence_sufficiency_problem(past_steps: list) -> str | None:
                 return f"日志证据缺失(检索工具不可用), {len(past_steps)} 步观测中日志步骤无法取证"
     if degraded:
         return f"日志证据来自本地降级副本(日志服务不可达), {len(past_steps)} 步观测中日志步骤已本地兜底"
+
+    # 整轮观测空洞: 每一步都只是"没查到/没取到", 没有任何可核对的数据。
+    if past_steps and all(_observation_is_empty(result) for _, result in past_steps):
+        absent = [str(it.get("label")) for it in (availability or []) if not it.get("available")]
+        detail = f"（缺席来源: {'、'.join(absent)}）" if absent else ""
+        return (
+            f"全部 {len(past_steps)} 步观测都没有拿到可核对的数据{detail}, "
+            f"此时的把握来自先验而非证据"
+        )
     return None
+
+
+_EMPTY_OBSERVATION_MARKERS = (
+    "没有查到匹配的记录",
+    "成功查询 0 条",
+    "未取得",
+    "无法获取",
+    "没有可用的",
+    "工具不可用",
+    "不存在,跳过",
+)
+
+
+def _observation_is_empty(result: object) -> bool:
+    """观测文本是否只是"没查到"这一类空结论（没有任何数据点）。"""
+    text = str(result)
+    if not text.strip():
+        return True
+    return any(marker in text for marker in _EMPTY_OBSERVATION_MARKERS)
 
 
 # ── 变更观测边界 ────────────────────────────────────────────────
@@ -512,17 +545,29 @@ def _local_respond(
 
     report += format_knowledge_references(state.get("raw_evidence"))
 
-    # 候选根因及置信度
-    if hypothesis_space:
-        top3 = sorted(hypothesis_space, key=lambda h: h["probability"], reverse=True)[:3]
-        if top3:
+    # 候选根因及置信度。top 自己不能再列进"证据不支持"——否则同一假设既当结论
+    # 又被标注为不支持（web-844ed79e 的真实报告就出现了这种自相矛盾）。
+    if hypothesis_space and top:
+        others = [h for h in sorted(hypothesis_space, key=lambda h: h["probability"], reverse=True)
+                  if h["id"] != top["id"]][:3]
+        if others:
             lines = "\n".join(
-                f"- **{h['name']}**（把握 {h['probability']:.0%}）" for h in top3
+                f"- **{h['name']}**（把握 {h['probability']:.0%}）" for h in others
             )
-            report += f"## 其他可能（目前证据不支持）\n{lines}\n\n"
+            # top 自己也没到阈值时，别把并列候选说成"证据不支持"——那等于宣称已排除它们。
+            heading = (
+                "## 其他可能（当前并列，尚未区分）"
+                if top["probability"] < _RESPOND_CONFIDENCE_FLOOR
+                else "## 其他可能（目前证据不支持）"
+            )
+            report += f"{heading}\n{lines}\n\n"
     # 证据来源标注: 明确本次可用/缺席的证据源,让结论的可信边界可见(静默失效可见化)
     report += format_availability_note(availability)
-    report += "_——以上判断都基于本次真实采集的证据，可在证据时间线里逐条核对。_"
+    # 没有任何可核对数据时不能宣称"基于本次真实采集的证据"——本轮就没有证据。
+    if past_steps and all(_observation_is_empty(result) for _, result in past_steps):
+        report += "_——以上判断没有拿到可核对的现场数据，把握来自症状先验，请补齐观测后再复核。_"
+    else:
+        report += "_——以上判断都基于本次真实采集的证据，可在证据时间线里逐条核对。_"
     return {"response": report}
 
 
@@ -723,7 +768,7 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
         # 消融(关证据门控): 不再计算该说明 → 报告一律给出确定性结论(诚实性关闭)。
         sufficiency_note = (
             None if settings.ABLATION_DISABLE_EVIDENCE_GATE
-            else _evidence_sufficiency_problem(past_steps)
+            else _evidence_sufficiency_problem(past_steps, state.get("evidence_source_availability"))
         )
         # 消融开关透传给报告层(降级标注)
         degradation_label = not settings.ABLATION_DISABLE_DEGRADATION_LABEL

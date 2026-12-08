@@ -67,7 +67,7 @@
 | `ENABLE_CONTEXT_COMPACTION` | false | source_default | false | `src/agent/aiops/executor.py:524` |
 | `ENABLE_SKILL_ROUTING` | false | source_default | false | 未检出直接引用 |
 | `ENABLE_STEP_SNAPSHOTS` | false | source_default | false | `src/agent/aiops/graph.py:289`, `scripts/evaluate_autonomous_investigation.py:156` |
-| `ENABLE_RAW_EVIDENCE_FOR_JUDGE` | false | source_default | false | `src/agent/aiops/strategies/dynamic_classification.py:643` |
+| `ENABLE_RAW_EVIDENCE_FOR_JUDGE` | false | source_default | true（2026-12-08 起） | `src/agent/aiops/strategies/dynamic_classification.py:643` |
 | `ENABLE_CONFIDENCE_CALIBRATION` | false | source_default | false | `src/agent/aiops/strategies/dynamic_classification.py:548` |
 | `BELIEF_SOFTMAX_TEMPERATURE` | 3.0 | source_default | 3.0 | `src/agent/aiops/strategies/dynamic_classification.py:550` |
 | `ABLATION_DISABLE_HYPOTHESIS_PROTECTION` | false | source_default | false | `src/agent/aiops/strategies/dynamic_classification.py:721`, `src/agent/aiops/strategies/dynamic_classification.py:453`, `src/agent/aiops/strategies/dynamic_classification.py:672`, `scripts/run_ablation_eval.py:91` |

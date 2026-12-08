@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from typing import TYPE_CHECKING, Any, List, Literal, Optional
 
@@ -77,6 +78,144 @@ _ATTR_KEYWORDS: dict[str, list[str]] = {
 }
 
 _LEVEL_TAG_RE = re.compile(r"\[(error|warn|info)\]\s*", flags=re.IGNORECASE)
+
+# ── 否定语境识别（规则裁判，2026-12-08）──────────────────────────
+# 规则裁判是裸子串匹配：`503 未复现`、`与下游依赖不可用无关` 都会命中支持词，
+# 把「否定了这个现象」读成「观察到了这个现象」。真实页面复跑（web-844ed79e）
+# 在健康现场就是这样被推成「外部依赖故障 92.6%」。这里在命中处取**同一分句内**
+# 的短窗口，一旦出现否定标记就认为该次命中不成立，不产生支持证据。
+#
+# 刻意只收「明确表达未观察到/无关」的多字短语：
+#   - 不收裸 `不`/`无`：`依赖不可用`、`无法连接` 本身是正向故障证据；
+#   - 不收英文 `not` / `failed to`：`failed to connect to database` 是依赖故障的正证；
+#   - 窗口按标点切分，避免 `未发现异常，依赖不可用` 的否定串到下一个分句。
+_NEGATION_MARKERS = (
+    "未复现", "未出现", "未发生", "未发现", "未检测到", "未观察到", "未被发现", "未见", "未找到",
+    "没有复现", "没有出现", "没有发生", "没有发现", "并未",
+    "不存在", "未能", "无任何",
+    "无关", "不相关", "不相干",
+    "已恢复正常", "已恢复", "已排除", "不成立", "误报",
+    "not reproduced", "not observed", "was not observed", "no evidence of",
+    "no longer", "ruled out", "did not occur", "does not occur",
+)
+# 命中点前后各取多长文本来找否定标记（按分句截断后再判断）。
+_NEGATION_WINDOW = 12
+_CLAUSE_SPLIT_RE = re.compile(r"[，。；;、:：!?！？\n]")
+
+
+def _clause_tail(text: str, start: int, width: int) -> str:
+    """取 start 之前、同一分句内的最后 width 个字符。"""
+    chunk = text[max(0, start - width):start]
+    return _CLAUSE_SPLIT_RE.split(chunk)[-1]
+
+
+def _clause_head(text: str, end: int, width: int) -> str:
+    """取 end 之后、同一分句内的前 width 个字符。"""
+    chunk = text[end:end + width]
+    return _CLAUSE_SPLIT_RE.split(chunk)[0]
+
+
+def _is_negated(text: str, start: int, end: int) -> bool:
+    """命中区间 [start, end) 是否处在否定语境中。
+
+    中文的否定标记可在词前（「未复现 503」）也可在词后（「503 未复现」「依赖不可用无关」），
+    所以前后都要看；英文只收明确的"未观察到"型短语，不看裸 not。
+    """
+    before = _clause_tail(text, start, _NEGATION_WINDOW)
+    after = _clause_head(text, end, _NEGATION_WINDOW)
+    return any(m in before for m in _NEGATION_MARKERS) or any(
+        m in after for m in _NEGATION_MARKERS
+    )
+
+
+def _has_affirmed_hit(text: str, pattern: str) -> bool:
+    """pattern 在 text 中是否至少有一处未被否定语境修饰。"""
+    needle = pattern.lower()
+    if not needle:
+        return False
+    start = 0
+    while True:
+        idx = text.find(needle, start)
+        if idx < 0:
+            return False
+        if not _is_negated(text, idx, idx + len(needle)):
+            return True
+        start = idx + 1
+
+
+# ── 原始工具返回的结构清洗（规则裁判，2026-12-08）───────────────
+# 打开 ENABLE_RAW_EVIDENCE_FOR_JUDGE 后，规则裁判第一次看到工具返回原文，
+# 于是也第一次看到包裹日志正文的 JSON 外壳。实测（web-844ed79e）三类污染：
+#   1. `search_log` 把查询词原样回显在 `"query"` 里，裁判把用户/模型自己
+#      写的 `database OR redis OR connection reset` 当成现场证据；
+#   2. `"id": "lc_2487431b-fd65-..."` 的 UUID 片段命中基础设施裸词 `fd`；
+#   3. 键名 `"endpoint"` 命中服务接口的裸词 `endpoint`。
+# 清洗只作用于关键词匹配的输入，不影响落盘审计与 LLM 裁判看到的原文。
+_SHELL_KEYS = ("query", "id", "call_uid", "tool_call_id")
+_SHELL_PAIR_RE = re.compile(
+    r'\\*"(?:%s)\\*"\s*:\s*(?:\\*"(?:[^"\\]|\\.)*\\*"|[-+0-9.eE]+|true|false|null)' % "|".join(_SHELL_KEYS)
+)
+# 助手的转述摘要会把查询语句原样回显成「搜索词「database OR redis」」（report_text.py
+# 的空结果模板）。那是我们怎么问的，不是现场观测，同样要在匹配前剥掉。
+_QUERY_ECHO_RE = re.compile(r"[，,]?\s*搜索词「[^」]*」")
+
+
+def _payload_leaves(value: Any, depth: int = 0) -> List[str]:
+    """把工具返回的 JSON 结构拆成"叶子文本"：只留内容，不留键名。"""
+    if depth > 8:
+        return []
+    if isinstance(value, dict):
+        # MCP 包装层 [{"type": "text", "text": "<真正的返回>"}]：只取 text。
+        if isinstance(value.get("text"), str):
+            return _payload_leaves(value["text"], depth + 1)
+        out: List[str] = []
+        for key, item in value.items():
+            if str(key) in _SHELL_KEYS:
+                continue
+            out.extend(_payload_leaves(item, depth + 1))
+        return out
+    if isinstance(value, list):
+        out = []
+        for item in value:
+            out.extend(_payload_leaves(item, depth + 1))
+        return out
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped[:1] in ("{", "["):
+            try:
+                return _payload_leaves(json.loads(stripped), depth + 1)
+            except ValueError:
+                pass
+        return [value]
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return [str(value)]
+    return []
+
+
+def _strip_payload_shell(text: str) -> str:
+    """剥掉工具返回的 JSON 外壳：键名、`query` 回显与调用标识。
+
+    工具返回通常是 `[{"type": "text", "text": "<json 字符串>"}]` 被多层转义后
+    的形态，键名与 `query` 属"我们怎么问的"，不是"现场是什么样"。可解析时
+    按结构取叶子文本；解析不了（截断/非 JSON）时退回正则只删键值对。
+    多个工具返回是以换行拼接的，按行处理，避免整块解析失败后全部走正则。
+    """
+    if not text:
+        return text
+    text = _QUERY_ECHO_RE.sub("", text)
+    lines: List[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            lines.append(_SHELL_PAIR_RE.sub(" ", stripped))
+            continue
+        leaves = _payload_leaves(parsed)
+        lines.append("\n".join(leaves) if leaves else stripped)
+    return "\n".join(lines) if lines else text
 
 
 def _strip_severity_tags(text: str) -> str:
@@ -262,7 +401,10 @@ class EvidenceJudge:
         # 不是证据内容。否则规则裁判会误以为正文出现了 "error"(303:外部依赖故障场景，
         # 应用层假设被 [ERROR] 标记本身命中 `error` 判出 spurious 支持 0.55)。
         # 严重级仍保留在原 observation 中，供 _apply_severity_weighting 加权。
-        match_text = _strip_severity_tags(text)
+        # 原始工具返回要先剥掉 JSON 外壳：键名（`"endpoint"`）与查询回显
+        # （`"query": "database OR redis"`）会把"我们怎么问的"读成"现场是什么样"。
+        # 转述文本基本不含 JSON，此处对其无副作用。
+        match_text = _strip_payload_shell(_strip_severity_tags(text))
         evidences: List[Evidence] = []
 
         for h in hypotheses:
@@ -273,8 +415,9 @@ class EvidenceJudge:
             if not support_patterns and not contradict_patterns:
                 support_patterns, contradict_patterns = self._fallback_patterns(h.name)
 
-            support_hits = [p for p in support_patterns if p.lower() in match_text]
-            contradict_hits = [p for p in contradict_patterns if p.lower() in match_text]
+            # 命中必须"未被否定"：`503 未复现` 不算观察到 503。
+            support_hits = [p for p in support_patterns if _has_affirmed_hit(match_text, p)]
+            contradict_hits = [p for p in contradict_patterns if _has_affirmed_hit(match_text, p)]
 
             if support_hits:
                 evidences.append(

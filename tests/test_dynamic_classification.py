@@ -720,3 +720,70 @@ def test_local_respond_marks_degraded_source_as_auditable():
     report = _local_respond(state, space, note)["response"]
     assert "本地副本" in report
     assert "复核" in report
+
+# ── E. 证据门控扩展到多来源 + 报告不再自相矛盾 (2026-12-08) ──
+
+def test_sufficiency_problem_detects_all_empty_observations():
+    """整轮每步都只是"没查到" → 判为观测空洞, 说明必须指出把握来自先验。"""
+    past = [
+        ("检查端口", "端口 6988 未取得数据"),
+        ("查询日志", "没有查到匹配的记录"),
+        ("检索话题", "搜索词「database OR redis」没有查到匹配的记录"),
+    ]
+    note = _evidence_sufficiency_problem(past)
+    assert note and "先验" in note
+    assert "3 步" in note
+
+
+def test_sufficiency_problem_lists_absent_sources():
+    """可用性快照里缺席的来源要写进说明, 不只说"没数据"。"""
+    availability = [
+        {"source": "probe", "label": "站点/端口/接口探测", "available": False},
+        {"source": "logs", "label": "日志(Elasticsearch)", "available": False},
+        {"source": "metrics", "label": "指标(Prometheus)", "available": True},
+    ]
+    note = _evidence_sufficiency_problem([("检查端口", "未取得")], availability)
+    assert note and "站点/端口/接口探测" in note and "日志" in note
+    assert "指标" not in note
+
+
+def test_sufficiency_problem_none_when_any_step_has_data():
+    """只要有一步拿到真实数据, 就不算空洞。"""
+    past = [("检查端口", "未取得"), ("查询指标", "cpu 使用率 36.1%")]
+    assert _evidence_sufficiency_problem(past) is None
+
+
+def test_local_respond_does_not_list_top_as_unsupported():
+    """top 假设不能同时出现在"其他可能"里, 也不能把并列候选说成已排除。"""
+    state = {"input": "服务异常", "plan": [], "past_steps": [("检查服务", "5xx 上升")], "response": ""}
+    space = [
+        {"id": "h_dep", "name": "外部依赖故障", "probability": 0.93},
+        {"id": "h_net", "name": "网络/连通性问题", "probability": 0.04},
+        {"id": "h_api", "name": "接口/端点异常", "probability": 0.03},
+    ]
+    report = _local_respond(state, space)["response"]
+    tail = report.split("## 其他可能（目前证据不支持）")[1]
+    assert "外部依赖故障" not in tail
+    assert "网络/连通性问题" in tail
+
+
+def test_local_respond_flat_candidates_are_not_called_unsupported():
+    """top 未达置信阈值时, 并列候选不是"证据不支持", 而是尚未区分。"""
+    state = {"input": "服务异常", "plan": [], "past_steps": [("检查服务", "5xx 上升")], "response": ""}
+    space = [
+        {"id": "h_infra", "name": "基础设施/资源瓶颈", "probability": 0.20},
+        {"id": "h_app", "name": "应用层异常", "probability": 0.18},
+    ]
+    report = _local_respond(state, space)["response"]
+    assert "## 其他可能（当前并列，尚未区分）" in report
+    assert "## 其他可能（目前证据不支持）" not in report
+
+
+def test_local_respond_does_not_claim_evidence_when_all_steps_empty():
+    """整轮没有可核对数据时, 结尾不能宣称"基于本次真实采集的证据"。"""
+    state = {"input": "服务异常", "plan": [],
+             "past_steps": [("翻日志", "没有查到匹配的记录，成功查询 0 条")], "response": ""}
+    space = [{"id": "h_dep", "name": "外部依赖故障", "probability": 0.31}]
+    report = _local_respond(state, space)["response"]
+    assert "没有拿到可核对的现场数据" in report
+    assert "都基于本次真实采集的证据" not in report

@@ -176,7 +176,10 @@ class Settings(BaseSettings):
     #       中文通用词, 规则裁判关键词匹配失效 → 全倒向"外部依赖故障"(实测命中率 25%)。
     # True 时: 证据裁判优先采信 state.raw_evidence(未加工的原始工具返回),
     #          转述文本仅作补充; False=沿用旧行为(只吃转述, 回归兼容)。
-    ENABLE_RAW_EVIDENCE_FOR_JUDGE: bool = False
+    # 2026-12-08 起默认 True: 配套的"原始返回剥壳"(_strip_payload_shell)已堵住
+    #   `query` 回显、调用 ID 的 UUID 片段、JSON 键名这三类伪命中, 否则打开会
+    #   把"我们怎么问的"读成"现场是什么样"。
+    ENABLE_RAW_EVIDENCE_FOR_JUDGE: bool = True
 
     # —— 信念 softmax 温度（置信度校准，2026-10-12）——
     # 竞争归一时 logits 除以该温度：1.0=旧行为(不校准)；>1=平滑，抑制"证据真空下

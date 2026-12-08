@@ -1,0 +1,41 @@
+# 诊断结果
+
+<!-- diagnostic_meta: {"evidence_sufficiency": "ok", "note": "", "conclusion_state": "conclusive", "top_hypothesis": "外部依赖故障", "top_probability": 0.9263, "evidence_sources_missing": [], "ablation": {"hypothesis_protection": true, "evidence_gate": true, "degradation_label": true}} -->
+
+## 这次要查什么
+本地服务 6988 入口持续返回 HTTP 503 temporarily unavailable，应用日志出现 invalid max_attempts configuration 的 ValueError，请核查入口进程、配置项 max_attempts 与下游 6989 依赖。
+
+## 结论
+查下来，最像是 **外部依赖故障**（把握 93%）。依据在下面。
+
+## 关键证据
+- **先确认本地 6988 入口服务本身是否还在运行、端口是否处于监听状态，判断是服务没起来还是起来了但报错。**——诊断结论：6988 入口服务**正在运行且健康**，不是“服务没起来” 一、端口监听状态（真实 TCP 探测）…
+- **实际请求一次 6988 入口地址，记录返回的状态码和错误内容，确认 503 是否稳定复现。**——诊断结论：6988 入口地址实际请求返回 **HTTP 200**，**503 未复现** 一、入口地址实际请求（真实 HTTP 探测）…
+- **找到这个服务对应的日志主题，查看最近 15 分钟内的错误日志，重点看 invalid max_attempts configuration 这类配置报错出现的次数和完整报错内容。**——日志库里找到 2 个相关日志主题：order-service-logs-2026.10.13、data-sync-service-logs-2026.10.13。
+- **检查下游 6989 服务是否在监听、健康检查是否正常，确认入口报错是否与下游依赖不可用有关。**——诊断结论：下游 6989 服务**正在监听且健康检查全部通过**，入口报错**与下游依赖不可用无关** 一、端口监听状态（真实 TCP 探测）…
+- **验证 外部依赖故障(重点核查: database, redis, 依赖超时)**——翻了服务日志（窗口 13:47–14:02）：没有查到匹配的记录，搜索词「database OR redis OR connection OR refused」。（数据源备注：成功查询 0 条日志）
+- **深入排查 外部依赖故障**——翻了服务日志（窗口 13:47–14:02）：没有查到匹配的记录，搜索词「level:ERROR OR level:WARN」。（数据源备注：成功查询 0 条日志）
+- **验证 网络/连通性问题**——翻了服务日志（窗口 13:47–14:02）：没有查到匹配的记录，搜索词「level:ERROR」。（数据源备注：成功查询 0 条日志）
+- **深入排查 网络/连通性问题**——翻了服务日志（窗口 13:48–14:03）：没有查到匹配的记录，搜索词「refused OR unreachable OR "connection reset" OR "no route to」。（数据源备注：成功查询 0 条日志）
+- **验证 外部依赖故障**——翻了服务日志（窗口 13:48–14:03）：没有查到匹配的记录，搜索词「level:ERROR」。（数据源备注：成功查询 0 条日志）
+- **深入排查 外部依赖故障**——翻了服务日志（窗口 13:48–14:03）：没有查到匹配的记录，搜索词「database OR redis OR connection OR refused OR pool」。（数据源备注：成功查询 0 条日志）
+
+## 参考知识库
+- 01-downstream-connectivity.pdf，第 2 页，chunk doc_21dcc03f-c5fe-40f5-9b1a-39f2faa6314e_chunk_1
+- jsonl:TRAC-RCA\jsonl\Statuspage.jsonl，chunk runbook_2120001760625900013
+
+以上内容仅用于排查方向参考，现场指标、日志和变更证据优先。
+
+## 其他可能（目前证据不支持）
+- **外部依赖故障**（把握 93%）
+- **网络/连通性问题**（把握 7%）
+- **基础设施/资源瓶颈**（把握 1%）
+
+## 证据来源
+- 指标(Prometheus)：已注册（未核验）
+- 日志(Elasticsearch)：callable
+- 变更/发布事件：已注册（未核验）
+- 知识库/经验检索：已注册（未核验）
+- 站点/端口/接口探测：callable
+
+_——以上判断都基于本次真实采集的证据，可在证据时间线里逐条核对。_

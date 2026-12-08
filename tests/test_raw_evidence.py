@@ -90,9 +90,14 @@ def test_raw_evidence_for_lookup() -> None:
     assert strat._raw_evidence_for("x", {"raw_evidence": []}, 0) == ""
 
 
-def test_judge_switch_default_off() -> None:
-    """ENABLE_RAW_EVIDENCE_FOR_JUDGE 默认必须为 False（旧行为零变化）。"""
-    assert settings.ENABLE_RAW_EVIDENCE_FOR_JUDGE is False
+def test_judge_switch_default_on_after_shell_stripping() -> None:
+    """ENABLE_RAW_EVIDENCE_FOR_JUDGE 默认 True。
+
+    2026-12-08 起打开：配套的原始返回剥壳（_strip_payload_shell）已堵住
+    `query` 回显、调用 ID 的 UUID 片段与 JSON 键名三类伪命中，
+    见 tests/test_judge_payload_shell.py。
+    """
+    assert settings.ENABLE_RAW_EVIDENCE_FOR_JUDGE is True
 
 
 def test_plain_label_strips_parallel() -> None:

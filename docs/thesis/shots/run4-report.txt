@@ -1,0 +1,33 @@
+未定位根因：候选 ID 对应的对象、操作、字段或预期值与此前预期不一致；已停止并保留证据。 这只说明拟执行检查受阻；系统未独立验证其余可用检查是否已穷尽。 停止前已复核：本轮关键候选2项、此前保存候选9项、已有未决问题和具体查询进度，以及监听/映射进程与日志/配置交叉核对/配置事件补查；业务范围状态=legacy_reference。未找到通过现有范围、参数、身份、失败和重复查询守卫的后续具体检查。仅覆盖系统当前可识别的有限检查，其余可能检查未核验。
+本次结论未通过证据门槛，不能据此认定目标正常。
+模型推断（未验证，不作为现场事实）：6988 入口与 6989 下游在采样窗口内均处于 LISTEN 状态（127.0.0.1:6988 pid 27464、127.0.0.1:6989 pid 4704），两次复核 PID 未变，监听层无异常；页面偶发变慢的原因需在监听层之外核查
+现场资源原文字段（直接读取，不代表故障归因）：
+[ev-f624a04a508c4c819db4ef3f24603e1a] {"cpu_percent": 3.6, "memory": {"total": 16886784000, "available": 2554765312, "used": 14332018688, "percent": 84.9}, "disks": [{"mountpoint": "C:\\", "fstype": "NTFS", "total": 214750457856, "used": 172615106560, "free": 42135351296, "percent": 80.4}, {"mountpoint": "D:\\", "fstype": "NTFS", "total": 536873005056, "used": 479073820672, "free": 57799184384, "percent": 89.2}, {"mountpoint": "E:\\", "fstype": "NTFS", "total": 272135163904, "used": 193117986816, "free": 79017177088, "percent": 71.0}]}；来源：{"target_id": "windows-local-01", "collected_at": "2026-12-08T05:57:39.888319Z", "operation": "resources", "data_source": "probe_target", "raw_hash": "sha256:7a03d8fd2535d8239ac1a74159c083618329245652366551fe57e325aaa31472"}
+独立采集说明 [ev-704355be967b44068795cef1807832a7]：进程查询，枚举326、匹配326、跳过0，返回256条，截断=是。先按配置身份匹配再限制返回数量，不是只检查前256个进程；结论受配置身份、可枚举范围及采样时间限制，不能证明启动或退出历史；候选文字中的覆盖解释未独立核验，以此采集口径为准。
+独立采集说明 [ev-a7a2be6b934a403aa1b209a8b321467a]：进程查询，枚举326、匹配326、跳过0，返回256条，截断=是。先按配置身份匹配再限制返回数量，不是只检查前256个进程；结论受配置身份、可枚举范围及采样时间限制，不能证明启动或退出历史；候选文字中的覆盖解释未独立核验，以此采集口径为准。
+已核验引用（原文匹配不代表推理或排除解释成立）：
+替代解释（unresolved）：6988 入口或 6989 下游虽在监听但响应慢（应用内部处理/下游依赖耗时），导致页面偶发加载慢；inventory 仅登记 eventlog 一个 Windows 服务；6988/6989 无 text_logs、无 configuration_available、无 configured_dependencies；已按 6988/6989/local/web/api/eventlog 检索日志主题均无可用应用日志主题，无法核对响应耗时与内部错误；该解释当前不可核查。
+替代解释（unresolved）：主机资源压力（内存占用约 84–85%、D 盘 89.2%）导致页面偶发变慢；单次资源快照 CPU 3.6% 不高；内存 84.9%、D 盘 89.2% 偏高，但无 6988/6989 进程级资源数据；Prometheus 对 eventlog 返回 unavailable，6988/6989 未登记为服务，无法取得服务级指标；eventlog 最近 60 分钟 System 通道 0 条事件，既无进程崩溃/终止证据也无资源告警证据；因果未验证。
+替代解释（excluded）：ports/6988: listening == false；有限现场条件已独立核验；原始解释文字未验证，不能把条件结果当作因果结论。 具体限制：原始模型说明与有限条件不一致；以下状态只描述已核验的现场条件，原始文字含义未验证。两次独立端口采样（05:57:49 与 05:59:45）均返回同一 PID 27464 的 LISTEN 记录，端口记录未消失且 PID 未变；进程快照截断只是覆盖限制，不构成该解释的依据。
+[ev-e09dec088c3b47329a84a566d1e11ab5] "ports": [{"family": "2", "type": "1", "status": "LISTEN", "local": {"host": "127.0.0.1", "port": 6988}, "remote": null, "pid": 27464}]；来源：{"target_id": "windows-local-01", "collected_at": "2026-12-08T05:59:45.897045Z", "operation": "ports", "data_source": "probe_target", "raw_hash": "sha256:2c44ee2ab8800e2f414b2a212402da8846853c8bdb0700f68d426a65374dc37a"}
+[ev-866d475cdf07490ba16960ab04978567] "ports": [{"family": "2", "type": "1", "status": "LISTEN", "local": {"host": "127.0.0.1", "port": 6989}, "remote": null, "pid": 4704}]；来源：{"target_id": "windows-local-01", "collected_at": "2026-12-08T05:58:54.931259Z", "operation": "ports", "data_source": "probe_target", "raw_hash": "sha256:2bc7ef200ac38521750cb97b7270c03167b6c97bb22c0f87defcfa84904d4df6"}
+[ev-f624a04a508c4c819db4ef3f24603e1a] {"target_id": "windows-local-01", "platform": "windows", "operation": "resources", "collected_at": "2026-12-08T05:57:39.888319Z", "collector_version": "1.0.1", "data_source": "probe_target", "payload": {"cpu_percent": 3.6, "cpu_count": 16, "memory": {"total": 16886784000, "available": 2554765312, "used": 14332018688, "percent": 84.9}, "disks": [{"mountpoint": "C:\\", "fstype": "NTFS", "total": 214；来源：{"target_id": "windows-local-01", "collected_at": "2026-12-08T05:57:39.888319Z", "operation": "resources", "data_source": "probe_target", "raw_hash": "sha256:7a03d8fd2535d8239ac1a74159c083618329245652366551fe57e325aaa31472"}
+[ev-d1baa5e819264b608e668576a8fa82b7] {"target_id": "windows-local-01", "platform": "windows", "operation": "event_logs", "collected_at": "2026-12-08T06:00:09.520992Z", "collector_version": "1.0.1", "data_source": "probe_target", "payload": {"service": "eventlog", "channels": ["System"], "since_minutes": 60, "limit": 200, "events": []}, "raw_hash": "sha256:740ef6961a413cb603a466a3caa74bf42fc69834f5381112870dfb3772081ccf"}；来源：{"target_id": "windows-local-01", "collected_at": "2026-12-08T06:00:09.520992Z", "operation": "event_logs", "data_source": "probe_target", "raw_hash": "sha256:740ef6961a413cb603a466a3caa74bf42fc69834f5381112870dfb3772081ccf"}
+[ev-e09dec088c3b47329a84a566d1e11ab5] "local_port": 6988；来源：{"target_id": "windows-local-01", "collected_at": "2026-12-08T05:59:45.897045Z", "operation": "ports", "data_source": "probe_target", "raw_hash": "sha256:2c44ee2ab8800e2f414b2a212402da8846853c8bdb0700f68d426a65374dc37a"}
+[ev-e09dec088c3b47329a84a566d1e11ab5] "matched_count": 1；来源：{"target_id": "windows-local-01", "collected_at": "2026-12-08T05:59:45.897045Z", "operation": "ports", "data_source": "probe_target", "raw_hash": "sha256:2c44ee2ab8800e2f414b2a212402da8846853c8bdb0700f68d426a65374dc37a"}
+待核实说明（不作为可靠反证）：进程快照两次均被截断（256/326），未返回 pid 27464/4704 记录，无法直接核对监听进程身份；但端口采样两次 PID 未变，二者不构成事实冲突，只是覆盖限制。
+待核实说明（不作为可靠反证）：eventlog 最近 60 分钟 System 通道返回 0 条事件，可能来自配置的 channel/provider 白名单，不能据此断言主机无任何进程级异常。
+判断校验：当前假设文字含义未验证；机制仅检验独立的有限现场预期，不据此确认因果解释。
+判断校验：模型原文与有限条件的语义绑定未验证；只验证有限条件，不代表原文成立：6988 入口进程（pid 27464）已退出或不可用，端口记录来自残留/其他进程
+判断校验：候选 ID 对应的对象、操作、字段或预期值与此前预期不一致；已停止并保留证据。
+未查清：6988 入口或 6989 下游虽在监听但响应慢（应用内部处理/下游依赖耗时），导致页面偶发加载慢；原因：模型说明的限制（未独立核验）：inventory 仅登记 eventlog 一个 Windows 服务；6988/6989 无 text_logs、无 configuration_available、无 configured_dependencies；已按 6988/6989/local/web/api/eventlog 检索日志主题均无可用应用日志主题，无法核对响应耗时与内部错误；该解释当前不可核查。
+未查清：主机资源压力（内存占用约 84–85%、D 盘 89.2%）导致页面偶发变慢；原因：模型说明的限制（未独立核验）：单次资源快照 CPU 3.6% 不高；内存 84.9%、D 盘 89.2% 偏高，但无 6988/6989 进程级资源数据；Prometheus 对 eventlog 返回 unavailable，6988/6989 未登记为服务，无法取得服务级指标；eventlog 最近 60 分钟 System 通道 0 条事件，既无进程崩溃/终止证据也无资源告警证据；因果未验证。
+
+人工处理建议：本次没有形成可用的已核验故障层，暂不给出具体修复操作；请补齐现场证据后再判断。## 参考知识库
+- demo-note.md，第 1 页，chunk doc_7ca48537-d27b-4684-b888-640b7afed913_chunk_0
+- 02-接口响应变慢-分层排查法.md，第 1 页，chunk doc_bd1fe6d3-3b4a-4a8e-b270-5b728669f1d4_chunk_1
+
+以上内容仅用于排查方向参考，现场指标、日志和变更证据优先。
+
+
+候选身份纠正一次后仍未通过；不再重复请求。
