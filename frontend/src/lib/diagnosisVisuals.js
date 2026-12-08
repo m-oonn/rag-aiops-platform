@@ -2,6 +2,7 @@ const operationNames = {
   inventory: "现场登记", services: "服务状态", processes: "进程快照", ports: "监听端口",
   text_logs: "应用日志", configuration: "配置快照", dependency_probe: "连接探测",
   metrics: "指标", events: "系统事件",
+  website_check: "网页可达性", port_check: "端口连通", service_health: "服务健康", api_endpoint: "接口响应",
 };
 const unique = (values) => [...new Set(values.filter(Boolean))];
 const objectRows = value => Array.isArray(value) ? value.filter(row => row && typeof row === "object" && !Array.isArray(row)) : [];
@@ -142,6 +143,28 @@ function observationText(kind, payload, fallback) {
     payload.error_category === "authentication_rejected" && "数据库拒绝身份验证",
     payload.http?.status != null && `HTTP ${payload.http.status}`, payload.http?.error,
     payload.elapsed_ms != null && `${payload.elapsed_ms} ms`].filter(Boolean).join(" · ") || "已返回连接探测";
+  if (kind === "website_check") return payload.reachable === false
+    ? `无法访问${payload.error_type ? `（${readableText(payload.error_type)}）` : ""}`
+    : [payload.http_status != null && `HTTP ${payload.http_status}`,
+      payload.response_ms != null && `${payload.response_ms} ms`,
+      payload.issues?.length && `${payload.issues.length} 项资源问题`].filter(Boolean).join(" · ") || "已返回网页可达性";
+  if (kind === "port_check") {
+    const open = Array.isArray(payload.open_ports) ? payload.open_ports : [];
+    const total = Array.isArray(payload.results) ? payload.results.length : 0;
+    if (open.length) return `${open.length}/${total || open.length} 个端口有服务监听`;
+    return payload.errors?.length ? "端口探测未全部完成，展开可核对" : "被探测端口均无监听";
+  }
+  if (kind === "service_health") {
+    const row = payload.checked?.find?.((item) => item.health_state === "healthy") || payload.checked?.[0];
+    if (payload.healthy) return [row?.endpoint && `健康检查通过：${row.endpoint}`,
+      row?.http_status != null && `HTTP ${row.http_status}`,
+      row?.response_ms != null && `${row.response_ms} ms`].filter(Boolean).join(" · ") || "健康检查通过";
+    return [row?.endpoint && `健康检查未通过：${row.endpoint}`,
+      row?.http_status != null && `HTTP ${row.http_status}`,
+      row?.error_type].filter(Boolean).join(" · ") || "健康检查未通过";
+  }
+  if (kind === "api_endpoint") return [payload.method, payload.reachable === false ? "接口不可达" : payload.http_status != null && `HTTP ${payload.http_status}`,
+    payload.response_ms != null && `${payload.response_ms} ms`, payload.error_type].filter(Boolean).join(" · ") || "已返回接口响应";
   if (kind === "configuration" && payload.source === "container_start_environment")
     return "已读取容器启动时的公开配置；尚不能证明运行时已加载，展开可核对";
   if (kind === "configuration" && payload.source === "mounted_spring_config_snapshot")
@@ -176,6 +199,10 @@ export function evidenceRows(items = [], investigation = {}) {
       (kind === "services" && ["stopped", "paused", "stop_pending"].includes(payload?.state)) ||
       (kind === "ports" && port != null && payload?.matched_count === 0) ||
       (kind === "dependency_probe" && (payload?.tcp === "failed" || payload?.http?.status >= 400 || payload?.http?.error || ["failed", "no_worker_reply"].includes(payload?.query))) ||
+      (kind === "website_check" && (payload?.reachable === false || payload?.http_status >= 400)) ||
+      (kind === "port_check" && Array.isArray(payload?.open_ports) && payload.open_ports.length === 0) ||
+      (kind === "service_health" && payload?.healthy === false) ||
+      (kind === "api_endpoint" && (payload?.reachable === false || payload?.http_status >= 400)) ||
       logEvents(payload).some((event) => event.data?.status >= 400);
     const kindLabel = operationNames[kind] || "现场记录";
     rows.set(id, { id, kind, kindLabel, payload, subject, port, time: item.collected_at || extra.collected_at || "",

@@ -210,3 +210,53 @@ it("explains a verified static mount failure and successful connections in Chine
   expect(visualCandidates({candidates: [{condition: {object_name: "ecom_redis", field: "tcp", expected: "ok"}}]})[0].text)
     .toBe("缓存与会话连接可达");
 });
+
+describe("site probe evidence", () => {
+  const site = (id, kind, payload, second = 1) => record(id, kind, payload, second, "site:https://app.test/");
+  it("labels and summarizes a reachable page with its own wording", () => {
+    const [row] = evidenceRows([site("web", "website_check", { url: "https://app.test/", reachable: true, http_status: 200, response_ms: 18 })]);
+    expect(row.kindLabel).toBe("网页可达性");
+    expect(row.result).toBe("HTTP 200 · 18 ms");
+    expect(row.state).toBe("observed");
+    expect(row.target).toBe("site:https://app.test/");
+  });
+  it("treats an unreachable page and a 5xx as abnormal instead of merely observed", () => {
+    const rows = evidenceRows([
+      site("down", "website_check", { url: "https://app.test/", reachable: false, error_type: "连接被拒绝" }, 1),
+      site("5xx", "website_check", { url: "https://app.test/", reachable: true, http_status: 503 }, 2),
+    ]);
+    expect(rows[0].result).toBe("无法访问（连接被拒绝）");
+    expect(rows.map(row => row.state)).toEqual(["abnormal", "abnormal"]);
+    expect(rows.map(row => row.stateLabel)).toEqual(["发现异常", "发现异常"]);
+  });
+  it("counts listening ports without hiding failed measurements", () => {
+    const [open] = evidenceRows([site("ports", "port_check", { host: "app.test", ports: [80, 443], open_ports: [443], results: [{ port: 80 }, { port: 443 }] })]);
+    expect(open.kindLabel).toBe("端口连通");
+    expect(open.result).toBe("1/2 个端口有服务监听");
+    const [closed] = evidenceRows([site("closed", "port_check", { host: "app.test", ports: [8080], open_ports: [], results: [{ port: 8080 }] })]);
+    expect(closed.result).toBe("被探测端口均无监听");
+    expect(closed.state).toBe("abnormal");
+    const [broken] = evidenceRows([site("broken", "port_check", { host: "app.test", ports: [8080], open_ports: [], results: [{ port: 8080 }], errors: [{ port: 8080 }] })]);
+    expect(broken.result).toBe("端口探测未全部完成，展开可核对");
+  });
+  it("reads the healthy endpoint out of a multi-endpoint health check", () => {
+    const [ok] = evidenceRows([site("health", "service_health", { base_url: "https://app.test/", healthy: true,
+      checked: [{ endpoint: "/ready", health_state: "unhealthy", http_status: 503 }, { endpoint: "/health", health_state: "healthy", http_status: 200, response_ms: 7 }] })]);
+    expect(ok.kindLabel).toBe("服务健康");
+    expect(ok.result).toBe("健康检查通过：/health · HTTP 200 · 7 ms");
+    expect(ok.state).toBe("observed");
+    const [bad] = evidenceRows([site("sick", "service_health", { base_url: "https://app.test/", healthy: false,
+      checked: [{ endpoint: "/health", health_state: "unhealthy", http_status: 503, error_type: "server_error" }] })]);
+    expect(bad.result).toBe("健康检查未通过：/health · HTTP 503 · server_error");
+    expect(bad.state).toBe("abnormal");
+  });
+  it("keeps the api method visible and flags an unreachable endpoint", () => {
+    const [row] = evidenceRows([site("api", "api_endpoint", { url: "https://app.test/api/orders", method: "GET", reachable: true, http_status: 200, response_ms: 24 })]);
+    expect(row.kindLabel).toBe("接口响应");
+    expect(row.result).toBe("GET · HTTP 200 · 24 ms");
+    const [down] = evidenceRows([site("api-down", "api_endpoint", { url: "https://app.test/api/orders", method: "POST", reachable: false, error_type: "连接超时" })]);
+    expect(down.result).toBe("POST · 接口不可达 · 连接超时");
+    expect(down.state).toBe("abnormal");
+  });
+});
+

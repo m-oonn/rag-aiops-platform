@@ -82,11 +82,18 @@ def read_stored_evidence(row, evidence_id):
         if len(content) > 1024 * 1024:
             raise ValueError('evidence exceeds stored size limit')
     raw = json.loads(content)
-    if (not isinstance(raw, dict) or raw.get('target_id') != row['target_id']
-            or row.get('source') != 'windows_probe'
+    if not isinstance(raw, dict) or raw.get('target_id') != row['target_id']:
+        raise ValueError('evidence integrity check failed')
+    source = row.get('source')
+    if source == 'site_probe':
+        if (raw.get('data_source') != 'site_probe' or raw.get('operation') != row['kind']
+                or not isinstance(raw.get('payload'), dict)):
+            raise ValueError('evidence integrity check failed')
+    elif (source != 'windows_probe'
             or raw.get('data_source') != 'probe_target' or raw.get('platform') != 'windows'
-            or raw.get('operation') != row['kind']
-            or run_store._parse_utc(raw.get('collected_at')) != run_store._parse_utc(row['collected_at'])
+            or raw.get('operation') != row['kind']):
+        raise ValueError('evidence integrity check failed')
+    if (run_store._parse_utc(raw.get('collected_at')) != run_store._parse_utc(row['collected_at'])
             or raw.get('raw_hash') != row['raw_hash']
             or (raw_hash(raw) != row['stored_hash'] if row.get('stored_hash')
                 else raw_hash(raw.get('payload')) != row['raw_hash'])):

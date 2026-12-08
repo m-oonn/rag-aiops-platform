@@ -27,7 +27,9 @@ from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
 from src.agent.aiops.compaction import compress_history
 from src.agent.aiops.evidence_sources import availability_warning, source_availability, knowledge_context
 from src.agent.aiops import run_store
-from src.probe.evidence import EvidenceValidationError, validate_evidence, validate_tool_evidence, PROBE_TOOL_OPERATIONS
+from src.probe.evidence import (EvidenceValidationError, SITE_TOOL_OPERATIONS, site_evidence,
+                                validate_evidence, validate_site_evidence, validate_tool_evidence,
+                                PROBE_TOOL_OPERATIONS)
 from src.probe.protocol import redact
 from src.agent.aiops.state import PlanExecuteState
 from src.agent.aiops.tool_guards import GuardContext, _pick_real_identifier, run_guards
@@ -474,6 +476,7 @@ def _record_probe_evidence(state: PlanExecuteState, raw_text: str, kind: str) ->
     if not raw_text or not state.get("thread_id"):
         return []
     events: list[dict] = []
+    previous: Any = None
     for line in str(raw_text).splitlines():
         value: Any = line
         for _ in range(2):
@@ -483,6 +486,22 @@ def _record_probe_evidence(state: PlanExecuteState, raw_text: str, kind: str) ->
                 value = json.loads(value)
             except (TypeError, ValueError):
                 break
+        # Site probes return a plain payload, so their observation is the line
+        # right before the tool_execution artifact that names the tool.
+        if isinstance(value, dict) and value.get("data_source") == "tool_execution":
+            tool = value.get("tool")
+            if tool in SITE_TOOL_OPERATIONS and value.get("status") == "success" and previous is not None:
+                item = site_evidence(previous, tool_name=tool)
+                if item:
+                    try:
+                        validate_site_evidence(item)
+                    except EvidenceValidationError as exc:
+                        logger.warning("[executor] 丢弃无效站点证据: %s", exc)
+                    else:
+                        events.append(_store_evidence(state, item, item["target_id"], item["operation"], "site_probe"))
+            previous = None
+            continue
+        previous = value
         if not isinstance(value, dict) or value.get("data_source") != "probe_target":
             continue
         target_id = value.get("target_id")
@@ -494,20 +513,25 @@ def _record_probe_evidence(state: PlanExecuteState, raw_text: str, kind: str) ->
         except EvidenceValidationError as exc:
             logger.warning("[executor] 丢弃无效 Probe 证据: %s", exc)
             continue
-        try:
-            evidence_id = run_store.add_evidence(str(state["thread_id"]), state.get("user_id"), str(target_id), str(operation), value)
-        except Exception as exc:
-            logger.warning("[executor] Probe 证据入账失败: %s", exc)
-            raise run_store.EvidencePersistenceError(
-                "现场证据保存失败，诊断已中断；已有材料已保留，请在存储恢复后重新发起诊断"
-            ) from exc
-        collected = str(value.get("collected_at") or "")
-        events.append({"evidence_id": evidence_id, "target_id": str(target_id), "kind": str(operation),
-                       'raw_hash': value['raw_hash'],
-                       "source": "windows_probe", "collected_at": collected,
-                       "summary": run_store.evidence_summary(value.get("payload", {})),
-                       "fresh": True})
+        events.append(_store_evidence(state, value, str(target_id), str(operation), "windows_probe"))
     return events
+
+
+def _store_evidence(state: PlanExecuteState, value: dict, target_id: str, operation: str, source: str) -> dict:
+    """Write one validated observation to the ledger and describe it for SSE."""
+    try:
+        evidence_id = run_store.add_evidence(str(state["thread_id"]), state.get("user_id"),
+                                             target_id, operation, value, source=source)
+    except Exception as exc:
+        logger.warning("[executor] 现场证据入账失败: %s", exc)
+        raise run_store.EvidencePersistenceError(
+            "现场证据保存失败，诊断已中断；已有材料已保留，请在存储恢复后重新发起诊断"
+        ) from exc
+    return {"evidence_id": evidence_id, "target_id": target_id, "kind": operation,
+            "raw_hash": value.get("raw_hash"), "source": source,
+            "collected_at": str(value.get("collected_at") or ""),
+            "summary": run_store.evidence_summary(value.get("payload", {})),
+            "fresh": True}
 
 
 def _probe_request_limit(tc: dict, state: PlanExecuteState) -> str:
