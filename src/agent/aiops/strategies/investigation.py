@@ -14,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, StrictInt, StrictB
 from src.agent.aiops.structured import ainvoke_structured, StructuredOutputError, capture_decision_output
 from src.agent.aiops.cause_contracts import direct_section, docker_in_scope, registered_section
 from src.agent.aiops_llm import create_agent_llm, _is_retryable_error
-from src.agent.aiops.evidence_sources import format_knowledge_references, knowledge_context
+from src.agent.aiops.evidence_sources import format_availability_note, format_knowledge_references, knowledge_context
 from src.agent.aiops.recommendations import manual_recommendations, format_manual_recommendations
 from src.agent.aiops.observations import (
     observation_clues, FAULT_LABELS, current_probe_records, in_business_scope, dependency_healthy,
@@ -3366,7 +3366,8 @@ def incomplete_report(state, records, reason):
                      + '；原文节选：' + records[key]['payload'][:600])
     if not records:
         lines.append('当前没有通过校验的新鲜现场证据。')
-    return '\n'.join(lines) + format_knowledge_references(state.get('raw_evidence'))
+    return ('\n'.join(lines) + format_availability_note(state.get('evidence_source_availability'))
+            + format_knowledge_references(state.get('raw_evidence')))
 
 
 def log_observation_notes(records, state):
@@ -3770,10 +3771,10 @@ def compact_fact_lines(records, state):
     return lines
 
 
-def localized_report(diagnosis):
+def localized_report(diagnosis, availability=None):
     """Use the same deterministic view in direct strategy and graph consumers."""
     from src.agent.aiops.reporting import build_bundle, render_report, rule_layout
-    bundle = build_bundle(diagnosis)
+    bundle = build_bundle(diagnosis, availability=availability)
     return render_report(bundle, rule_layout(bundle))
 
 
@@ -4843,8 +4844,9 @@ def decide_from_evidence(state, proposed, records, *, previous_records=None,
                 lines.append(f"未能排除：{alternative.explanation}；{alternative.limitation}")
         kind = 'healthy_within_scope' if decision.outcome == 'healthy' else 'confirmed_cause'
         diagnosis = diagnosis_result(state, decision, kind, records, tracking=tracking)
-        return {**update, 'diagnosis': diagnosis, "response": "\n".join(lines) + format_knowledge_references(
-            state.get("raw_evidence")), "plan": []}
+        return {**update, 'diagnosis': diagnosis, "response": "\n".join(lines)
+                + format_availability_note(state.get("evidence_source_availability"))
+                + format_knowledge_references(state.get("raw_evidence")), "plan": []}
     next_check = decision.next_check.strip()
     prior_questions = (state.get('investigation_memory') or {}).get('unresolved_questions') or []
     question_error = ''
@@ -4922,7 +4924,7 @@ def decide_from_evidence(state, proposed, records, *, previous_records=None,
         update['investigation_memory']['blocked_reason'] = reason
         diagnosis = diagnosis_result(state, decision, 'localized_fault', records, reason, tracking=tracking)
         return {**update, 'plan': [], 'diagnosis': diagnosis,
-                'response': localized_report(diagnosis)
+                'response': localized_report(diagnosis, state.get('evidence_source_availability'))
                 + format_knowledge_references(state.get('raw_evidence'))}
     # Reject unsupported conclusions. A repeated check without a new check target
     # is lack of progress, not success or a hidden overall execution budget.

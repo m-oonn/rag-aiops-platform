@@ -65,7 +65,7 @@
 
 1. **两场结论同层同因**，停用侧反而少用 4 次请求、少花 0.44 元。这只说明在本夹具上结论没有因知识工具缺席而改变，**不能**据此宣称"工具降级无害"：单条件两场，样本不支持任何统计结论。
 2. **知识工具在两场都未被真正调用**（`knowledge_mcp_calls=0`，场 A 的 17 次调用全是 `probe_*`）。因此本轮实际检验的是"规划参考资料与知识工具**是否可用**"，而不是"用知识 vs 不用知识"。要检验知识工具的实际贡献，需要构造必须依赖它的样本（改夹具或注入知识专属线索），本轮未做，也没有为此改代码。
-3. **证据源缺席有记录、但未进入给人看的报告**：两场的 `complete` 事件都带 `evidence_source_availability`（场 B 的 `knowledge: available=false, status=unavailable`），但两场 `report.txt` 里"知识"出现 0 次、"降级"出现 0 次（"缺失"3/4 次、"未知"12/9 次）。即记录层已具备标注能力，结论输出层尚未把"本次缺了哪类证据源"显式写进报告正文。这是第五章可如实引用的实现缺口。
+3. **证据源缺席此前只有记录、未进入给人看的报告**（2026-12-08 已在代码层补齐）：两场的 `complete` 事件都带 `evidence_source_availability`（场 B 的 `knowledge: available=false, status=unavailable`），但两场 `report.txt` 里"知识"出现 0 次、"降级"出现 0 次（"缺失"3/4 次、"未知"12/9 次）。即记录层已具备标注能力，当时结论输出层尚未把"本次缺了哪类证据源"显式写进报告正文。该缺口现已补齐：`src/agent/aiops/reporting.py` 的 `render_report` 在结论之后固定输出 `## 证据来源` 小节，`localized_fault`、`confirmed_cause` 与未定位根因三条输出路径都已接入，可用性快照存入 bundle，重渲染可复现。**本节两场历史产物未重跑，上面的计数仍指修复前的旧产物。**
 4. **本夹具的"工具正常"本身已是"部分工具不可用"**：两场（以及此前八场真实付费轮次）的 `evidence_source_availability` 都是 `metrics / logs / changes` 与 RAG 侧 `probe` 不可用、`host_probe` 可用、`knowledge` 场 A 可用。所以第五章描述"工具正常条件"时必须限定为"主机 Probe（及知识检索）可用"，不能写成"全部工具可用"。
 5. `capability_passed` 仍为 `false`、语义三维未审 → 本文件不产生任何诊断正确率；正确率口径仍以八场人工语义审核（8/8 `correct_localization`）为准，且那 8 场同样只有 2 类故障、每组 2 场。
 6. 费用均为预留/估算上界，`supplier_bill_verified: false`，不得当作账单金额。

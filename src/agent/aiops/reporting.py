@@ -14,6 +14,7 @@ from typing import Callable
 from langchain_core.prompts import ChatPromptTemplate
 from pydantic import BaseModel, ConfigDict, Field
 
+from src.agent.aiops.evidence_sources import format_availability_note
 from src.agent.aiops.observations import dependency_http_status
 from src.agent.aiops.recommendations import _configured_object
 from src.agent.aiops.structured import ainvoke_structured, capture_decision_output
@@ -158,7 +159,7 @@ def _lifecycle_text(service, stop):
             '该日志没有记录这次停止由谁请求、因何触发，异常传播路径也未证实。')
 
 
-def build_bundle(diagnosis, *, records=None, resolution=None):
+def build_bundle(diagnosis, *, records=None, resolution=None, availability=None):
     """Inputs are the strategy's validated diagnosis and, when available, current evidence."""
     findings = diagnosis.get('observed_findings', [])
     advice = diagnosis.get('recommendations', [])
@@ -281,7 +282,9 @@ def build_bundle(diagnosis, *, records=None, resolution=None):
         'candidate_relations': deepcopy(diagnosis.get('alternatives', [])),
         'blocked_notes': [note for note in notes if note.startswith('检查受限')],
         'stop_reason': diagnosis.get('stop_reason', ''),
-        'blocked_check_review': bool(diagnosis.get('mechanisms', {}).get('blocked_check_review'))}
+        'blocked_check_review': bool(diagnosis.get('mechanisms', {}).get('blocked_check_review')),
+        # Snapshot lives in the bundle so render_report stays reproducible from stored records.
+        'evidence_source_availability': deepcopy(availability or [])}
 
 
 def rule_layout(bundle):
@@ -390,6 +393,9 @@ def render_report(bundle, layout):
     lines.append('停止原因：直接原因及本次请求证据链已核验；变更者、停止发起者与动机等更深历史未确认。'
                  if confirmed else '停止原因：' + stop + ' 仅覆盖系统当前可识别的有限检查，不代表所有可能检查已穷尽。')
     lines.append('其余未决问题、限制、候选和检查记录见诊断详情。')
+    note = format_availability_note(bundle.get('evidence_source_availability'))
+    if note:
+        lines.extend(['', note.rstrip()])
     if bundle.get('knowledge_references'):
         lines.extend(['', bundle['knowledge_references']])
     return '\n'.join(lines)
@@ -426,7 +432,8 @@ async def finalize_report(state, update):
         merged = {**state, **update}
         records = evidence_index(merged)
         try:
-            bundle = build_bundle(diagnosis, records=records, resolution=state.get('target_resolution'))
+            bundle = build_bundle(diagnosis, records=records, resolution=state.get('target_resolution'),
+                availability=state.get('evidence_source_availability'))
             bundle['checks'] = execution_checks(merged)
             from src.agent.aiops.evidence_sources import format_knowledge_references
             bundle['knowledge_references'] = format_knowledge_references(merged.get('raw_evidence')).strip()

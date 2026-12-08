@@ -642,6 +642,39 @@ def test_report_model_cli_requires_paid_mode():
     assert parse_args(['--run-model', '--report-model']).report_model
 
 
+AVAILABILITY = [
+    {'source': 'logs', 'label': '日志(Elasticsearch)', 'available': False, 'status': 'unavailable'},
+    {'source': 'metrics', 'label': '指标(Prometheus)', 'available': True, 'status': 'registered'}]
+
+
+@pytest.mark.asyncio
+async def test_main_pipeline_names_absent_evidence_sources_and_stays_reproducible():
+    from src.agent.aiops import reporting
+    current, diagnosis, _ = report_input()
+    current['evidence_source_availability'] = deepcopy(AVAILABILITY)
+    result = await reporting.finalize_report(current, update_for(diagnosis))
+    response = result['response']
+    assert '## 证据来源' in response
+    assert '日志(Elasticsearch)：缺席' in response and '指标(Prometheus)：已注册（未核验）' in response
+    assert response.index('## 证据来源') > response.index('停止原因：')
+    record = result['investigation_memory']['report']
+    assert record['bundle']['evidence_source_availability'] == AVAILABILITY
+    # The audit path re-renders from the stored bundle and must reach the same text.
+    assert reporting.render_report(record['bundle'], reporting.ReportLayout(**record['layout'])) == response
+    # Snapshot is presentation material only; it must not leak into the model's core facts.
+    assert set(reporting.core_fact_projection(record['bundle'])) == {'allowed_core_fact_ids', 'core_facts'}
+
+
+def test_report_without_availability_keeps_previous_text():
+    current, diagnosis, _ = report_input()
+    plain = inv.localized_report(diagnosis)
+    assert '证据来源' not in plain
+    with_snapshot = inv.localized_report(diagnosis, AVAILABILITY)
+    assert '## 证据来源' in with_snapshot and '日志(Elasticsearch)：缺席' in with_snapshot
+    assert with_snapshot.startswith(plain.split('## 参考知识库')[0].strip().splitlines()[0])
+    assert with_snapshot.count('停止原因：') == plain.count('停止原因：') == 1
+
+
 
 def test_conflicts_and_unresolved_cause_survive_any_layout():
     from src.agent.aiops import reporting
