@@ -4958,4 +4958,5 @@ def decide_from_evidence(state, proposed, records, *, previous_records=None,
                  for item in investigation_gaps(state, decision, records))
     return {**update, 'plan': [], 'diagnosis': diagnosis_result(state, decision, 'unlocated', records, reason, tracking=tracking), 'response': '\n'.join(lines)
             + format_manual_recommendations([])
+            + format_availability_note(state.get('evidence_source_availability'))
             + format_knowledge_references(state.get('raw_evidence'))}
