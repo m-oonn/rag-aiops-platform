@@ -21,7 +21,7 @@ EVIDENCE_SOURCES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
      ("search_log", "search_topic_by_service_name")),
     ("changes", "变更/发布事件", ("search_changes", "get_change_detail")),
     ("knowledge", "知识库/经验检索",
-     ("search_knowledge_base", "list_knowledge_bases", "get_document_info")),
+     ("search_knowledge_base", "list_knowledge_bases", "get_document_info", "retrieve_experience")),
     ("probe", "站点/端口/接口探测",
      ("check_website", "check_ports", "check_service_health", "check_api_endpoint")),
     ("host_probe", "Windows 主机 Probe",
@@ -62,6 +62,16 @@ def source_availability(tools: Iterable[Any] | None, checks: list | None = None)
                     continue
             except Exception:
                 continue
+        # 目标现场诊断开启时,四个任意网络/业务探测工具被主动剔除(tools.py),站点与端口检查
+        # 改由 host_probe/diagnostic 承担。此时再把它列为"缺席"是登记项与工具产出对不上,
+        # 不是采集失败——run12-16 五份报告恒显示"站点/端口/接口探测:缺席"即此。
+        if key == "probe" and not present:
+            try:
+                from src.settings import settings
+                if settings.PROBE_ENABLED or settings.TERMCP_ENABLED:
+                    continue
+            except Exception:
+                pass
         snapshot.append({
             "source": key,
             "label": label,
@@ -105,6 +115,12 @@ def source_availability(tools: Iterable[Any] | None, checks: list | None = None)
         reason = str(latest.get('reason', '')).lower()
         status = latest.get('status')
         item['checked_at'] = latest.get('checked_at')
+        # 调用成功即证明该源本次可用: 有的源(如规划前经验检索 retrieve_experience)
+        # 不由 MCP 工具加载,只以调用记录体现,不能因为"工具清单里没有"就标成缺席。
+        if status == 'success' and latest.get('tool'):
+            item['available'] = True
+            if latest['tool'] not in item['tools']:
+                item['tools'] = [*item['tools'], latest['tool']]
         item['status'] = ('authentication_failed' if any(s in reason for s in ('401', '403', 'auth'))
             else 'permission_denied' if any(s in reason for s in ('permission', 'access_denied', 'accessdenied'))
             else 'stale' if 'expired' in reason or 'stale' in reason

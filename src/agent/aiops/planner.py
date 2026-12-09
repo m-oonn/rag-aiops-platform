@@ -437,6 +437,11 @@ async def planner(state: PlanExecuteState) -> Dict[str, Any]:
                     'scope': input_text, 'conclusion': reason, 'evidence': [], 'alternatives': [],
                     'contradictions': [], 'limitations': resolution.get('mismatches', []), 'stop_reason': reason}}
         experience = redact(await _audited_experience(state, input_text))
+        # 经验检索不走 MCP 工具加载,只有调用记录能证明它这次到底跑没跑通;
+        # 把它并入就绪核对,报告里的"知识库"才不会与实际检索过的事实矛盾。
+        readiness.append({'tool': 'retrieve_experience', 'status': 'success' if experience else 'failed',
+            'reason': '' if experience else 'empty_or_unavailable',
+            'checked_at': datetime.now(timezone.utc).isoformat()})
         reference_context += '\n' + experience
         if knowledge_context([('规划前知识检索', experience)]):
             # 保留检索来源供后续引用；knowledge_base 标记禁止进入现场证据索引。
