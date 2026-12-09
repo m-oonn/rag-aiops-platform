@@ -1792,3 +1792,21 @@ async def test_autonomous_probe_tools_do_not_bypass_dependency_allowlist(monkeyp
     autonomous, _ = await tools.load_agent_tools(True)
     assert {t.name for t in ordinary} == {"check_api_endpoint", "search_log"}
     assert {t.name for t in autonomous} == {"search_log"}
+
+
+@pytest.mark.parametrize('arguments,expected', [
+    ({}, '检查受限：未指定对象，probe_process_snapshot'),
+    ({'service': 'downstream'}, '检查受限：downstream 的 probe_process_snapshot'),
+])
+def test_failed_check_note_never_invents_an_object_name(arguments, expected):
+    current = state()
+    current['raw_evidence'] = [('probe', json.dumps({'data_source': 'tool_execution',
+        'tool': 'probe_process_snapshot', 'arguments': arguments, 'status': 'failed',
+        'reason': 'service_outside_business_scope'}))]
+    result = module.diagnosis_result(current, decision(),
+        'localized_fault', module.evidence_index(current))
+    note = next(item for item in result['observation_notes'] if '检查受限' in item)
+
+    assert note.startswith(expected)
+    assert '该对象' not in note
+    assert 'service_outside_business_scope' in note

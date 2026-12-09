@@ -132,6 +132,10 @@ async def test_valid_terminal_cause_survives_saved_candidate_fallback_and_genera
     assert '发起者未知' in text
     assert '现有日志内容尚未独立验证停止或启动失败' not in text
     assert '直接原因已核验；停止请求发起者' in text
+    # 结论在报告里只应出现在「诊断结论」与「证据支持的解释」两处：曾经的
+    # 「直接根因：」事实与解释段是同一句话，会让同一段根因打印三遍（run14 实测）。
+    assert text.count(answer.root_cause) == 2
+    assert '直接根因：' not in text
 
 
 def test_unconfirmed_cause_keeps_dependency_gap():
