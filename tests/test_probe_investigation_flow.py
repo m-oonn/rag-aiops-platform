@@ -400,7 +400,10 @@ async def test_planner_replaces_real_failed_plan_and_retains_capability_limit(mo
     assert result['plan'][1] == '核对入口进程'
     assert '应用日志' in result['plan'][0]
     assert '原配置文件内容仍未核实' in result['investigation_reference_context']
-    assert not result['raw_evidence']
+    # 就绪核对记录只用于报告里的“证据来源”，不得混入现场观测。
+    investigation = importlib.import_module('src.agent.aiops.strategies.investigation')
+    assert [step for step, _ in result['raw_evidence']] == ['工具就绪核对']
+    assert not investigation.evidence_index(result)
 
 
 @pytest.mark.asyncio

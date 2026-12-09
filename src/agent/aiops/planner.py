@@ -425,8 +425,6 @@ async def planner(state: PlanExecuteState) -> Dict[str, Any]:
                 finally:
                     run_store.finish_tool_call_or_raise(record_id, status=call_status, reason=call_reason,
                         result=call_result, elapsed_ms=(time.monotonic() - started) * 1000)
-        for check in readiness:
-            probe_raw.append(('工具就绪核对', json.dumps({'data_source': 'tool_execution', **check}, ensure_ascii=False)))
         resolution = resolve_target(settings.DIAGNOSTIC_TARGET_CATALOG, input_text, inventory,
                                     settings.PROBE_TARGET_ID, settings.SERVICE_ALIASES) if settings.PROBE_ENABLED else {}
         if resolution.get('status') in {'ambiguous', 'unmatched', 'invalid_catalog'}:
@@ -442,10 +440,13 @@ async def planner(state: PlanExecuteState) -> Dict[str, Any]:
         readiness.append({'tool': 'retrieve_experience', 'status': 'success' if experience else 'failed',
             'reason': '' if experience else 'empty_or_unavailable',
             'checked_at': datetime.now(timezone.utc).isoformat()})
+        # 就绪核对要在经验检索之后统一落盘，否则这条记录只进内存、报告读不到。
         reference_context += '\n' + experience
         if knowledge_context([('规划前知识检索', experience)]):
             # 保留检索来源供后续引用；knowledge_base 标记禁止进入现场证据索引。
             probe_raw.append(('规划前知识检索', experience))
+        for check in readiness:
+            probe_raw.append(('工具就绪核对', json.dumps({'data_source': 'tool_execution', **check}, ensure_ascii=False)))
         reference_context += '\n业务定位与现场白名单核对：' + json.dumps(resolution, ensure_ascii=False)
         experience_context = f"{reference_context}\n{probe_context}"
 
