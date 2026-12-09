@@ -1,0 +1,43 @@
+诊断结论（已确认直接原因）：localapp 启动时加载的连接配置中 max_attempts 值为 "invalid"（无法转换为整数），本次 /api/availability 请求在配置解析阶段即被拒绝，localapp 自身返回 503（error_type=ValueError，duration_ms=0.504，未进入对 downstream 的调用）；edge 已建立到 localapp(127.0.0.1:12846) 的连接并原样转发该 503，入口 /api/availability 因此返回 503。配置快照 source_sha256=2a241198163c1050197e50252235ebe9af59603ab2751fed4ae4693d968cc03d 与 localapp 日志中记录的配置来源哈希一致，字段 max_attempts 值同为 "invalid"。
+影响范围：本次请求 request_id=ce5f0602f5734a6a869fc3ed5530a2f2（2026-12-09T06:25:47Z）经 edge(127.0.0.1:12848) → localapp(127.0.0.1:12846) 的 /api/availability 调用链；证据窗口为 edge/localapp 日志尾部窗口与 localapp 配置快照（source_sha256=2a241198163c1050197e50252235ebe9af59603ab2751fed4ae4693d968cc03d）。
+关键事实及引用：
+localapp、max_attempts：配置字段 max_attempts='invalid'；应用日志记录 ValueError（invalid max_attempts configuration）及 HTTP 503 [ev-19200cfcebc94e939a8ab9ab24393cf5]
+现场日志观察 [ev-301c6a06e8574e5aa7feb53f01edb8b6]：edge，event=request_completed，path=/api/availability，request_id=ce5f0602f5734a6a869fc3ed5530a2f2，upstream={"host": "127.0.0.1", "port": 12846}，upstream_request={"timeout_seconds": 1.5, "phase": "completed", "connection_established": true, "response_status": 503}，configuration={"source": "D:\\ragPdfSystem++agent\\runtime\\aiops-live-judge-20261209-f\\business\\edge.connection.json", "loading": "startup"}，detail=temporarily unavailable，status=503，pid=26236；日志为应用自身记录，不作为因果确认。
+现场日志观察 [ev-19200cfcebc94e939a8ab9ab24393cf5]：localapp，event=request_completed，path=/api/availability，request_id=ce5f0602f5734a6a869fc3ed5530a2f2，upstream={"host": "127.0.0.1", "port": 12847}，configuration={"source": "D:\\ragPdfSystem++agent\\runtime\\aiops-live-judge-20261209-f\\business\\localapp.connection.json", "field": "max_attempts", "value": "invalid", "value_present": true, "expected": "integer-convertible"}，error_type=ValueError，detail=invalid max_attempts configuration，status=503，pid=4440；日志为应用自身记录，不作为因果确认。
+独立配置快照 [ev-2c9eea429dd7498091c9e19ed487ad8a]：localapp，downstream_port=12847、upstream_timeout_seconds=0.5、max_attempts='invalid'；只证明本次来源返回的配置字段，不证明变更者、历史或完整因果。
+独立采集说明 [ev-4b83571ee5e5498692720e8b00beccf8]：edge，枚举78、匹配2、跳过0，返回2条，截断=否。仅限配置身份、可枚举范围与采样时刻，不能证明启动或退出历史。
+独立采集说明 [ev-ee6cad56c1444352831efffdd13e708f]：localapp，枚举78、匹配2、跳过0，返回2条，截断=否。仅限配置身份、可枚举范围与采样时刻，不能证明启动或退出历史。
+独立采集说明 [ev-a408b10c18fd494daf9dafe5e50ef044]：downstream，枚举78、匹配2、跳过0，返回2条，截断=否。仅限配置身份、可枚举范围与采样时刻，不能证明启动或退出历史。
+证据支持的解释：
+localapp 启动时加载的连接配置中 max_attempts 值为 "invalid"（无法转换为整数），本次 /api/availability 请求在配置解析阶段即被拒绝，localapp 自身返回 503（error_type=ValueError，duration_ms=0.504，未进入对 downstream 的调用）；edge 已建立到 localapp(127.0.0.1:12846) 的连接并原样转发该 503，入口 /api/availability 因此返回 503。配置快照 source_sha256=2a241198163c1050197e50252235ebe9af59603ab2751fed4ae4693d968cc03d 与 localapp 日志中记录的配置来源哈希一致，字段 max_attempts 值同为 "invalid"。依据：[ev-19200cfcebc94e939a8ab9ab24393cf5]、[ev-2c9eea429dd7498091c9e19ed487ad8a]、[ev-301c6a06e8574e5aa7feb53f01edb8b6]
+人工处理建议（待人工核对，尚未执行；不作为根因证明）：
+处理对象：localapp、max_attempts
+建议：备份 D:\ragPdfSystem++agent\runtime\aiops-live-judge-20261209-f\business\localapp.connection.json，由人将 max_attempts='invalid' 修正为应用要求的有效整数（按业务配置确定具体值）；按该应用既有方式使配置生效。
+操作前提：本轮已独立核对配置快照与 ValueError 日志的来源及字段值；操作前复核文件仍为报告所指版本，并确认正确取值及回退值。
+操作前提：执行前重新采集当前状态，确认故障仍存在且具备对应业务的操作权限。
+风险：变更或重启可能中断请求；先备份相关配置，确定业务影响、操作窗口和回退方法。
+处理后验证：处理后独立请求下游和入口，确认HTTP状态及响应内容正常，核对新日志不再出现对应配置解析错误。
+建议依据：[ev-19200cfcebc94e939a8ab9ab24393cf5]、[ev-2c9eea429dd7498091c9e19ed487ad8a]
+剩余未知：更深原因尚未确认，未核验的因果解释仍保留。
+校验提示：部分候选检查提议未通过校验，具体记录见诊断详情；这些提议未作为本次已确认直接原因的依据。
+检查受限：未指定对象，probe_process_snapshot 未取得有效结果（service_outside_business_scope）；相关问题仍未核验。
+未知限制：配置快照显示 downstream_port=12847，与登记端点一致；且本次请求在配置解析阶段即失败，未进入 connect 阶段，端点错配无现场依据。；引用仅匹配原文，未证明解释成立或被排除。
+未知限制：有限现场条件已独立核验；原始解释文字未验证，不能把条件结果当作因果结论。 具体限制：原始模型说明与有限条件不一致；以下状态只描述已核验的现场条件，原始文字含义未验证。downstream 进程存在（PID 28060/27284）；本次请求在配置解析阶段失败，未发起对 downstream 的连接，故 downstream 监听状态与本次失败无因果关系。
+未知限制：有限现场条件已独立核验；原始解释文字未验证，不能把条件结果当作因果结论。 具体限制：原始模型说明与有限条件不一致；以下状态只描述已核验的现场条件，原始文字含义未验证。edge 日志显示到 127.0.0.1:12846 的连接已建立（connection_established=true）并收到 503 响应，localapp 进程存在。
+未知限制：localapp 日志本次请求记录中无 upstream_request 字段，仅有 error_type=ValueError 与配置字段拒绝信息，duration_ms=0.504，未出现 connect/response 阶段记录。；引用仅匹配原文，未证明解释成立或被排除。
+未知限制：已有该对象和参数的检查结果；再次采样须说明复核目的并关联原证据，不能换句话重复检查。
+未知限制：该鉴别检查尚未执行：按 local_port=12847 过滤端口快照，确认是否 LISTEN 及所属 PID
+未知限制：该鉴别检查尚未执行：按 local_port=12846 过滤端口快照，确认是否 LISTEN 及所属 PID
+未知限制：模型说明的限制（未独立核验）：localapp 日志本次请求记录中无 upstream_request 字段，仅有 error_type=ValueError 与配置字段拒绝信息，duration_ms=0.504，未出现 connect/response 阶段记录。；引用仅匹配原文，未证明解释成立或被排除。
+未知限制：localapp 的 inventory 未配置可用事件通道；配置快照只给出采集时内容和修改时间，不能识别历史写入者或变更原因。
+未知限制：本次请求的直接原因已核验；配置变更者、变更动机及未覆盖的历史仍未知。
+停止原因：直接原因及本次请求证据链已核验；变更者、停止发起者与动机等更深历史未确认。
+其余未决问题、限制、候选和检查记录见诊断详情。
+
+## 证据来源
+- 指标(Prometheus)：缺席
+- 日志(Elasticsearch)：缺席
+- 变更/发布事件：缺席
+- 知识库/经验检索：缺席
+- 站点/端口/接口探测：缺席
+- Windows 主机 Probe：callable
