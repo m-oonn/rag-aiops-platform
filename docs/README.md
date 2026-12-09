@@ -110,9 +110,10 @@
 
 - [API](api.md)。架构与调用链说明以源码为准（`src/main.py`、`src/agent/aiops/graph.py`、`src/agent/aiops/strategies/investigation.py`）。
 - [持续监察与接管说明](continuous-monitor.md)：Prometheus `up` 连续样本、故障事件、管理员只读接口、配置方式和当前覆盖边界。
-- [调查事件](aiops-events.md)、[运行记录存储](aiops-run-store.md)。
+- [调查事件](aiops-events.md)、[运行记录存储](aiops-run-store.md)、[项目目录约定](project-layout.md)。
 - [Windows Probe](windows-probe.md)、[配置样例](windows-probe-config.example.toml)、[故障验收说明](windows-probe-fault-acceptance.md)。
 - [TermCP 接入](termcp-aiops.md)。
+- [全系统自动化测试提示词](全系统自动化测试提示词.md)：每轮自动化测试的触发提示词，按当前源码与实际页面建立功能地图并保存可复核证据。
 
 ## 历史验证与实验依据
 
@@ -161,6 +162,115 @@
 正文五章合计 27936 汉字。第五章按导师版四节写：测试环境与功能测试、不同工具条件下的诊断效果、对照/消融与运行开销、总结与局限。工具"部分不可用"条件已补 2 场、延迟类故障已补注入能力与 2 场、八场人工语义审核已完成，三项全部作为结果与限制写进第五章。12-03 又补九场定向验证（配置 7 + 延迟 2，110 请求 / 5.365542 元）：延迟 2/2、配置 5/7 到达 `confirmed_cause`，据此把"配置类缺谓词"的旧判断改成"谓词本已存在、卡在收束时证据不齐"；补证先做成"差一条时主动要那一条"的提示（提高概率但不保证补齐），随后三场开关打开后的付费运行已在 `policy_selected_check` 与工具轨迹中证实引擎派生补证接管并执行入口日志读取。另单列 2026-11-15 真实电商验收（Django + PostgreSQL + Redis + Celery；10 类零模型预检、24 次正式诊断、正常基线 + 8 类故障通过；287 请求 / 16.488546 元预留），明确不并入本轮统计、不证明机制收益。**机制收益仍无证据、诊断正确率仍不可得、费用仍为预留上界**，均在第五章"不能宣称"清单里逐条写明，未编造结果。
 
 - [参考文献对照-导师版36条.md](thesis/参考文献对照-导师版36条.md)：36 条逐条记录引用位置与核对状态（书目已核 36 / 全文未读 36）。
+
+## 历史记录索引（按时间倒序）
+
+以下为本目录其余按日期命名的过程记录与验收记录，未在上文按主题精选。上文各节是推荐入口，本节保证每个文件都能从这里找到；标题后的日期即记录形成日期，内容反映当时版本，不代表当前版本同样通过验收。
+
+### 2026-11（38 篇）
+
+- [三服务小项目：运维手册、RAG 与 AIOps 实测](ops-rag-aiops-acceptance-20261124.md)
+- [工作区分批提交与推送记录](git-batches-20261118.md)
+- [当前情况核对](project-status-20261118.md)
+- [诊断报告易读化验收](frontend-readable-report-20261114.md)
+- [AIOps 工作空间接口迁移与布局构建](frontend-aiops-workspace-20261113.md)
+- [前端重建记录](frontend-rebuild-20261113.md)
+- [UI 复核遗留问题修复](ui-review-fixes-20261111.md)
+- [两故障四组真实预实验（三服务夹具）结果](fault-pair-preexperiment-result-20261110.md)
+- [AIOps 真实诊断验收：交接说明](aiops-goal-handover-20261108.md)
+- [AIOps goal 小阶段验收方案](aiops-goal-acceptance-plan-20261106.md)
+- [根因追查第一版修复](root-cause-first-pass-20261106.md)
+- [第一版根因追查真实验证](root-cause-first-pass-live-20261106.md)
+- [Agent 交接：错端口场景与评测入口](agent-handoff-20261105.md)
+- [请求719—732：证据能力与检查交接核对](investigation-evidence-capacity-audit-20261105.md)
+- [真实续测结果：请求 719–732](question-check-live-continuation-result-20261105.md)
+- [错误下游地址：根因门槛与单场真实复测](wrong-endpoint-root-cause-live-20261105.md)
+- [针对性故障场景已设置并通过免费预检](competing-scenario-gateway-preflight-20261104.md)
+- [针对性场景单次真实模型结果](competing-scenario-live-result-20261104.md)
+- [调查深度修复与独立配置取证](diagnostic-depth-and-config-snapshot-20261103.md)
+- [预算范围与进程生命周期修复](budget-and-process-evidence-20261102.md)
+- [候选身份纠正第一步](candidate-identity-correction-20261102.md)
+- [DeepSeek 计价预算修复](deepseek-priced-budget-fix-20261102.md)
+- [四组续测准备](four-group-continuation-preparation-20261102.md)
+- [正常与两类故障小阶段收尾](healthy-fault-closeout-20261102.md)
+- [最终三场语义审核](healthy-fault-semantic-review-20261102.md)
+- [身份拒绝后日志扩读复验（5 元额度）](identity-log-expansion-retest-result-20261102-b.md)
+- [身份拒绝后日志扩读真实复验](identity-log-expansion-retest-result-20261102.md)
+- [真实下游故障诊断结果](real-downstream-diagnosis-result-20261102.md)
+- [2026-11-02 真实下游故障语义审核包](real-downstream-diagnosis-review-20261102.md)
+- [候选机会提示修复后定向复验](candidate-opportunity-retest-failure-20261101.md)
+- [E2 两故障四组预实验准备](e2-fault-pair-preflight-20261101.md)
+- [E2 两故障四组预实验执行结果](e2-fault-pair-result-20261101.md)
+- [四组真实预实验结果](four-group-5cny-result-20261101.md)
+- [公开诊断报告一致性修复](public-report-consistency-fix-20261101.md)
+- [候选机会提示定向复验](targeted-candidate-opportunity-retest-20261101.md)
+- [定向 G11 真实复验结果](targeted-g11-retest-result-20261101.md)
+- [机制适用场景现场控制器预检](targeted-mechanism-live-preflight-20261101.md)
+- [定向机制免费验收](targeted-mechanism-preflight-20261101.md)
+
+### 2026-10（61 篇）
+
+- [规划能力、知识库范围与结构化诊断核对](agent-capability-and-knowledge-scope-20261030.md)
+- [具体检查链路的 G11 单场验收范围](concrete-g11-retest-protocol-20261030.md)
+- [新版具体检查链路 G11 单场结果](concrete-g11-retest-result-20261030.md)
+- [具体检查参数与结果消费](concrete-investigation-checks-20261030.md)
+- [DeepSeek 单次连通复验](deepseek-connectivity-20261030.md)
+- [DeepSeek 正式调查入口免费核对](deepseek-formal-entry-preparation-20261030.md)
+- [DeepSeek G11 修复后单场实测](deepseek-g11-fixed-retest-20261030.md)
+- [DeepSeek G11 单场真实测试与审核（历史 19 请求场）](deepseek-g11-result-20261030.md)
+- [五元预算四组预实验：首场停止与免费修复](four-group-5cny-result-20261030.md)
+- [四组请求预算入口与有限预实验方案](four-group-request-budget-20261030.md)
+- [能力边界修复后 G11 单场复验准备](g11-boundary-fixes-retest-protocol-20261030.md)
+- [能力边界修复后 G11 单场复验结果](g11-boundary-fixes-retest-result-20261030.md)
+- [G11 候选契约与重复查询修复](g11-candidate-and-repeat-fixes-20261030.md)
+- [G11 免费边界修复与核对](g11-free-boundary-fixes-20261030.md)
+- [G11 人工审核登记与后续修复](g11-review-followup-fixes-20261030.md)
+- [真实 G11 报告逐项审核对照](g11-semantic-review-20261030.md)
+- [候选身份错误后的独立现场补查修复](identity-followup-recovery-20261030.md)
+- [独立补查修复后真实复验](identity-followup-retest-result-20261030.md)
+- [机制场景与四组流程接入](mechanism-scenarios-four-groups-20261030.md)
+- [预测、调查与报告链路收尾](prediction-report-boundaries-20261030.md)
+- [已保存检查连续性：真实模型与现场复验](saved-check-live-retest-result-20261030.md)
+- [身份提议拒绝后继续已保存的合法检查](saved-check-recovery-20261030.md)
+- [模型预算拦截原因区分](budget-stop-reasons-20261029.md)
+- [下游进程与日志补查验收](downstream-observation-mapping-20261029.md)
+- [下游补查报告与页面链路核验](downstream-report-flow-20261029.md)
+- [新策略 G11 单场真实复验协议](g11-new-strategy-retest-protocol-20261029.md)
+- [新策略 G11 单场真实复验结果](g11-new-strategy-retest-result-20261029.md)
+- [有检查继续查，停止逐项说明缺口](investigation-stop-coverage-20261029.md)
+- [未核实因果解释的公开输出边界](public-diagnosis-causal-claims-20261029.md)
+- [DeepSeek对照凭据核对](deepseek-comparison-preflight-20261028.md)
+- [GLM分层排障与历史对照](glm-layered-diagnosis-20261028.md)
+- [GLM 失败根因定位与 prompt 形态修复](glm-system-only-prompt-fix-20261028.md)
+- [模型请求诊断记录与受限复验方案](model-request-diagnostics-20261028.md)
+- [RightAPI 历史请求费用核对](rightapi-cost-audit-20261028.md)
+- [超时请求schema核对与最小对照](rightapi-schema-audit-20261028.md)
+- [单次历史模型请求复验准备](rightapi-single-replay-20261028.md)
+- [请求头与代理路径免费核对](rightapi-transport-audit-20261028.md)
+- [模型瞬态失败收束](timeout-recovery-20261028.md)
+- [普通问答与Agent统一GLM](glm-default-switch-20261027.md)
+- [四类检查状态的正式输出与浏览器验收](probe-summary-flow-20261027.md)
+- [免费演示与案例讲述](free-demo-walkthrough-20261026.md)
+- [免费工程验收与三类场景窗口记录](free-readiness-20261026.md)
+- [调查证据与下一检查：当前代码浏览器回放验收](investigation-browser-replay-20261026.md)
+- [调查卡片证据定位与不完整结果提示](investigation-evidence-navigation-20261026.md)
+- [Probe 摘要状态与错误边界](probe-summary-semantics-20261026.md)
+- [完整控制器的观测边界预检](controller-boundary-preflight-20261025.md)
+- [四组历史逐场结果与检查代价](mechanism-run-summary-20261025.md)
+- [组间现场观测隔离的免费核对](probe-observation-isolation-20261025.md)
+- [诊断评分与人工审核口径的免费核验](diagnostic-review-20261024.md)
+- [人工处理建议与输出一致性免费验收](manual-recommendations-20261024.md)
+- [相同503的正式结论边界修复与免费重放](matching-503-conclusion-boundaries-20261024.md)
+- [相同入口503、不同现场原因的故障验收](matching-503-faults-20261024.md)
+- [相同503完整输出链路的免费验收](matching-503-output-flow-20261024.md)
+- [机制行为评分与历史现场核对](mechanism-behavior-20261024.md)
+- [Agent 知识消费与现场证据边界验收](agent-knowledge-consumption-20261023.md)
+- [G11 真实模型小规模复验协议（待费用授权）](aiops-g11-smoke-protocol-20261023.md)
+- [免费完整控制器预检验收](controller-free-preflight-20261023.md)
+- [故障控制器知识条件留痕与变化阻断](knowledge-conditions-audit-20261023.md)
+- [固定知识条件与四组机制联合核验](knowledge-mechanism-groups-20261023.md)
+- [故障预检知识源接线与来源核验](knowledge-preflight-source-20261023.md)
+- [四组机制与真实 Probe/MCP 联合核验](live-probe-mechanisms-20261023.md)
 
 ## 本机材料与清理边界
 

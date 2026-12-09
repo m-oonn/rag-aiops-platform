@@ -91,7 +91,6 @@ learning/
 rag-agent-curried-acorn.md
 fix_documents_db.py
 docker_error*.png
-^
 
 # 私人工作文档 / 审查报告 / prompt(不公开)
 /docs/local/

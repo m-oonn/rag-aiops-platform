@@ -28,7 +28,7 @@
 - **混合检索**: 结合关键词检索 (BM25) 和 向量检索 (Dense Retrieval)，支持重排序 (Rerank) 优化。
 - **源文档溯源**: 每一条回答均可精确溯源到引用文档的具体段落和页码。
 
-### 4. 🔧 AIOps 运维诊断 Agent
+### 3. 🔧 AIOps 运维诊断 Agent
 
 在 RAG 底座之上构建的自主故障诊断 Agent,基于 **LangGraph StateGraph** 实现经典 **Plan-Execute-Replan** 工作流:
 
@@ -39,14 +39,14 @@
 - **优雅降级**: Milvus 不可用时自动降级到本地文件检索(runbook / JSONL / Kaggle / HuggingFace 数据集);MCP 服务不可达时不阻断诊断链路。
 - **SSE 流式**: 诊断过程(计划 → 逐步执行 → 报告)通过 Server-Sent Events 实时推送前端。
 
-### 5. 📊 RAG 自动化评测 (Evaluation)
+### 4. 📊 RAG 自动化评测 (Evaluation)
 
 - **数据集生成**: 基于知识库文档自动生成 QA 问答对 (Question-Answer Pairs)，包含单跳 (Single-hop) 和多跳 (Multi-hop) 问题。
 - **多维指标**: 结合 RAGAS 框架思想，提供忠实度 (Faithfulness)、相关性 (Relevance)、召回率 (Recall) 等多维度自动打分。
 - **自定义评测**: 支持上传 JSON/Excel 格式的自定义评测集。
 - **可视化报告**: 自动生成 Markdown 格式的评测报告，包含详细的错误分析和改进建议。
 
-### 6. 🛡️ 企业级权限与架构
+### 5. 🛡️ 企业级权限与架构
 
 - **RBAC 权限**: 基于角色的访问控制，支持多用户隔离。
 - **高可用架构**:
@@ -199,8 +199,8 @@ rag-aiops-platform/
 
 | 类别 | 数量 | 是否需要外部服务 | 运行方式 |
 |------|------|------------------|----------|
-| 离线单测(默认) | 137 | 否(纯内存 SQLite / 桩替身) | `pytest` |
-| 集成测试 | 98 | 是(PostgreSQL / Redis / Elasticsearch / Milvus) | `pytest -m integration` |
+| 离线单测(默认) | 3160 | 否(纯内存 SQLite / 桩替身) | `pytest` |
+| 集成测试 | 106 | 是(PostgreSQL / Redis / Elasticsearch / Milvus) | `pytest -m integration` |
 
 ```bash
 # 离线单测:无需任何外部服务,CI 默认门禁(见 .github/workflows/tests.yml)
@@ -211,7 +211,7 @@ pytest -m integration
 ```
 
 > 依赖外部服务的用例已在文件级标注 `pytestmark = pytest.mark.integration`,默认不执行,
-> 因此本地直接运行 `pytest` 即可在无服务环境下全绿(约 15s)。
+> 因此本地直接运行 `pytest` 即可在无服务环境下全绿(约 3 分钟)。
 
 ## 🤝 贡献
 
