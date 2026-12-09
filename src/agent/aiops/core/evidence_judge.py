@@ -175,6 +175,80 @@ def _has_affirmed_hit(text: str, pattern: str) -> bool:
 #   3. 键名 `"endpoint"` 命中服务接口的裸词 `endpoint`。
 # 清洗只作用于关键词匹配的输入，不影响落盘审计与 LLM 裁判看到的原文。
 _SHELL_KEYS = ("query", "id", "call_uid", "tool_call_id")
+# ── 非观测返回的整行剔除（2026-12-09）──────────────────────────
+# 原始返回里混着三类"不是现场观测"的东西，规则裁判却把它们当现场：
+#   1. 工具调用失败的回显（`工具 'x' 调用超时(>15s)，请检查该服务是否正常运行`）：
+#      这是"我们没能采集"，不是"现场出了故障"；
+#   2. `data_source=unavailable` 的返回：同样表示该项没能采到，正文里的
+#      `unavailable`/`无有效指标` 会被依赖/应用假设当成命中；
+#   3. `data_source=knowledge_base` 的正文：运维手册与官方文档是**参考资料**，
+#      里面天然写满 redis/连接池/慢查询/线程池/死锁——按关键词匹配必然全假设
+#      一起涨，等于用教科书给每个假设发一张支持票（run26 实测：单步知识库
+#      就把 4 条假设同时抬到 1.0）。
+# 只剔除这三类整行，真实日志/指标/端口/健康探测的正文不受影响。
+_DROP_DATA_SOURCES = frozenset({"unavailable", "knowledge_base", "tool_execution"})
+_TOOL_FAILURE_ECHO_RE = re.compile(r"^工具 '[^']*' 调用(超时|失败|连接失败)")
+
+
+def _decode_layers(value: Any, depth: int = 0) -> Any:
+    """把多层 `json.dumps` 包裹的字符串逐层解开，解不动就原样返回。
+
+    除了 `{`/`[` 结构，还要解掉 `json.dumps` 出来的字符串字面量——executor
+    落盘的原文是 `json.dumps(content)`，失败回显因此带着一层引号。
+    """
+    while depth < 4 and isinstance(value, str):
+        stripped = value.strip()
+        if not stripped or stripped[0] not in ("{", "[", '"'):
+            return value
+        try:
+            decoded = json.loads(stripped)
+        except ValueError:
+            return value
+        if decoded == value:
+            return value
+        value = decoded
+        depth += 1
+    return value
+
+
+def _iter_payload_dicts(value: Any, depth: int = 0):
+    """遍历返回结构里的全部 dict（含字符串中的嵌套 JSON）。"""
+    if depth > 8:
+        return
+    if isinstance(value, dict):
+        yield value
+        for item in value.values():
+            yield from _iter_payload_dicts(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _iter_payload_dicts(item, depth + 1)
+    elif isinstance(value, str):
+        nested = _decode_layers(value, depth)
+        if isinstance(nested, (dict, list)):
+            yield from _iter_payload_dicts(nested, depth + 1)
+
+
+def _line_is_non_observational(line: str) -> bool:
+    """判断一行原始返回是否属于"非现场观测"（失败回显/未采到/知识库）。"""
+    stripped = line.strip()
+    if not stripped:
+        return True
+    decoded = _decode_layers(stripped)
+    if isinstance(decoded, str):
+        return bool(_TOOL_FAILURE_ECHO_RE.match(decoded.strip()))
+    for node in _iter_payload_dicts(decoded):
+        source = node.get("data_source")
+        if isinstance(source, str) and source.strip().lower() in _DROP_DATA_SOURCES:
+            return True
+    return False
+
+
+def _drop_non_observational(text: str) -> str:
+    """剔除失败回显、`unavailable` 与知识库正文，只留现场观测。"""
+    if not text:
+        return text
+    kept = [line for line in text.splitlines() if not _line_is_non_observational(line)]
+    return "\n".join(kept)
 _SHELL_PAIR_RE = re.compile(
     r'\\*"(?:%s)\\*"\s*:\s*(?:\\*"(?:[^"\\]|\\.)*\\*"|[-+0-9.eE]+|true|false|null)' % "|".join(_SHELL_KEYS)
 )
@@ -368,6 +442,11 @@ class EvidenceJudge:
         source: str = "executor",
     ) -> List[Evidence]:
         """LLM 语义裁判；LLM 不可用或失败时降级到规则裁判。"""
+        # 两条分支都必须先剔除非观测来源：否则 LLM 也会把知识库手册里的
+        # "redis 慢查询/连接池耗尽" 当成现场证据（规则裁判同样受影响）。
+        observation = _drop_non_observational(
+            observation if isinstance(observation, str) else str(observation)
+        )
         if self._llm is not None:
             try:
                 return await self._judge_with_llm(hypotheses, observation, step, source)
@@ -428,7 +507,11 @@ class EvidenceJudge:
         source: str = "executor",
     ) -> List[Evidence]:
         """将 observation 转换为对每个假设的 Evidence 列表。"""
-        text = observation.lower() if isinstance(observation, str) else str(observation).lower()
+        raw = observation if isinstance(observation, str) else str(observation)
+        # 先剔掉"不是现场观测"的行：工具失败回显（`工具 'x' 调用超时…`）、
+        # `data_source=unavailable`（没采到）与知识库正文（参考资料）。
+        # 它们原来会把"我们没采集到"/"手册里提到的词"读成"现场出现了该故障"。
+        text = _drop_non_observational(raw).lower()
         # 关键词匹配用剥离严重级标记后的文本：`[ERROR]` 是日志的严重级元数据，
         # 不是证据内容。否则规则裁判会误以为正文出现了 "error"(303:外部依赖故障场景，
         # 应用层假设被 [ERROR] 标记本身命中 `error` 判出 spurious 支持 0.55)。
