@@ -1044,7 +1044,12 @@ async def test_planner_model_failure_preserves_evidence_source_availability(monk
 
     update = await module.planner({'input': '检查故障', 'terminal_enabled': False})
 
-    assert update['evidence_source_availability'] == module.source_availability([log_tool], [])
+    # 经验检索的调用记录也会进入就绪核对，checked_at 是运行时刻，故只比对来源与可用性。
+    expected = module.source_availability([log_tool], [])
+    actual = update['evidence_source_availability']
+    assert [(item['source'], item['available']) for item in actual] == \
+        [(item['source'], item['available']) for item in expected]
+    assert next(item for item in actual if item['source'] == 'knowledge')['checked_at']
     assert next(item for item in update['evidence_source_availability'] if item['source'] == 'logs')['available']
     assert update['investigation_tools'] == module.investigation_tool_catalog([log_tool])
 

@@ -91,7 +91,11 @@ def source_availability(tools: Iterable[Any] | None, checks: list | None = None)
             'status': 'registered', 'checked_at': None,
         })
     for item in snapshot:
-        relevant = [c for c in checks or [] if isinstance(c, dict) and c.get('tool') in item['tools']]
+        # 调用记录可能指向"未出现在本次工具清单里"的工具(如经验检索),所以按登记名匹配,
+        # 而不只是按已加载的工具名匹配。
+        registered = dict((key, names_) for key, _label, names_ in EVIDENCE_SOURCES).get(item['source'], ())
+        relevant = [c for c in checks or []
+                    if isinstance(c, dict) and (c.get('tool') in item['tools'] or c.get('tool') in registered)]
         if not relevant:
             continue
         def check_order(entry):
@@ -151,10 +155,20 @@ def format_availability_note(availability: List[dict] | None) -> str:
     """把可用性快照渲染成报告用的 Markdown 小节;无快照时返回空串。"""
     if not availability:
         return ""
-    lines = [
-        f"- {item.get('label', item.get('source', '?'))}：{('缺席' if not item.get('available') else '已注册（未核验）' if item.get('status') == 'registered' else item.get('status', '未知'))}"
-        for item in availability
-    ]
+    failure_text = {
+        'authentication_failed': '鉴权失败',
+        'permission_denied': '无权限',
+        'stale': '凭证过期',
+        'offline': '不可达',
+    }
+    lines = []
+    for item in availability:
+        status = item.get('status') or ''
+        if not item.get('available'):
+            text = failure_text.get(status, '缺席')
+        else:
+            text = '可用（本次调用成功）' if status == 'callable' else failure_text.get(status) or '已注册（未核验）'
+        lines.append(f"- {item.get('label', item.get('source', '?'))}：{text}")
     return "## 证据来源\n" + "\n".join(lines) + "\n\n"
 
 
