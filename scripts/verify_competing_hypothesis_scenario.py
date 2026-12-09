@@ -275,6 +275,7 @@ def write_scenario_files(output, fixture, gateway_port, target, token, canary, f
         (output / 'controller-only.json').write_text(json.dumps({'answer_canary': canary,
             'hidden_fault': fixture.fault,
             'root_cause': {'localapp_wrong_endpoint': 'localapp loaded an obsolete downstream endpoint at startup',
+                'localapp_config_error': 'localapp rejected its configured max_attempts value at request time',
                 'downstream_unreachable': 'downstream stopped after a controlled stop request',
                 'normal': 'no injected fault'}.get(fixture.fault, fixture.fault),
             'actual_loaded_port': fixture.obsolete_port if fixture.fault == 'localapp_wrong_endpoint' else fixture.downstream_port,
@@ -289,7 +290,7 @@ def write_scenario_files(output, fixture, gateway_port, target, token, canary, f
             f"text_logs = ['{(fixture.output / (name + '.log')).as_posix()}']"]
         if fault_pair == 'endpoint' and name == 'localapp':
             lines += [f"config_file = '{fixture.connection_config.as_posix()}'",
-                "config_keys = ['downstream_port', 'upstream_timeout_seconds']"]
+                "config_keys = ['downstream_port', 'upstream_timeout_seconds', 'max_attempts']"]
     for name, port in (('edge', fixture.edge_port), ('localapp', fixture.localapp_port),
                        ('downstream', fixture.downstream_port)):
         lines += [f'[dependencies.{name}]', "host = '127.0.0.1'", f'port = {port}', "health_scheme = 'http'"]

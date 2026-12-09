@@ -34,7 +34,7 @@ class CompetingFaultFixture:
     def __init__(self, fault: str, output: Path | None = None, *, stop_mode: str = 'terminate',
                  startup_configuration: bool = False):
         if fault not in {"normal", "localapp_unavailable", "downstream_unreachable", "downstream_bind_failed",
-                         "localapp_wrong_endpoint", "downstream_slow"}:
+                         "localapp_wrong_endpoint", "downstream_slow", "localapp_config_error"}:
             raise ValueError("unsupported competing fault")
         if stop_mode not in {'terminate', 'request'}:
             raise ValueError('unsupported stop mode')
@@ -51,7 +51,8 @@ class CompetingFaultFixture:
         self.process_pids = {}
         self._handles = []
         self._reservation = None
-        self.startup_configuration = startup_configuration or fault == 'localapp_wrong_endpoint'
+        self.startup_configuration = startup_configuration or fault in {'localapp_wrong_endpoint',
+                                                                       'localapp_config_error'}
         self.obsolete_port = free_port()
         while self.obsolete_port in ports:
             self.obsolete_port = free_port()
@@ -62,6 +63,10 @@ class CompetingFaultFixture:
         return self.output / 'localapp.connection.json'
 
     def process_identity(self, name):
+        # The application's startup connection file doubles as its mode file so the
+        # loaded configuration hash and the injected mode stay identical.
+        if name == 'localapp' and self.startup_configuration:
+            return ('--mode-file', str(self.connection_config))
         return ('--mode-file', str(self.output / (name + '.mode')))
 
     def _start(self, name, *, expect_bind_failure=False):
@@ -131,7 +136,7 @@ class CompetingFaultFixture:
 
     def reset(self, fault):
         if fault not in {'normal', 'localapp_unavailable', 'downstream_unreachable', 'downstream_bind_failed',
-                         'localapp_wrong_endpoint', 'downstream_slow'}:
+                         'localapp_wrong_endpoint', 'downstream_slow', 'localapp_config_error'}:
             raise ValueError('unsupported competing fault')
         if fault == 'localapp_wrong_endpoint' and not self.startup_configuration:
             raise ValueError('wrong endpoint requires a startup-configuration fixture')
@@ -154,9 +159,15 @@ class CompetingFaultFixture:
                 self._obsolete_reservation.bind(('127.0.0.1', self.obsolete_port))
             for name, dependency in (('edge', self.localapp_port), ('downstream', None),
                     ('localapp', self.obsolete_port if fault == 'localapp_wrong_endpoint' else self.downstream_port)):
+                configuration = {'downstream_port': dependency,
+                    'upstream_timeout_seconds': 1.5 if name == 'edge' else 0.5}
+                if name == 'localapp':
+                    # The application validates this value at startup; a rejected
+                    # value is a real configuration fault, not a wrong endpoint.
+                    configuration['max_attempts'] = (
+                        'invalid' if fault == 'localapp_config_error' else 3)
                 (self.output / (name + '.connection.json')).write_text(
-                    json.dumps({'downstream_port': dependency,
-                        'upstream_timeout_seconds': 1.5 if name == 'edge' else 0.5}), encoding='utf-8')
+                    json.dumps(configuration), encoding='utf-8')
         if fault == 'downstream_bind_failed':
             # A real bound socket prevents startup without adding a listener.
             self._reservation = socket.socket()
