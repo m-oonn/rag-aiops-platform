@@ -1,14 +1,22 @@
+import atexit
 import os
+import shutil
+import tempfile
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
-# 测试使用内存数据库，避免污染开发数据库
-os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+# 测试使用临时文件数据库，避免污染开发数据库。
+# 不用 ":memory:" + StaticPool：那会让所有线程共用同一条 DBAPI 连接，
+# asyncio.to_thread 里的并发 Session（如 continuous_monitor 的
+# claim/finalize/observation）事务会互相提交或回滚，导致写入丢失。
+_TEST_DB_DIR = tempfile.mkdtemp(prefix="ragpdf-test-db-")
+atexit.register(shutil.rmtree, _TEST_DB_DIR, ignore_errors=True)
+os.environ.setdefault("DATABASE_URL", f"sqlite:///{Path(_TEST_DB_DIR, 'test.db').as_posix()}")
 os.environ.setdefault("SECRET_KEY", "test-secret-key-for-unit-tests-only")
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, StaticPool
+from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker, Session
 
 from src.database.sql_session import Base, get_db
@@ -77,16 +85,16 @@ def mock_qa_generator():
 
 @pytest.fixture(scope="session")
 def engine():
-    """创建内存数据库引擎，并在会话结束时清理。"""
+    """创建临时文件数据库引擎，并在会话结束时清理。"""
     database_url = os.environ["DATABASE_URL"]
     engine = create_engine(
         database_url,
         connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
     )
     Base.metadata.create_all(bind=engine)
     yield engine
     Base.metadata.drop_all(bind=engine)
+    engine.dispose()
 
 
 @pytest.fixture(scope="function")
