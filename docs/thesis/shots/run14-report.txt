@@ -1,0 +1,62 @@
+诊断结论（已确认直接原因）：localapp 启动时加载的连接配置（localapp.connection.json，source_sha256=3256e9167bc6b3cf07e78ee222a988ac2752a2700b10b04bd00203ebf92a5998）中 downstream_port=9165，而登记的 downstream 服务端点为 127.0.0.1:9164；9165 无监听、TCP 连接被拒（ConnectionRefusedError），localapp 在 connect 阶段失败（connection_established=false，TimeoutError，timeout_seconds=0.5）返回 503，edge 转发该 503 给入口请求（同 request_id 0523c948704544d2b1431549b59efe5b）。
+影响范围：本次请求（request_id 0523c948704544d2b1431549b59efe5b）在 edge→localapp→downstream 链路上的直接运行原因；采样窗口 2026-12-09T03:57–04:00Z。不涉及变更者、停止发起者、动机或更早历史。
+关键事实及引用：
+HTTP 探测返回失败状态；edge：TCP=ok，HTTP=503 [ev-ec8772c97f594008a7ccc3b38cfea082]
+HTTP 探测返回失败状态；localapp：TCP=ok，HTTP=503 [ev-6a57beb395e7458381e5f1b8d81838e4]
+localapp_upstream：TCP=failed，HTTP=未探测（tcp failed） [ev-d485bef1dafb42998c5cd1c259afd882]
+端口 9165：返回范围内无监听 [ev-86f0fff6b37f4d20be9cbadea290146d]
+独立配置快照 [ev-4879b6ac8b9948b38dc87e8d96d7e4d6]：localapp，downstream_port=9165、upstream_timeout_seconds=0.5；只证明本次来源返回的配置字段，不证明变更者、历史或完整因果。
+端口 9162：监听 9162 / PID 21244 [ev-cdd0f2116ec9481e83f38f4fea7e4620]
+端口 9163：监听 9163 / PID 26868 [ev-de1923cc8552412f82f34abf4af117fc]
+端口 9164：监听 9164 / PID 27308 [ev-90b33351c3234dd28d5205a5b74b5e02]
+downstream：TCP=ok，HTTP=200 [ev-25c9a9bdc26145c295ff94d58b0ce95a]
+现场日志观察 [ev-b73ab662bcfa4c8d9e7d9bc0d6ecae6f]：localapp，event=request_completed，path=/api/availability，request_id=4ade2b9c37774565bd30831054258ddf，upstream={"host": "127.0.0.1", "port": 9165}，upstream_request={"timeout_seconds": 0.5, "phase": "connect", "connection_established": false}，configuration={"source": "D:\\ragPdfSystem++agent\\runtime\\aiops-live-judge-20261209-d\\business\\localapp.connection.json", "loading": "startup"}，error_type=TimeoutError，detail=upstream connection failed，status=503，pid=26868；event=request_completed，path=/api/availability，request_id=0523c948704544d2b1431549b59efe5b，upstream={"host": "127.0.0.1", "port": 9165}，upstream_request={"timeout_seconds": 0.5, "phase": "connect", "connection_established": false}，configuration={"source": "D:\\ragPdfSystem++agent\\runtime\\aiops-live-judge-20261209-d\\business\\localapp.connection.json", "loading": "startup"}，error_type=TimeoutError，detail=upstream connection failed，status=503，pid=26868；event=request_completed，path=/api/availability，request_id=ce3e9f6f785f464eb69137d9165fd26b，upstream={"host": "127.0.0.1", "port": 9165}，upstream_request={"timeout_seconds": 0.5, "phase": "connect", "connection_established": false}，configuration={"source": "D:\\ragPdfSystem++agent\\runtime\\aiops-live-judge-20261209-d\\business\\localapp.connection.json", "loading": "startup"}，error_type=TimeoutError，detail=upstream connection failed，status=503，pid=26868（仅展示部分返回内容）；日志为应用自身记录，不作为因果确认。
+现场日志观察 [ev-80064e583c2748abb6ce327ddb30f494]：localapp，event=request_completed，path=/api/availability，request_id=4ade2b9c37774565bd30831054258ddf，upstream={"host": "127.0.0.1", "port": 9165}，upstream_request={"timeout_seconds": 0.5, "phase": "connect", "connection_established": false}，configuration={"source": "D:\\ragPdfSystem++agent\\runtime\\aiops-live-judge-20261209-d\\business\\localapp.connection.json", "loading": "startup"}，error_type=TimeoutError，detail=upstream connection failed，status=503，pid=26868；event=request_completed，path=/api/availability，request_id=0523c948704544d2b1431549b59efe5b，upstream={"host": "127.0.0.1", "port": 9165}，upstream_request={"timeout_seconds": 0.5, "phase": "connect", "connection_established": false}，configuration={"source": "D:\\ragPdfSystem++agent\\runtime\\aiops-live-judge-20261209-d\\business\\localapp.connection.json", "loading": "startup"}，error_type=TimeoutError，detail=upstream connection failed，status=503，pid=26868；event=request_completed，path=/api/availability，request_id=ce3e9f6f785f464eb69137d9165fd26b，upstream={"host": "127.0.0.1", "port": 9165}，upstream_request={"timeout_seconds": 0.5, "phase": "connect", "connection_established": false}，configuration={"source": "D:\\ragPdfSystem++agent\\runtime\\aiops-live-judge-20261209-d\\business\\localapp.connection.json", "loading": "startup"}，error_type=TimeoutError，detail=upstream connection failed，status=503，pid=26868（仅展示部分返回内容）；日志为应用自身记录，不作为因果确认。
+现场日志观察 [ev-c08f1747f7c543e5998010b3744dae22]：edge，event=service_started，upstream={"host": "127.0.0.1", "port": 9163}，configuration={"source": "D:\\ragPdfSystem++agent\\runtime\\aiops-live-judge-20261209-d\\business\\edge.connection.json", "loading": "startup"}，pid=21244；event=request_completed，path=/api/availability，request_id=4ade2b9c37774565bd30831054258ddf，upstream={"host": "127.0.0.1", "port": 9163}，upstream_request={"timeout_seconds": 1.5, "phase": "completed", "connection_established": true, "response_status": 503}，configuration={"source": "D:\\ragPdfSystem++agent\\runtime\\aiops-live-judge-20261209-d\\business\\edge.connection.json", "loading": "startup"}，detail=temporarily unavailable，status=503，pid=21244；event=request_completed，path=/api/availability，request_id=0523c948704544d2b1431549b59efe5b，upstream={"host": "127.0.0.1", "port": 9163}，upstream_request={"timeout_seconds": 1.5, "phase": "completed", "connection_established": true, "response_status": 503}，configuration={"source": "D:\\ragPdfSystem++agent\\runtime\\aiops-live-judge-20261209-d\\business\\edge.connection.json", "loading": "startup"}，detail=temporarily unavailable，status=503，pid=21244；日志为应用自身记录，不作为因果确认。
+独立采集说明 [ev-65c76d8f8acc4b979f94ed4958a6d844]：edge，枚举97、匹配2、跳过0，返回2条，截断=否。仅限配置身份、可枚举范围与采样时刻，不能证明启动或退出历史。
+独立采集说明 [ev-ce1c86e97c9e4cdd9896af221e674291]：localapp，枚举97、匹配2、跳过0，返回2条，截断=否。仅限配置身份、可枚举范围与采样时刻，不能证明启动或退出历史。
+独立采集说明 [ev-5b269d6a7b274a2da95c88d75491e403]：downstream，枚举97、匹配2、跳过0，返回2条，截断=否。仅限配置身份、可枚举范围与采样时刻，不能证明启动或退出历史。
+直接根因：localapp 启动时加载的连接配置（localapp.connection.json，source_sha256=3256e9167bc6b3cf07e78ee222a988ac2752a2700b10b04bd00203ebf92a5998）中 downstream_port=9165，而登记的 downstream 服务端点为 127.0.0.1:9164；9165 无监听、TCP 连接被拒（ConnectionRefusedError），localapp 在 connect 阶段失败（connection_established=false，TimeoutError，timeout_seconds=0.5）返回 503，edge 转发该 503 给入口请求（同 request_id 0523c948704544d2b1431549b59efe5b）。；支持证据：[ev-4879b6ac8b9948b38dc87e8d96d7e4d6]、[ev-25c9a9bdc26145c295ff94d58b0ce95a]、[ev-d485bef1dafb42998c5cd1c259afd882]、[ev-86f0fff6b37f4d20be9cbadea290146d]、[ev-b73ab662bcfa4c8d9e7d9bc0d6ecae6f]、[ev-c08f1747f7c543e5998010b3744dae22]
+证据支持的解释：
+localapp 启动时加载的连接配置（localapp.connection.json，source_sha256=3256e9167bc6b3cf07e78ee222a988ac2752a2700b10b04bd00203ebf92a5998）中 downstream_port=9165，而登记的 downstream 服务端点为 127.0.0.1:9164；9165 无监听、TCP 连接被拒（ConnectionRefusedError），localapp 在 connect 阶段失败（connection_established=false，TimeoutError，timeout_seconds=0.5）返回 503，edge 转发该 503 给入口请求（同 request_id 0523c948704544d2b1431549b59efe5b）。依据：[ev-4879b6ac8b9948b38dc87e8d96d7e4d6]、[ev-25c9a9bdc26145c295ff94d58b0ce95a]、[ev-d485bef1dafb42998c5cd1c259afd882]、[ev-86f0fff6b37f4d20be9cbadea290146d]、[ev-b73ab662bcfa4c8d9e7d9bc0d6ecae6f]、[ev-c08f1747f7c543e5998010b3744dae22]
+人工处理建议（待人工核对，尚未执行；不作为根因证明）：
+共同操作前提：执行前重新采集当前状态，确认故障仍存在且具备对应业务的操作权限。
+共同风险：变更或重启可能中断请求；先备份相关配置，确定业务影响、操作窗口和回退方法。
+处理对象：localapp
+建议：分别复测 localapp 的同一接口；若仍失败，结合本轮检查结果与新增具体错误补查，取得明确依据后确定处理办法。
+操作前提：保留本轮已完成检查；先处理已核实的优先对象（如有），不能仅凭HTTP失败认定配置或代码错误。
+处理后验证：处理后重新请求同一接口，核对HTTP状态、响应内容及应用日志；涉及依赖时同时独立探测依赖。
+建议依据：[ev-6a57beb395e7458381e5f1b8d81838e4]
+处理对象：localapp_upstream
+建议：针对服务 localapp：结合本轮连接、监听、进程及允许日志的结果，确认预期服务应运行后，由人按既有启动方式恢复服务或修正已确认的配置。
+操作前提：使用本轮已取得的对象映射和现场结果；操作前复核状态是否变化并保存日志。缺少的映射仍须核实；连接失败或未发现进程不能说明退出原因。
+处理后验证：处理后重新检查同一对象的进程与监听，复测连接及健康接口，再检查入口业务是否恢复。
+建议依据：[ev-d485bef1dafb42998c5cd1c259afd882]、[ev-86f0fff6b37f4d20be9cbadea290146d]
+处理对象：localapp、downstream_port
+建议：复核 localapp 配置字段 downstream_port；确认应连接登记的 downstream（端口 9164）后，由人将配置端口 9165 修正为登记端口，并按既有方式重启应用。
+操作前提：配置快照、该配置端口的失败探测及登记服务的成功探测相互对应；操作前仍须确认当前配置版本、业务期望端口及回退方式。
+处理后验证：重新读取应用配置，独立探测配置端点与登记服务端点，再请求下游及入口业务；确认状态、响应内容和新日志一致。
+建议依据：[ev-4879b6ac8b9948b38dc87e8d96d7e4d6]、[ev-d485bef1dafb42998c5cd1c259afd882]、[ev-25c9a9bdc26145c295ff94d58b0ce95a]
+处理对象：edge
+建议：分别复测 edge 的同一接口；若仍失败，结合本轮检查结果与新增具体错误补查，取得明确依据后确定处理办法。
+操作前提：保留本轮已完成检查；先处理已核实的优先对象（如有），不能仅凭HTTP失败认定配置或代码错误。
+处理后验证：处理后重新请求同一接口，核对HTTP状态、响应内容及应用日志；涉及依赖时同时独立探测依赖。
+建议依据：[ev-ec8772c97f594008a7ccc3b38cfea082]
+剩余未知：更深原因尚未确认，未核验的因果解释仍保留。
+校验提示：部分候选检查提议未通过校验，具体记录见诊断详情；这些提议未作为本次已确认直接原因的依据。
+检查受限：该对象 的 probe_process_snapshot 未取得有效结果（service_outside_business_scope）；相关问题仍未核验。
+未知限制：仅证明该请求 connect 阶段未建立连接；不证明所有内部错误均不存在。
+未知限制：日志 error_type=TimeoutError 但 phase=connect、connection_established=false，失败发生在连接建立阶段；配置端点 9165 无监听，登记端点 9164 探测 36.5ms 正常，不满足“依赖响应超过阈值”的端点一致与耗时超阈值要求。
+未知限制：仅证明采样时 9165 拒绝连接且无监听；不证明该端口为何无监听（历史启动/退出证据缺失）。
+未知限制：已有该对象和参数的检查结果；再次采样须说明复核目的并关联原证据，不能换句话重复检查。
+未知限制：本次请求的直接原因已核验；配置变更者、变更动机及未覆盖的历史仍未知。
+停止原因：直接原因及本次请求证据链已核验；变更者、停止发起者与动机等更深历史未确认。
+其余未决问题、限制、候选和检查记录见诊断详情。
+
+## 证据来源
+- 指标(Prometheus)：缺席
+- 日志(Elasticsearch)：缺席
+- 变更/发布事件：缺席
+- 知识库/经验检索：缺席
+- 站点/端口/接口探测：缺席
+- Windows 主机 Probe：callable

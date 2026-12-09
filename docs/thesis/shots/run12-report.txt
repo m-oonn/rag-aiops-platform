@@ -1,0 +1,32 @@
+未定位根因：首选检查受阻（模型未提出下一项检查）；已复核此前保存的候选，没有可安全执行的新检查。候选状态不再允许调度：dropped（1项）；候选状态不再允许调度：excluded（2项）；候选不是关键解释（1项）；该检查步骤此前已执行（1项）这不代表所有可能检查已穷尽。 停止前已复核：本轮关键候选0项、此前保存候选5项、已有未决问题和具体查询进度，以及监听/映射进程与日志/配置交叉核对/配置事件补查；业务范围状态=resolved。未找到通过现有范围、参数、身份、失败和重复查询守卫的后续具体检查。仅覆盖系统当前可识别的有限检查，其余可能检查未核验。
+本次结论未通过证据门槛，不能据此认定目标正常。
+模型推断（未验证，不作为现场事实）：edge 的 /api/availability 业务链路在本次采样窗口内正常：edge 入口探测 TCP ok/HTTP 200，edge、localapp、downstream 日志中同一 request_id=9f0256b6b26d4a60ac6d6fcf4ddd97af 的上游连接已建立、phase=completed、response_status=200，5803/5804/5805 均处于 LISTEN。
+独立采集说明 [ev-7155725435ef4c0887f72093351b45b4]：edge，枚举53、匹配2、跳过0，返回2条，截断=否。先按配置身份匹配再限制返回数量，不是只检查前256个进程；结论受配置身份、可枚举范围及采样时间限制，不能证明启动或退出历史；候选文字中的覆盖解释未独立核验，以此采集口径为准。
+独立采集说明 [ev-ac999674d8e34418a2f023c3ccfae7aa]：localapp，枚举53、匹配2、跳过0，返回2条，截断=否。先按配置身份匹配再限制返回数量，不是只检查前256个进程；结论受配置身份、可枚举范围及采样时间限制，不能证明启动或退出历史；候选文字中的覆盖解释未独立核验，以此采集口径为准。
+独立采集说明 [ev-7f9ea70a27884765bb61a97a324b63f2]：downstream，枚举53、匹配2、跳过0，返回2条，截断=否。先按配置身份匹配再限制返回数量，不是只检查前256个进程；结论受配置身份、可枚举范围及采样时间限制，不能证明启动或退出历史；候选文字中的覆盖解释未独立核验，以此采集口径为准。
+已核验引用（原文匹配不代表推理或排除解释成立）：
+替代解释（excluded）：dependency_probe/localapp_upstream: tcp == "failed"；仅证明采样时该端点 TCP 可达；不证明历史连通性。
+替代解释（excluded）：ports/5805: listening == false；仅证明采样时 5805 处于 LISTEN，不证明绑定历史。
+替代解释（unresolved）：downstream 响应耗时超过 localapp 配置的上游超时阈值（0.5s），导致本次请求超时失败。；仅说明本次请求未因超时失败；不说明下游为何可能变慢的历史情况。；引用仅匹配原文，未证明解释成立或被排除。
+[ev-2cc19cf9aa9946f1987d60d9f846d1d8] "tcp": "ok"；来源：{"target_id": "aiops-test-7cb7e8f1cf6c", "collected_at": "2026-12-09T03:42:33.161566Z", "operation": "dependency_probe", "data_source": "probe_target", "raw_hash": "sha256:6f2e8c961c2ae9066549850d709df60dd3120eda120c63dfd70b105dcb5b256b"}
+[ev-a697d247ffc4455d9c72110ec9126d6d] "ports": [{"family": "2", "type": "1", "status": "LISTEN", "local": {"host": "127.0.0.1", "port": 5805}, "remote": null, "pid": 12996}]；来源：{"target_id": "aiops-test-7cb7e8f1cf6c", "collected_at": "2026-12-09T03:42:09.221097Z", "operation": "ports", "data_source": "probe_target", "raw_hash": "sha256:375bc388bc59c2d331b43565865daa709a59b9d955fd1481b1dd01fe6d252809"}
+[ev-0840450d9583444ab09ca7442e21d173] "http": {"status": 200, "url": "http://127.0.0.1:5805/api/availability", "body_prefix": "{\"sku\": \"demo-item\", \"available\": true}", "truncated": false}；来源：{"target_id": "aiops-test-7cb7e8f1cf6c", "collected_at": "2026-12-09T03:42:16.212410Z", "operation": "dependency_probe", "data_source": "probe_target", "raw_hash": "sha256:3e267bd8cf20517c2d6d2d466832724e90181e942db58c35d4d24591bbbb2d73"}
+[ev-f6c8a59d2df34b6fad57b3592d73a24a] \"upstream_request\": {\"timeout_seconds\": 0.5, \"phase\": \"completed\", \"connection_established\": true, \"response_status\": 200}；来源：{"target_id": "aiops-test-7cb7e8f1cf6c", "collected_at": "2026-12-09T03:42:01.068191Z", "operation": "text_logs", "data_source": "probe_target", "raw_hash": "sha256:33905485c635d534e934f2c37ed96f1bc73d3b30edd8498dc28f8abd5b7b529d"}
+[ev-13bfaadaf71940359d403c4bfbb4047c] "values": {"downstream_port": 5805, "upstream_timeout_seconds": 0.5}；来源：{"target_id": "aiops-test-7cb7e8f1cf6c", "collected_at": "2026-12-09T03:41:46.407434Z", "operation": "configuration", "data_source": "probe_target", "raw_hash": "sha256:04e61b8a3538db01bcd3aeda07bae1b338f5e133aac398dd077310dbc6f925d3"}
+判断校验：当前假设文字含义未验证；机制仅检验独立的有限现场预期，不据此确认因果解释。
+判断校验：替代解释“downstream 响应耗时超过 localapp 配置的上游超时阈值（0.5s），导致本次请求超时失败。”缺少可验证的现场条件，保留为 unresolved
+判断校验：候选“text_logs/edge#9f0256b6b26d4a60ac6d6fcf4ddd97af: upstream_request.phase == "completed"”的检查不可调度：该检查步骤此前已执行
+判断校验：候选“dependency_probe/localapp_upstream: tcp == "failed"”的检查不可调度：已有该对象和参数的检查结果；再次采样须说明复核目的并关联原证据，不能换句话重复检查。
+判断校验：候选“ports/5805: listening == false”的检查不可调度：该检查步骤此前已执行
+判断校验：候选“downstream 响应耗时超过 localapp 配置的上游超时阈值（0.5s），导致本次请求超时失败。”的检查不可调度：没有可用工具目录或检查缺少问题、预期观察等必需字段
+判断校验：首选检查受阻（模型未提出下一项检查）；已复核此前保存的候选，没有可安全执行的新检查。候选状态不再允许调度：dropped（1项）；候选状态不再允许调度：excluded（2项）；候选不是关键解释（1项）；该检查步骤此前已执行（1项）这不代表所有可能检查已穷尽。
+未查清：downstream 响应耗时超过 localapp 配置的上游超时阈值（0.5s），导致本次请求超时失败。；原因：已有该对象和参数的检查结果；再次采样须说明复核目的并关联原证据，不能换句话重复检查。
+
+人工处理建议：本次没有形成可用的已核验故障层，暂不给出具体修复操作；请补齐现场证据后再判断。## 证据来源
+- 指标(Prometheus)：缺席
+- 日志(Elasticsearch)：缺席
+- 变更/发布事件：缺席
+- 知识库/经验检索：缺席
+- 站点/端口/接口探测：缺席
+- Windows 主机 Probe：callable
+
