@@ -342,7 +342,12 @@ def render_report(bundle, layout):
     if other and not confirmed:
         lines.append('其他异常对象：' + other + '；与优先对象的因果关系尚未确认，处理后须分别复测。')
     lines.append('关键事实及引用：')
-    lines.extend(dict.fromkeys(bundle['facts'][key]['text'] for key in layout.fact_order))
+    # 「直接根因」这条事实与下方「证据支持的解释」是同一段结论（confirmed 时
+    # explanations 被整体替换成该结论）。两处都打印会让同一句根因在报告里出现
+    # 两次（真实页面 run14 实测第 1/19/21 行三连重复），这里只在解释段保留一次。
+    repeated = {'note-confirmed-cause'} if confirmed else set()
+    lines.extend(dict.fromkeys(bundle['facts'][key]['text']
+                               for key in layout.fact_order if key not in repeated))
     lines.append('证据支持的解释：')
     for key in layout.explanation_ids:
         explanation = bundle['explanations'][key]

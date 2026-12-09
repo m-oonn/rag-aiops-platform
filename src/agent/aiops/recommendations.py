@@ -138,7 +138,7 @@ def manual_recommendations(findings, *, resolution=None, records=None):
 
 def format_manual_recommendations(recommendations):
     if not recommendations:
-        return '\n\n人工处理建议：本次没有形成可用的已核验故障层，暂不给出具体修复操作；请补齐现场证据后再判断。'
+        return '\n\n人工处理建议：本次没有形成可用的已核验故障层，暂不给出具体修复操作；请补齐现场证据后再判断。\n\n'
     lines = ['', '', '人工处理建议（待人工核对，尚未执行；不作为根因证明）：']
     for item in recommendations:
         if item.get('target_id'):

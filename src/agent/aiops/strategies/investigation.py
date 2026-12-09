@@ -438,8 +438,15 @@ def diagnosis_result(state, decision, kind, records, reason='', *, tracking=None
     for check in latest_checks.values():
         if check.get('status') in {'failed', 'unavailable', 'cancelled'}:
             args = check.get('arguments') or {}
-            subject = next((args[key] for key in ('service', 'dependency', 'local_port') if args.get(key) is not None), '该对象')
-            failed_notes.append(f"检查受限：{subject} 的 {check['tool']} 未取得有效结果（{check.get('reason') or check['status']}）；相关问题仍未核验。")
+            subject = next((args[key] for key in ('service', 'dependency', 'local_port', 'target_id')
+                            if args.get(key) is not None), None)
+            # 取不到对象名时不要把占位串拼进句子：`该对象 的 xxx` 的空格会露出来（run14 实测）。
+            # 这类调用多半是没带 service 的裸调用（被 service_outside_business_scope 挡下），
+            # 如实写成「未指定对象」比留一个空位更准确。
+            head = f"{subject} 的 " if subject else "未指定对象，"
+            failed_notes.append(
+                f"检查受限：{head}{check['tool']} 未取得有效结果"
+                f"（{check.get('reason') or check['status']}）；相关问题仍未核验。")
     recommendations = manual_recommendations([
         finding for finding in findings
         if _valid_citations([Citation(evidence_id=finding['evidence_id'], quote=finding['quote']),

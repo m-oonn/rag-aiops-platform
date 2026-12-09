@@ -136,6 +136,9 @@ def test_unknown_and_unlocated_findings_do_not_create_prescriptive_steps():
     report = format_manual_recommendations([])
     assert '暂不给出具体修复操作' in report
     assert '按模板重启' not in report
+    # 无建议分支必须自带结尾空行，否则拼到「## 证据来源」时会把标题吞进正文
+    # （真实页面 run12 实测：`……再判断。## 证据来源`）。
+    assert report.endswith('\n\n')
 
 
 def test_config_advice_does_not_suppress_the_same_service_on_another_target():
