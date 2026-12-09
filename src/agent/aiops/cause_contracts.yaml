@@ -9,6 +9,16 @@ direct:
     两项指向同一次请求的同一端点方可确认；仅有“下游响应慢”的推测、或探测端点与日志不一致时不得确认。
     该结论只说明本次请求因依赖响应超过应用超时阈值而失败，不说明下游为何变慢。
 direct_scope: 四类结论只回答本次请求的直接运行原因，不说明变更者、停止发起者、动机或完整历史；不影响当前直接原因的历史问题保留 unresolved，标为非关键并说明理由。原因齐备后，无下一项工具检查时清空next_check/next_tools/next_arguments/discriminating_question/expected_observation，不把“核对已有证据并总结”写成工具检查。
+code_selection_process: >-
+  原因码选择：direct 四码适用于任何目标的直接运行原因。当前目标未发现容器化服务，不得使用 registered_* 原因码；
+  进程已停止造成访问不可用属于 downstream_stopped_after_request，须按该契约引用退出日志与退出后的进程、监听、探测证据。
+code_selection_container: >-
+  原因码选择：direct 四码适用于任何目标的直接运行原因；registered_* 仅适用于容器化登记服务，且只在
+  registered_chains 列出对应完整链时使用，不得由服务名相似推断映射。
+code_selection_no_chain: >-
+  原因码选择：本轮 registered_chains 为空，不得填写任何 registered_* 原因码，即使服务名相同也不得推断映射；
+  已停止服务造成当前访问不可用属于 downstream_stopped_after_request，须按该契约引用退出日志与退出后的
+  进程、监听、探测证据。
 registered:
   registered_service_stopped: registered_service_stopped 是独立的当前可用性契约：登记容器停止、Docker实际端口或网络别名映射与本轮对应连接失败一致；内部依赖还须有实际消费者HTTP失败，或使用消费者加载配置的固定数据库/缓存只读操作失败。不能由服务名相似推断映射。
   registered_host_rejected: registered_host_rejected 要求同服务实际加载的allowed_hosts不接受本次网址主机，且该网址HTTP400明确返回DisallowedHost。

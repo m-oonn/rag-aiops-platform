@@ -28,10 +28,18 @@ def registered_codes():
     return tuple(load_contracts()['registered'])
 
 
-def direct_section():
-    """The three direct cause chains plus the shared scope sentence."""
+def direct_section(in_scope=False):
+    """The four direct cause chains, the code-selection rule, and the scope sentence.
+
+    The selection rule travels with the direct chains because it is the only
+    text a pure-process target gets about which codes are open to it: the
+    registered contracts are withheld there, so without this sentence the
+    schema still offers nine codes and names them all for a target that can
+    only ever satisfy four.
+    """
     document = load_contracts()
     lines = list(document['direct'].values())
+    lines.append(document['code_selection_container' if in_scope else 'code_selection_process'])
     lines.append(document['direct_scope'])
     return '\n'.join(lines)
 
@@ -52,6 +60,23 @@ def registered_section(in_scope):
     lines.extend(document['registered'][code] for code in codes[1:])
     lines.append(document['registered_scope'])
     return '\n'.join(lines)
+
+
+def code_selection(in_scope, chains=()):
+    """Which code families this round may use, stated where the round can read it.
+
+    The review round renders neither contract section, so it needs the same
+    rule as a standalone sentence: registered_* codes are closed both when the
+    target has no container and when the round lists no complete chain.  A
+    model that guessed a registered_* code from a matching service name is
+    then corrected by the text it was actually shown.
+    """
+    document = load_contracts()
+    if not in_scope:
+        return document['code_selection_process']
+    if not chains:
+        return document['code_selection_no_chain']
+    return document['code_selection_container']
 
 
 def docker_in_scope(state, records):
