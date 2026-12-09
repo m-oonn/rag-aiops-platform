@@ -34,7 +34,7 @@ PURPOSE = {
     'list_files': '列出自己命名空间的对象文件', 'download_file': '下载对象文件',
     'preview_file': '预览对象文件', 'upload_file': '上传文件（知识入库与对象存储按模块区分）',
     'batch_delete_files': '批量删除对象文件', 'get_file_url': '获取文件预签名地址',
-    'chat': '同步知识问答', 'chat_stream': '纯聊天流（不支持带知识库/助手的 RAG）',
+    'chat': '同步知识问答', 'chat_stream': '流式知识问答（SSE：meta/sources/token/done/error；聊天与 RAG 共用）',
     'create_session': '预建通用会话', 'list_sessions': '列出聊天会话（不是诊断记录）',
     'get_session_messages': '读取聊天记录', 'delete_session': '删除聊天会话', 'batch_delete_sessions': '批量删除聊天会话',
     'diagnose_stream': '启动 AIOps 诊断；POST 返回 SSE', 'get_run_status': '按 thread_id 恢复诊断与结构化结果',

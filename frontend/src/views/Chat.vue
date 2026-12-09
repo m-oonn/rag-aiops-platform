@@ -1,6 +1,6 @@
 <script setup>
 import { computed, nextTick, reactive, ref, watch } from "vue";
-import { request } from "../lib/api";
+import { request, stream } from "../lib/api";
 import { confirmAction, fail, useLoad, dateTime } from "../lib/ui";
 import { session } from "../lib/session";
 import PageHeader from "../components/PageHeader.vue";
@@ -95,14 +95,23 @@ async function send() {
   if (!content || busy.value) return;
   error.value = "";
   draft.value = "";
-  messages.value.push({ query: content, answer: "", pending: true });
+  messages.value.push({
+    query: content,
+    answer: "",
+    source_documents: [],
+    pending: true,
+  });
   const index = messages.value.length - 1;
+  const message = messages.value[index];
+  let streamError = "";
   busy.value = true;
   await scrollBottom();
   try {
-    const response = await request("/chat/", {
-      method: "POST",
-      body: {
+    // 统一流式：无论是否选中助手/知识库都走 /chat/stream，
+    // 后端按意图分派检索，先回 sources 再逐 token 生成。
+    await stream(
+      "/chat/stream",
+      {
         query: content,
         session_id: selectedId.value || null,
         assistant_id: form.assistant_id ? Number(form.assistant_id) : null,
@@ -111,13 +120,27 @@ async function send() {
         // 留空表示「跟随助手配置」：后端按助手 rag_config.top_k 再回落默认 5。
         top_k: form.top_k === null || form.top_k === "" ? null : Number(form.top_k),
       },
-    });
-    messages.value[index] = {
-      query: content,
-      answer: response.answer,
-      source_documents: response.source_documents || [],
-    };
-    selectedId.value = response.session_id;
+      {
+        onEvent(event) {
+          if (event.type === "meta") {
+            if (event.session_id) selectedId.value = event.session_id;
+          } else if (event.type === "sources") {
+            message.source_documents = event.documents || [];
+          } else if (event.type === "token") {
+            message.pending = false;
+            message.answer += event.content || "";
+            scrollBottom();
+          } else if (event.type === "done") {
+            message.pending = false;
+            if (event.session_id) selectedId.value = event.session_id;
+          } else if (event.type === "error") {
+            streamError = event.message || "聊天异常";
+          }
+        },
+      },
+    );
+    if (streamError) throw new Error(streamError);
+    message.pending = false;
     sessions.value = await request("/chat/sessions");
   } catch (e) {
     messages.value.splice(index, 1);
@@ -299,7 +322,11 @@ watch(() => messages.value.length, scrollBottom);
                 <details v-for="(source, j) in message.source_documents" :key="j" class="citation-card">
                   <summary><span class="citation-index">{{ j + 1 }}</span><strong>{{
                     source.metadata?.filename || source.filename || source.name || `资料 ${j + 1}`
-                  }}</strong><Icon name="down" :size="14" /></summary>
+                  }}</strong><span v-if="source.metadata?.page" class="citation-page">第 {{
+                    source.metadata.page
+                  }} 页</span><span v-if="typeof source.score === 'number'" class="citation-score">{{
+                    source.score.toFixed(2)
+                  }}</span><Icon name="down" :size="14" /></summary>
                   <p>{{ source.content || source.text || source.page_content || '这条引用未提供原文片段。' }}</p>
                 </details>
               </div>
@@ -380,8 +407,9 @@ watch(() => messages.value.length, scrollBottom);
 .citation-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); align-items: start; gap: 8px; margin-top: 9px; }
 .citation-card { min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
 .citation-card[open] { grid-column: 1 / -1; }
-.citation-card summary { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 7px; align-items: center; list-style: none; padding: 8px; cursor: pointer; overflow-wrap: anywhere; }
+.citation-card summary { display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto auto; gap: 7px; align-items: center; list-style: none; padding: 8px; cursor: pointer; overflow-wrap: anywhere; }
 .citation-card[open] summary svg { transform: rotate(180deg); }
 .citation-card p { margin: 0; padding: 0 10px 10px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .citation-index { min-width: 23px; padding: 2px; text-align: center; border-radius: 5px; color: #265eb3; background: #e9f1fe; }
+.citation-page, .citation-score { font-size: 12px; color: var(--muted); white-space: nowrap; }
 </style>

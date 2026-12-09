@@ -6,7 +6,7 @@ import uuid
 import json
 
 from sse_starlette.sse import EventSourceResponse
-from starlette.concurrency import run_in_threadpool, iterate_in_threadpool
+from starlette.concurrency import run_in_threadpool
 
 from src.database.sql_session import get_db, SessionLocal
 from src.database.models import ChatSession, ChatInteraction, User, KnowledgeBase, Assistant, Agent
@@ -62,16 +62,17 @@ class MessageOut(BaseModel):
 
     model_config = ConfigDict(from_attributes=True)
 
-@router.post("/", response_model=ChatResponse)
-async def chat(
-    request: ChatRequest,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
-):
+def _resolve_request_context(
+    request: ChatRequest, current_user: User, db: Session
+) -> tuple:
+    """解析助手、知识库、会话与助手配置；同步 /chat/ 与流式 /chat/stream 共用。
+
+    返回 `(chat_session, valid_kb_ids, assistant_config)`。
+    """
     # 0. Resolve Assistant & Configuration
     assistant = None
     kb_ids = []
-    
+
     if request.assistant_id:
         assistant = db.query(Assistant).filter(Assistant.id == request.assistant_id).first()
         if not assistant:
@@ -79,13 +80,13 @@ async def chat(
         # Optional: check ownership or public
         if assistant.user_id != current_user.id:
              raise HTTPException(status_code=403, detail="Not authorized for this assistant")
-        
+
         # Load config from assistant
         kb_ids = assistant.kb_ids or []
     elif request.kb_id:
         # Legacy/Direct KB mode
         kb_ids = [request.kb_id]
-    
+
     # 1. Validate KBs (if any)
     valid_kb_ids = []
     if kb_ids:
@@ -93,7 +94,7 @@ async def chat(
         for kb in kbs:
             if kb.owner_id == current_user.id or kb.is_public:
                 valid_kb_ids.append(kb.id)
-    
+
     # 2. Manage Session
     session_uid = request.session_id
     if not session_uid:
@@ -119,7 +120,7 @@ async def chat(
             db.add(chat_session)
             db.commit()
             db.refresh(chat_session)
-        
+
         if chat_session.user_id != current_user.id:
             raise HTTPException(status_code=403, detail="Not authorized to access this session")
 
@@ -141,6 +142,19 @@ async def chat(
         "agent_ids": assistant.agent_ids if assistant else None,
         "agents": agents,
     }
+    return chat_session, valid_kb_ids, assistant_config
+
+
+@router.post("/", response_model=ChatResponse)
+async def chat(
+    request: ChatRequest,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    chat_session, valid_kb_ids, assistant_config = _resolve_request_context(
+        request, current_user, db
+    )
+    session_uid = chat_session.session_uid
 
     result = await rag_service.query(
         query_text=request.query,
@@ -170,27 +184,6 @@ async def chat(
         source_documents=result.get("source_documents", [])
     )
 
-def _resolve_plain_session(request: ChatRequest, current_user: User, db: Session) -> ChatSession:
-    """纯聊天会话解析: 复用 chat() 的 session_uid 创建/查找逻辑(assistant_id 恒为 None)。"""
-    session_uid = request.session_id
-    if session_uid:
-        chat_session = db.query(ChatSession).filter(ChatSession.session_uid == session_uid).first()
-        if chat_session:
-            if chat_session.user_id != current_user.id:
-                raise HTTPException(status_code=403, detail="Not authorized to access this session")
-            return chat_session
-
-    chat_session = ChatSession(
-        session_uid=session_uid or str(uuid.uuid4()),
-        user_id=current_user.id,
-        assistant_id=None,
-        title=request.query[:50]
-    )
-    db.add(chat_session)
-    db.commit()
-    db.refresh(chat_session)
-    return chat_session
-
 def _save_chat_interaction(session_db_id: int, query_text: str, answer: str) -> None:
     """保存一条 ChatInteraction(同步 DB 操作,供 run_in_threadpool 丢线程池)。"""
     db = SessionLocal()
@@ -215,67 +208,61 @@ async def chat_stream(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """纯聊天流式端点(无知识库/助手)。逐 token 推送 SSE。
+    """统一流式端点：纯聊天与带知识库/助手的 RAG 问答都走这里。
 
-    带 assistant_id / kb_id 的 RAG 路径仍走同步 POST /chat/,不经过这里。
+    事件序列（SSE `data:` 行为单个 JSON，`type` 区分）：
+    - `meta`    立即下发 {"session_id", "intent"}
+    - `sources` 检索命中后、首个 token 前下发 {"documents": [...]}；纯聊天不出现
+    - `token`   逐 token 下发 {"content"}
+    - `done`    收尾下发 {"session_id"}
+    - `error`   异常时下发 {"message"}
 
-    async 端点 + iterate_in_threadpool: 把同步阻塞的 LLM stream 推到线程池,
-    不阻塞 asyncio 事件循环,SSE 帧才能被及时发送到浏览器。
+    检索、重排、记忆读写与 LLM 同步调用都在 `RAGService.query_stream` 里经
+    `asyncio.to_thread` / `iterate_in_threadpool` 执行，事件循环不被阻塞。
     """
-    chat_session = _resolve_plain_session(request, current_user, db)
+    chat_session, valid_kb_ids, assistant_config = _resolve_request_context(
+        request, current_user, db
+    )
     session_uid = chat_session.session_uid
     session_db_id = chat_session.id
     query_text = request.query
-    stream_model = request.llm_model  # 前端手动切换的模型，None 则用全局默认
+
+    def _sse(payload: dict) -> dict:
+        return {"event": "message", "data": json.dumps(payload, ensure_ascii=False)}
 
     async def event_generator():
         full_answer = ""
+        retrieved_docs: List[Any] = []
         try:
-            # 取短期记忆拼 context
-            history = memory_system.get_short_term_memory(session_uid, limit=10)
-            context = ""
-            if history:
-                history_str = "\n".join(
-                    f"{m['role']}: {m['content']}" for m in history
-                )
-                context = f"历史对话:\n{history_str}"
-
-            # iterate_in_threadpool: 同步生成器的每次 next() 在线程池执行,
-            # 不阻塞 asyncio 事件循环 → SSE 帧实时发出,浏览器可增量渲染。
-            async for token in iterate_in_threadpool(
-                rag_service.llm_client.generate_general_response_stream(
-                    query_text, context, model=stream_model
-                )
+            async for kind, payload in rag_service.query_stream(
+                query_text=query_text,
+                top_k=request.top_k,
+                session_id=session_uid,
+                kb_ids=valid_kb_ids,
+                assistant_config=assistant_config,
+                user_id=str(current_user.id),
             ):
-                full_answer += token
-                yield {
-                    "event": "message",
-                    "data": json.dumps(
-                        {"type": "token", "content": token}, ensure_ascii=False
-                    ),
-                }
+                if kind == "meta":
+                    yield _sse({"type": "meta", "session_id": session_uid,
+                                "intent": payload.get("intent")})
+                elif kind == "sources":
+                    retrieved_docs = payload
+                    yield _sse({"type": "sources", "documents": payload})
+                elif kind == "token":
+                    full_answer += payload
+                    yield _sse({"type": "token", "content": payload})
+                elif kind == "done":
+                    full_answer = payload.get("answer", full_answer)
 
-            # 收尾: 更新短期记忆 + 落库(同步操作丢线程池)
-            memory_system.add_short_term_memory(session_uid, "user", query_text)
-            memory_system.add_short_term_memory(session_uid, "assistant", full_answer)
+            # 收尾: 落库(同步 DB 操作丢线程池)
             await run_in_threadpool(
                 _save_chat_interaction, session_db_id, query_text, full_answer
             )
 
-            yield {
-                "event": "message",
-                "data": json.dumps(
-                    {"type": "done", "session_id": session_uid}, ensure_ascii=False
-                ),
-            }
+            yield _sse({"type": "done", "session_id": session_uid})
         except Exception as e:
             logger.error(f"[chat/stream] SSE 流异常: {e}", exc_info=True)
-            yield {
-                "event": "message",
-                "data": json.dumps(
-                    {"type": "error", "message": f"聊天异常: {e}"}, ensure_ascii=False
-                ),
-            }
+            yield _sse({"type": "error", "message": f"聊天异常: {e}"})
 
     return EventSourceResponse(event_generator())
 

@@ -173,13 +173,11 @@ class LLMClient:
             logger.error(f"LLM generation failed: {e}")
             return f"Error generating response: {str(e)}", 0.0, 0.0
 
-    def generate_response(self, query: str, context: str, system_prompt: Optional[str] = None, model: Optional[str] = None, temperature: Optional[float] = None) -> str:
-        if not self._get_llm(model, temperature):
-            return "LLM Service unavailable."
-
+    def _build_response_prompt(self, query: str, context: str, system_prompt: Optional[str] = None) -> str:
+        """RAG 回答的提示词。同步与流式两条路径共用，避免两处措辞漂移。"""
         # If explicit system prompt is provided (e.g. for QA generation), use it with context
         if system_prompt:
-             prompt = f"""{system_prompt}
+            return f"""{system_prompt}
 
 上下文：
 {context}
@@ -190,11 +188,10 @@ class LLMClient:
 1. 基于上下文回答
 2. 输出符合指令要求
 """
-             return self.generate_custom_response(prompt, model=model, temperature=temperature)
 
         # Default RAG prompt
-        prompt = f"""基于以下上下文信息，回答问题。
-        
+        return f"""基于以下上下文信息，回答问题。
+
 上下文：
 {context}
 
@@ -209,7 +206,17 @@ class LLMClient:
 
 回答："""
 
+    def generate_response(self, query: str, context: str, system_prompt: Optional[str] = None, model: Optional[str] = None, temperature: Optional[float] = None) -> str:
+        if not self._get_llm(model, temperature):
+            return "LLM Service unavailable."
+
+        prompt = self._build_response_prompt(query, context, system_prompt)
         return self.generate_custom_response(prompt, model=model, temperature=temperature)
+
+    def generate_response_stream(self, query: str, context: str, system_prompt: Optional[str] = None, model: Optional[str] = None, temperature: Optional[float] = None):
+        """RAG 回答的流式版本：提示词与 generate_response 完全一致，逐 token yield。"""
+        prompt = self._build_response_prompt(query, context, system_prompt)
+        yield from self.generate_custom_response_stream(prompt, model=model, temperature=temperature)
 
     def generate_general_response(self, query: str, context: str = "", model: Optional[str] = None, temperature: Optional[float] = None) -> str:
         """
@@ -280,3 +287,22 @@ class LLMClient:
         except Exception as e:
             logger.error(f"LLM generation failed (model={model or self.model_name}): {e}")
             return f"Error generating response: {str(e)}"
+
+    def generate_custom_response_stream(self, prompt: str, system_prompt: Optional[str] = None, model: Optional[str] = None, temperature: Optional[float] = None):
+        llm = self._get_llm(model, temperature)
+        if not llm:
+            yield "LLM Service unavailable."
+            return
+
+        try:
+            sys_msg = system_prompt if system_prompt else "You are a helpful RAG assistant. Please format your response in Markdown."
+            messages = [
+                SystemMessage(content=sys_msg),
+                HumanMessage(content=prompt)
+            ]
+            for chunk in llm.stream(messages):
+                if chunk.content:
+                    yield chunk.content
+        except Exception as e:
+            logger.error(f"LLM streaming generation failed (model={model or self.model_name}): {e}")
+            yield f"[生成出错: {str(e)}]"
