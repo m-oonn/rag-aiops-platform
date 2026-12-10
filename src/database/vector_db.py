@@ -42,6 +42,13 @@ class MilvusClient:
             self._init_collection()
             self._available = True
             logger.info(f"Milvus 已连接 {self.host}:{self.port}")
+            # 2026-12-10 修复: 原先只在「降级后恢复」时补齐，正常启动不补。
+            # 结果是重启期间走本地降级的写入（如 KB 17 的 2 个分块）永久留在
+            # 本地库，Milvus 里查不到，带 kb_id 过滤的检索必然空命中。
+            try:
+                self._backfill_from_local()
+            except Exception:
+                logger.exception("启动时补齐本地增量失败（不影响检索）")
         except Exception:
             logger.warning(
                 f"Milvus 不可用({self.host}:{self.port}),"
@@ -100,14 +107,27 @@ class MilvusClient:
         return len(records)
 
     def _existing_ids(self) -> set:
-        """Milvus 里已存在的记录 id（用于补齐时去重）。查询失败按空集处理。"""
+        """Milvus 里已存在的记录 id（用于补齐时去重）。查询失败按空集处理。
+
+        2026-12-10 修复: 原先用 `query(limit=16384)`，而单次 query 有上限且集合
+        已达 1.7 万条，取回的 id 只是子集 —— 补齐会把「已存在」误判成「缺失」，
+        重复写入同一批 id。改用 query_iterator 分页取全量。
+        """
         try:
-            rows = self.collection.query(expr="id != ''", output_fields=["id"],
-                                         limit=16384)
+            ids: set = set()
+            iterator = self.collection.query_iterator(
+                batch_size=1000, expr="id != ''", output_fields=["id"]
+            )
+            while True:
+                batch = iterator.next()
+                if not batch:
+                    break
+                ids.update(row["id"] for row in batch if row.get("id"))
+            iterator.close()
+            return ids
         except Exception:
             logger.warning("Milvus 已有 id 查询失败，补齐可能重复写入")
             return set()
-        return {row.get("id") for row in rows if row.get("id")}
 
     def _write_milvus(self, records: List[VectorRecord], flush: bool = False) -> bool:
         """只写 Milvus，不碰本地库。insert 与补齐共用这一处写入逻辑。"""
@@ -267,7 +287,27 @@ class MilvusClient:
                     ))
             return search_results
         except Exception:
-            logger.exception("Milvus search 失败，降级到本地存储")
+            # 2026-12-10 修复: Milvus 2.3.x 在「expr 过滤命中 0 行 + 带 output_fields」
+            # 时会返回 code=Unsupported field type: 0，pymilvus 直接抛异常。
+            # 这属于「查询合法但无结果」，不是故障；原先一律降级到本地存储，
+            # 既掩盖了真实故障，又让空 KB 的查询走了一条完全不同的检索路径。
+            # 这里先重试一次不带 output_fields 的检索：能成功即确认只是零命中，
+            # 失败才是 Milvus 真的不可用，那时仍按原逻辑降级。
+            try:
+                probe = self.collection.search(
+                    data=[vector],
+                    anns_field="embedding",
+                    param={"metric_type": "L2", "params": {"nprobe": 10}},
+                    limit=top_k,
+                    expr=expr,
+                )
+                if not probe or not probe[0]:
+                    logger.info(f"Milvus 检索零命中（expr={expr}），返回空结果")
+                    return []
+            except Exception:
+                logger.exception("Milvus search 失败，降级到本地存储")
+                return self._local_store.search(vector, top_k=top_k, expr=expr)
+            logger.warning("Milvus search 返回数据但解析失败，降级到本地存储")
             return self._local_store.search(vector, top_k=top_k, expr=expr)
 
     # ── 按 KB 删除 ─────────────────────────────────────

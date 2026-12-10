@@ -22,6 +22,7 @@ class _LocalStore:
 
     def __init__(self):
         self.entries = []
+        self.search_calls = 0
 
     def insert(self, records):
         for record in records:
@@ -34,6 +35,7 @@ class _LocalStore:
         return len(records)
 
     def search(self, vector, top_k=10, expr=None):
+        self.search_calls += 1
         return []
 
     def delete_by_kb_id(self, kb_id):
@@ -53,6 +55,7 @@ class _Collection:
         self.inserted = []
         self.existing = list(existing)
         self.flushed = 0
+        self.searches = []
 
     def insert(self, data):
         ids = data[0]
@@ -65,8 +68,36 @@ class _Collection:
     def flush(self):
         self.flushed += 1
 
+    def search(self, data, anns_field=None, param=None, limit=None, expr=None,
+               output_fields=None):
+        """复刻 Milvus 2.3.x 的坑：expr 命中 0 行且带 output_fields 时抛异常。"""
+        self.searches.append({"expr": expr, "output_fields": output_fields})
+        if expr == "kb_id == 404" and output_fields:
+            raise RuntimeError("Unsupported field type: 0")
+        return [[]]
+
     def query(self, expr=None, output_fields=None, limit=None):
         return [{"id": record_id} for record_id in self.existing]
+
+    def query_iterator(self, batch_size=1000, expr=None, output_fields=None):
+        """对应 pymilvus 的分页查询；补齐时按页取全量 id 用。"""
+        rows = [{"id": record_id} for record_id in self.existing]
+        return _QueryIterator(rows, batch_size)
+
+
+class _QueryIterator:
+    def __init__(self, rows, batch_size):
+        self._rows = rows
+        self._batch_size = batch_size
+        self._cursor = 0
+
+    def next(self):
+        batch = self._rows[self._cursor:self._cursor + self._batch_size]
+        self._cursor += len(batch)
+        return batch
+
+    def close(self):
+        return None
 
 
 def _client(monkeypatch, *, collection=None, reconnect_seconds=30.0):
@@ -195,3 +226,39 @@ def test_insert_failure_marks_nothing_but_keeps_local_copy(monkeypatch):
 
     assert client.insert([_record("x")]) is False
     assert [entry["id"] for entry in client._local_store.snapshot()] == ["x"]
+
+
+def test_search_zero_hits_is_not_treated_as_failure(monkeypatch):
+    """零命中是合法结果：不能因为 Milvus 的报错就降级去读本地库。
+
+    2026-12-10 定位：Milvus 2.3.x 在「expr 命中 0 行 + 带 output_fields」时返回
+    code=Unsupported field type: 0，pymilvus 直接抛异常。原实现一律 except 降级
+    本地库，导致空 KB 的查询走的是完全不同的检索路径。
+    """
+    collection = _Collection()
+    client = _client(monkeypatch, collection=collection)
+    client._available = True
+    client.has_kb_id = True
+
+    results = client.search([0.1, 0.2, 0.3], top_k=3, expr="kb_id == 404")
+
+    assert results == [], "零命中要返回空结果"
+    assert client._local_store.search_calls == 0, "零命中不该降级到本地库"
+    assert [s["output_fields"] for s in collection.searches][-1] is None, (
+        "应重试一次不带 output_fields 的检索来区分「零命中」和「真故障」"
+    )
+
+
+def test_search_falls_back_when_milvus_really_fails(monkeypatch):
+    """重试也失败才是真故障，此时仍要降级本地库。"""
+    collection = _Collection()
+    client = _client(monkeypatch, collection=collection)
+    client._available = True
+
+    def boom(**kwargs):
+        raise ConnectionError("milvus down")
+
+    monkeypatch.setattr(collection, "search", boom)
+
+    assert client.search([0.1, 0.2, 0.3], top_k=3) == []
+    assert client._local_store.search_calls == 1, "真故障要继续兜底到本地库"

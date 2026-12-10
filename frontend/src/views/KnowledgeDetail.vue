@@ -1,5 +1,5 @@
 <script setup>
-import { computed, reactive, ref } from "vue";
+import { computed, onUnmounted, reactive, ref, watch } from "vue";
 import { useRoute } from "vue-router";
 import { session } from "../lib/session";
 import FilePreview from "../components/FilePreview.vue";
@@ -73,6 +73,24 @@ async function load() {
   documents.value = results[1];
 }
 const { loading, error, refresh } = useLoad(load);
+// 上传后文档会在几秒内从「处理中」变成「已完成」，但本页原先只有手动刷新才会重新拉取，
+// 结果是入库早就结束了、界面还一直显示「处理中」。只在确实有未完成文档时轮询。
+const hasPendingDocs = computed(() =>
+  documents.value.some((doc) => doc.status === 0 || doc.status === 1),
+);
+let pendingTimer;
+watch(
+  hasPendingDocs,
+  (pending) => {
+    clearInterval(pendingTimer);
+    if (pending)
+      pendingTimer = setInterval(() => {
+        if (!document.hidden) refresh(true);
+      }, 4000);
+  },
+  { immediate: true },
+);
+onUnmounted(() => clearInterval(pendingTimer));
 function handleTab(value) {
   activeTab.value = value;
   if (value === "qa") {
