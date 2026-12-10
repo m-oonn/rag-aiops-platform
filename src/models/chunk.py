@@ -7,6 +7,7 @@ class ChunkMetadata(BaseModel):
     section: Optional[str] = None
     chunk_index: int
     source: Optional[str] = None
+    parent_id: Optional[str] = None  # 父块标识，同一父块的子块共享
     parent_text: Optional[str] = None  # 父块原文，retrieval 时替换子块文本
 
 class Chunk(BaseModel):

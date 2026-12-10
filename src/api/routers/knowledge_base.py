@@ -85,6 +85,10 @@ class KBCreate(BaseModel):
     def validate_retrieval_mode(cls, config):
         if config and config.get("retrieval_mode", "hybrid") not in ("hybrid", "bm25"):
             raise ValueError("retrieval_mode must be hybrid or bm25")
+        # 分块方式：parent_child 走父子块（子块索引 + 父块返回），其余沿用普通切分
+        method = (config.get("chunk_method") or config.get("method")) if config else None
+        if method is not None and method not in ("recursive", "fixed", "parent_child"):
+            raise ValueError("chunk_method must be recursive, fixed or parent_child")
         return config
 
 class KBUpdate(BaseModel):
@@ -540,7 +544,8 @@ def search_local_knowledge(kb_id: int, search: KeywordSearch,
     if (kb.chunking_config or {}).get("retrieval_mode") != "bm25":
         raise HTTPException(status_code=400, detail="此入口仅用于本地关键词知识库")
     from src.retrieval.knowledge_bm25 import retrieve_knowledge_bm25
-    results = retrieve_knowledge_bm25(db, kb_id, search.query, search.top_k)
+    from src.retrieval.hybrid_retriever import expand_parent_context
+    results = expand_parent_context(retrieve_knowledge_bm25(db, kb_id, search.query, search.top_k))
     return {"data_source": "knowledge_base", "retrieval_mode": "bm25", "results": [
         {"chunk_id": r.id, "content": r.text, "score": r.score, **r.metadata}
         for r in results

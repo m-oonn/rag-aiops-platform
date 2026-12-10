@@ -75,6 +75,10 @@ class DocumentChunk(Base):
     doc_id = Column(Integer, ForeignKey("knowledge_documents.id"), nullable=False)
     content = Column(Text, nullable=False)
     page_num = Column(Integer, nullable=True)
+    # 父子块策略：parent_uid 标识所属父块（同父块的子块共享），parent_text 为父块原文。
+    # 检索命中子块后用 parent_text 替换返回文本，模型看到完整上下文。
+    parent_uid = Column(String, nullable=True)
+    parent_text = Column(Text, nullable=True)
     vector_id = Column(String, nullable=False)  # ID in Milvus
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 

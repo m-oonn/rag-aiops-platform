@@ -206,6 +206,7 @@ async function remove(row) {
               >分块方式<select v-model="form.method">
                 <option value="recursive">递归分块</option>
                 <option value="fixed">定长分块</option>
+                <option value="parent_child">父子分块</option>
               </select></label
             ><label class="field"
               >检索模式<select v-model="form.retrieval_mode">

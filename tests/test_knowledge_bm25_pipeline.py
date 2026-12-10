@@ -104,3 +104,48 @@ def test_search_isolates_kb_and_denies_other_owner(client, auth_headers, db, oth
 def test_invalid_mode_rejected(client, auth_headers):
     assert client.post('/api/v1/knowledge-bases/', headers=auth_headers,
         json={'name': 'Invalid', 'chunking_config': {'retrieval_mode': 'typo'}}).status_code == 422
+
+
+def test_parent_child_chunks_return_parent_text(client, auth_headers, db, local_pipeline):
+    """父子块：子块入索引命中，检索返回父块原文。"""
+    kb = client.post('/api/v1/knowledge-bases/', headers=auth_headers,
+        json={'name': 'Parent child runbooks', 'chunking_config': {
+            'retrieval_mode': 'bm25', 'method': 'parent_child',
+            'chunk_size': 400, 'chunk_overlap': 0,
+            'child_chunk_size': 80, 'child_chunk_overlap': 0}}).json()
+    paragraphs = [
+        'Network layer troubleshooting: check cable and switch port status first.',
+        'DNS resolution failure: verify nameserver configuration and resolver reachability.',
+        'Database connection pool exhaustion: inspect active sessions and timeouts.',
+    ]
+    pdf = fitz.open()
+    page = pdf.new_page()
+    page.insert_text((40, 50), '\n'.join(paragraphs))
+    response = client.post(f"/api/v1/knowledge-bases/{kb['id']}/upload", headers=auth_headers,
+        files={'file': ('parent.pdf', pdf.tobytes(), 'application/pdf')}, data={})
+    pdf.close()
+    assert response.status_code == 200, response.text
+    doc_id = response.json()['doc_id']
+
+    db.expire_all()
+    doc = db.get(KnowledgeDocument, doc_id)
+    assert doc.status == 2 and doc.chunk_count > 0
+    chunks = db.query(DocumentChunk).filter_by(doc_id=doc_id).all()
+    assert chunks
+    for chunk in chunks:
+        assert chunk.parent_uid
+        assert chunk.parent_text
+        assert chunk.content in chunk.parent_text
+
+    res = client.post(f"/api/v1/knowledge-bases/{kb['id']}/search", headers=auth_headers,
+                      json={'query': 'nameserver configuration'}).json()
+    assert res['results']
+    top = res['results'][0]
+    # 返回的是父块原文（比命中的子块长），原始子块留在 child_text
+    assert top['content'] in top['parent_text']
+    assert top['content'] == top['parent_text']
+    assert top['child_text'] in top['content']
+
+    from mcp_servers.rag_server import search_knowledge_base
+    tool = search_knowledge_base.fn('nameserver configuration', kb['id'])
+    assert tool['results'][0]['content'] == top['content']

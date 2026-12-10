@@ -22,6 +22,24 @@ from src.utils.logger import logger
 _RRF_K = 60  # RRF 融合常数
 
 
+def expand_parent_context(results: list[SearchResult]) -> list[SearchResult]:
+    """父子块策略：子块命中后，用父块原文替换返回文本。
+
+    子块（~200 tokens）负责精确匹配，父块（~1000 tokens）提供完整上下文。
+    metadata 里带 parent_text 才算父子块，普通切分的块原样返回。
+    原始子块文本保留到 metadata["child_text"]，方便前端定位引用。
+
+    注意：必须在**重排之后**调用——重排要用细粒度子块文本打分，
+    提前替换会让父块文本污染相关度评分。
+    """
+    for r in results:
+        parent_text = (r.metadata or {}).get("parent_text")
+        if parent_text and parent_text != r.text:
+            r.metadata = {**r.metadata, "child_text": r.text}
+            r.text = parent_text
+    return results
+
+
 def _rrf_fusion(
     vector_results: list[SearchResult],
     bm25_results: list[SearchResult],
@@ -95,7 +113,8 @@ class HybridRetriever(BaseRetriever):
                 db = SessionLocal()
                 try:
                     rows = db.execute(sql_text(
-                        "SELECT dc.chunk_uid, dc.content, kd.kb_id, kd.filename, dc.page_num, kd.id, kd.source_url "
+                        "SELECT dc.chunk_uid, dc.content, kd.kb_id, kd.filename, dc.page_num, kd.id, kd.source_url, "
+                        "dc.parent_uid, dc.parent_text "
                         "FROM document_chunks dc "
                         "JOIN knowledge_documents kd ON dc.doc_id = kd.id WHERE kd.status = 2"
                     )).fetchall()
@@ -103,7 +122,8 @@ class HybridRetriever(BaseRetriever):
                         chunk_uid, content, kb_id = row[0], row[1], row[2]
                         if content:
                             indexed.append((str(chunk_uid), str(content), {"kb_id": kb_id,
-                                "filename": row[3], "source": row[3], "page": row[4], "doc_id": row[5], "source_url": row[6]}))
+                                "filename": row[3], "source": row[3], "page": row[4], "doc_id": row[5], "source_url": row[6],
+                                "parent_uid": row[7], "parent_text": row[8]}))
                     if indexed:
                         logger.info("[hybrid_retriever] 从 SQLite 加载 %d chunks 建 BM25 索引", len(indexed))
                 finally:

@@ -1,6 +1,6 @@
 import asyncio
 from typing import List, Dict, Any, Optional
-from src.retrieval.hybrid_retriever import HybridRetriever
+from src.retrieval.hybrid_retriever import HybridRetriever, expand_parent_context
 from src.retrieval.reranker import DashScopeReranker
 from src.llm.llm_client import LLMClient
 from src.utils.logger import logger
@@ -11,8 +11,8 @@ from src.services.memory_service import MemorySystem
 from src.services.agent_tool_service import execute_agent_query
 from starlette.concurrency import iterate_in_threadpool
 
-# 请求与助手都没指定检索条数时的默认值，与 ChatRequest.top_k 的默认值一致。
-DEFAULT_TOP_K = 5
+# 请求与助手都没指定检索条数时的默认值，来自 settings.TOP_K（原为硬编码 5）。
+DEFAULT_TOP_K = settings.TOP_K
 
 
 # ── 意图快过滤（规则命中则跳过 LLM 分类，0ms） ──
@@ -436,6 +436,8 @@ class RAGService:
                         rag_results = await asyncio.to_thread(
                             self.reranker.rerank, query_text, rag_results
                         )
+                    # 父子块：重排后用父块原文替换命中子块
+                    rag_results = expand_parent_context(rag_results)
                     context_snippets = [r.text for r in rag_results[:top_k]]
                     augmented_query = (
                         f"{augmented_query}\n\n"
@@ -481,6 +483,9 @@ class RAGService:
             search_results = self.reranker.rerank(query_text, search_results)
         else:
             search_results = search_results[:top_k]
+
+        # 2a. 父子块：重排已用子块文本打分，这里把命中子块替换为父块原文
+        search_results = expand_parent_context(search_results)
 
         # 2b. Relevance gate: 重排分数才是对外的相关度口径，低于门槛的片段
         # 既不能进上下文，也不能作为来源返回。
@@ -577,6 +582,9 @@ class RAGService:
             all_results = self.reranker.rerank(query_text, all_results)
         else:
             all_results = all_results[:top_k]
+
+        # 父子块：同上，重排后统一替换为父块原文
+        all_results = expand_parent_context(all_results)
 
         # 与单跳同一门槛。多跳的每一跳上下文也必须只喂达标片段：
         # 门槛如果只挡 source_documents，模型仍会读到被判定为不相关的原文。

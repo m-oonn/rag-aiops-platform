@@ -96,6 +96,8 @@ def search_knowledge_base(
     finally:
         db.close()
     if local:
+        from src.retrieval.hybrid_retriever import expand_parent_context
+        local_results = expand_parent_context(local_results)
         return {
             "data_source": "knowledge_base", "retrieval_mode": "bm25",
             "query": query, "kb_id": kb_id, "total": len(local_results),
@@ -116,6 +118,10 @@ def search_knowledge_base(
         search_results = reranker.rerank(query, search_results)
     else:
         search_results = search_results[:top_k]
+
+    # 父子块：重排用子块打分，之后替换为父块原文
+    from src.retrieval.hybrid_retriever import expand_parent_context
+    search_results = expand_parent_context(search_results)
 
     # 重排分数才是 MCP 对外的相关度口径；低于门槛时返回空结果，
     # 让 Agent 明确知道知识库没有可靠答案，而不是把最低分候选当作依据。

@@ -167,9 +167,14 @@ def _retrieve_experience(query: str, kb_ids: list = None) -> str:
             from src.retrieval.knowledge_bm25 import retrieve_knowledge_bm25
             db = SessionLocal()
             try:
+                # 原实现对每个 kb_id 各发一次 db.get —— 车间里挂 5~8 个经验库时就是 5~8 次
+                # 往返，且都在诊断主链路上。改成一次 IN 查询（去重后）后按原顺序判定。
+                unique_ids = list(dict.fromkeys(selected))
+                rows = db.query(KnowledgeBase).filter(KnowledgeBase.id.in_(unique_ids)).all()
+                by_id = {kb.id: kb for kb in rows}
                 hybrid_ids = []
-                for kid in dict.fromkeys(selected):
-                    kb = db.get(KnowledgeBase, kid)
+                for kid in unique_ids:
+                    kb = by_id.get(kid)
                     if kb is None:
                         continue
                     mode = (kb.chunking_config or {}).get('retrieval_mode', 'hybrid')
@@ -192,6 +197,8 @@ def _retrieve_experience(query: str, kb_ids: list = None) -> str:
             results.extend(hybrid_results[:_EXPERIENCE_TOP_K])
         if results:
             # 各模式分数不可比；先保留本地库参考，再补混检结果，不跨模式按分数排序。
+            from src.retrieval.hybrid_retriever import expand_parent_context
+            results = expand_parent_context(results)
             rows = []
             for result in results[:_EXPERIENCE_TOP_K]:
                 meta = result.metadata or {}

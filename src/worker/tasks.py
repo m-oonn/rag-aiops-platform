@@ -6,10 +6,12 @@ from src.database.sql_session import SessionLocal
 from src.database.models import KnowledgeDocument, DocumentChunk, KnowledgeBase
 from src.processors.multi_doc_parser import MultiDocParser
 from src.processors.text_chunker import TextChunker
+from src.processors.parent_child_chunker import ParentChildChunker
 from src.embedding import get_embedding_service
 from src.database.vector_db import MilvusClient
 from src.models.vector import VectorRecord
 from src.utils.logger import logger
+from src.settings import settings
 import os
 import re
 
@@ -91,11 +93,7 @@ def process_document(doc_id: int, progress: Optional[ProgressCallback] = None) -
         update_progress('PROCESSING', 30, 'Parsing completed, chunking...')
         
         # 3. Chunk Text
-        # Determine chunking strategy
-        chunk_size = 1000
-        chunk_overlap = 200
-
-        # Priority: Document Config > KB Config > Default
+        # Priority: Document Config > KB Config > settings 默认值
         kb = db.query(KnowledgeBase).filter(KnowledgeBase.id == doc.kb_id).first()
         
         config = doc.chunking_config or (kb.chunking_config if kb else {})
@@ -103,10 +101,21 @@ def process_document(doc_id: int, progress: Optional[ProgressCallback] = None) -
         if not isinstance(config, dict):
             config = {}
             
-        chunk_size = int(config.get("chunk_size", 1000))
-        chunk_overlap = int(config.get("chunk_overlap", 200))
+        chunk_size = int(config.get("chunk_size", settings.CHUNK_SIZE))
+        chunk_overlap = int(config.get("chunk_overlap", settings.CHUNK_OVERLAP))
+        chunk_method = str(config.get("chunk_method") or config.get("method") or "recursive").lower()
 
-        chunker = TextChunker(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+        # 父子块策略：子块用于 embedding/BM25 索引，父块原文存 metadata.parent_text，
+        # 由 HybridRetriever 在检索返回时替换，模型看到的是父块上下文。
+        if chunk_method == "parent_child":
+            chunker = ParentChildChunker(
+                parent_chunk_size=int(config.get("parent_chunk_size", chunk_size)),
+                parent_overlap=int(config.get("parent_chunk_overlap", chunk_overlap)),
+                child_chunk_size=int(config.get("child_chunk_size", max(chunk_size // 4, 100))),
+                child_overlap=int(config.get("child_chunk_overlap", max(chunk_overlap // 4, 0))),
+            )
+        else:
+            chunker = TextChunker(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
 
         # split_document returns List[Chunk] (Pydantic models)
         # PDF 按真实页边界切分，避免跨页 chunk 的引用页码失真。
@@ -134,6 +143,7 @@ def process_document(doc_id: int, progress: Optional[ProgressCallback] = None) -
                 db.add(DocumentChunk(
                     chunk_uid=chunk.id, doc_id=doc.id, content=chunk.text,
                     page_num=chunk.metadata.page, vector_id="",  # 本地模式没有向量记录
+                    parent_uid=chunk.metadata.parent_id, parent_text=chunk.metadata.parent_text,
                 ))
             doc.status = 2
             db.commit()
@@ -178,6 +188,8 @@ def process_document(doc_id: int, progress: Optional[ProgressCallback] = None) -
                 content=chunk.text,
                 page_num=chunk.metadata.page if chunk.metadata.page is not None else 0, # Fix: ensure page is not None
                 vector_id=chunk.id,
+                parent_uid=chunk.metadata.parent_id,
+                parent_text=chunk.metadata.parent_text,
             ))
             
             # Prepare for Milvus

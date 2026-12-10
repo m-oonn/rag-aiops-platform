@@ -116,9 +116,12 @@ class Settings(BaseSettings):
     DATABASE_URL: str = "sqlite:///./rag_system.db"
     
     # RAG Config
+    # 这三项此前只声明不生效（全仓零引用），真正生效的是 worker 的硬编码兜底和
+    # rag_service 的 DEFAULT_TOP_K。现已接线，取值保持与接线前的实际行为一致：
+    # TOP_K 原声明 20，但聊天链路实际一直用 5，为避免改完默认检索条数翻四倍，这里对齐为 5。
     CHUNK_SIZE: int = 1000
     CHUNK_OVERLAP: int = 200
-    TOP_K: int = 20
+    TOP_K: int = 5
     # MCP 知识库结果低于该分数时视为无可靠匹配，避免把无关资料硬套进诊断。
     RAG_MIN_SCORE: float = 0.10
     # 问答接口（/api/v1/chat/）的知识库来源下限。与 MCP 的 0.10 分开是因为两者

@@ -17,6 +17,7 @@ def retrieve_knowledge_bm25(db, kb_id: int, query: str, top_k: int = 5):
         (chunk.chunk_uid, chunk.content, {
             "kb_id": kb_id, "doc_id": doc.id, "filename": doc.filename,
             "page": chunk.page_num, "source_url": doc.source_url,
+            "parent_uid": chunk.parent_uid, "parent_text": chunk.parent_text,
         }) for chunk, doc in rows if chunk.content
     ])
     return retriever.retrieve(query.strip(), top_k=top_k, kb_ids=[kb_id])

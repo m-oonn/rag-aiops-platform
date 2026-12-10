@@ -114,3 +114,36 @@ class TestParentChildChunkerSplitWithPages:
         for chunk in chunks:
             assert chunk.metadata.section is not None
             assert chunk.metadata.section.startswith("parent_")
+
+
+class TestParentChildMetadata:
+    """父块信息必须写进子块 metadata，否则 retrieval 无法还原上下文。"""
+
+    def test_split_document_carries_parent_text(self):
+        doc = Document(filename="test.pdf", content="第一段内容。" * 60, id="doc-p1")
+        chunker = ParentChildChunker(parent_chunk_size=100, child_chunk_size=50)
+        chunks = chunker.split_document(doc)
+        assert chunks
+        for chunk in chunks:
+            assert chunk.metadata.parent_text
+            assert chunk.metadata.parent_id
+        # 同一父块的子块共享 parent_id，且父块文本包含子块文本
+        by_parent = {}
+        for chunk in chunks:
+            by_parent.setdefault(chunk.metadata.parent_id, []).append(chunk)
+        for siblings in by_parent.values():
+            parent_text = siblings[0].metadata.parent_text
+            for sibling in siblings:
+                assert sibling.metadata.parent_text == parent_text
+                assert sibling.text in parent_text
+
+    def test_split_with_pages_parent_id_is_unique_across_pages(self):
+        """跨页的 parent_id 不能重复，否则不同页的子块会被当成同一父块。"""
+        pages = [(1, "A" * 300), (2, "B" * 300)]
+        chunker = ParentChildChunker(parent_chunk_size=100, child_chunk_size=50, child_overlap=0)
+        chunks = chunker.split_text_with_pages(pages, "doc-2", "upload")
+        parent_ids = {c.metadata.parent_id for c in chunks}
+        assert len(parent_ids) == len({(c.metadata.page, c.metadata.parent_id) for c in chunks})
+        for chunk in chunks:
+            assert chunk.metadata.parent_text
+            assert chunk.text in chunk.metadata.parent_text

@@ -71,6 +71,8 @@ class ParentChildChunker:
                         section=None,
                         chunk_index=child_index,
                         source=document.metadata.source if document.metadata else None,
+                        parent_id=parent_id,
+                        parent_text=parent_text,
                     ),
                     doc_id=str(document.id),
                 ))
@@ -87,10 +89,12 @@ class ParentChildChunker:
         """按页做父子切分，保留页码。"""
         chunks: List[Chunk] = []
         child_index = 0
+        parent_index = 0
 
         for page_num, page_text in pages:
             parent_texts = self.parent_splitter.split_text(page_text)
-            for pi, parent_text in enumerate(parent_texts):
+            for parent_text in parent_texts:
+                parent_id = f"parent_{doc_id}_{parent_index}"
                 child_texts = self.child_splitter.split_text(parent_text)
                 for child_text in child_texts:
                     chunk_id = f"child_{doc_id}_{child_index}"
@@ -100,12 +104,15 @@ class ParentChildChunker:
                         metadata=ChunkMetadata(
                             doc_id=doc_id,
                             page=page_num,
-                            section=f"parent_{pi}",
+                            section=parent_id,
                             chunk_index=child_index,
                             source=source,
+                            parent_id=parent_id,
+                            parent_text=parent_text,
                         ),
                         doc_id=doc_id,
                     ))
                     child_index += 1
+                parent_index += 1
 
         return chunks
