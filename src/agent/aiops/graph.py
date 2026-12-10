@@ -218,7 +218,8 @@ class AIOpsService:
                 raise RuntimeError(f"Termcp shell_output unavailable: {err or 'tool missing'}")
             tool_args = {"shell_id": approval["shell_id"], "timeout": 1}
             step = str(approval.get("step") or "受控终端诊断")
-            call_uid = run_store.start_tool_call(
+            call_uid = await asyncio.to_thread(
+                run_store.start_tool_call,
                 str(state["thread_id"]), state.get("user_id"),
                 len(state.get("past_steps") or []), step, approval.get("request_id"),
                 "shell_output", {"proposed": tool_args, "executed": tool_args},
@@ -229,26 +230,30 @@ class AIOpsService:
             try:
                 result = await asyncio.wait_for(tool.ainvoke(tool_args), timeout=_TOOL_INVOKE_TIMEOUT)
             except asyncio.CancelledError:
+                # 取消路径上不能再 await（会立刻再次抛出），保持同步写审计。
                 run_store.finish_tool_call_or_raise(call_uid, status="cancelled", reason="tool_call_cancelled",
                     elapsed_ms=(time.monotonic() - started) * 1000)
                 raise
             except asyncio.TimeoutError:
-                run_store.finish_tool_call_or_raise(call_uid, status="failed", reason="terminal_output_timeout",
+                await asyncio.to_thread(run_store.finish_tool_call_or_raise, call_uid, status="failed",
+                    reason="terminal_output_timeout",
                     result="读取已批准命令的输出超时；请在终端核对执行结果，避免重复提交命令",
                     elapsed_ms=(time.monotonic() - started) * 1000)
                 raise
             except Exception as exc:
-                run_store.finish_tool_call_or_raise(call_uid, status="failed", reason=type(exc).__name__,
+                await asyncio.to_thread(run_store.finish_tool_call_or_raise, call_uid, status="failed",
+                    reason=type(exc).__name__,
                     result={"error": type(exc).__name__}, elapsed_ms=(time.monotonic() - started) * 1000)
                 raise
             failure = _tool_result_failure(result, "shell_output")
             output = json.dumps(result, ensure_ascii=False) if isinstance(result, (dict, list)) else str(result)
             if failure:
-                run_store.finish_tool_call_or_raise(call_uid, status="failed", reason="terminal_output_unavailable",
+                await asyncio.to_thread(run_store.finish_tool_call_or_raise, call_uid, status="failed",
+                    reason="terminal_output_unavailable",
                     result=output, elapsed_ms=(time.monotonic() - started) * 1000)
                 raise RuntimeError("无法读取已批准命令的输出；请先在终端核对执行结果，避免重复提交命令")
-            run_store.finish_tool_call_or_raise(call_uid, status="success", result=output,
-                elapsed_ms=(time.monotonic() - started) * 1000)
+            await asyncio.to_thread(run_store.finish_tool_call_or_raise, call_uid, status="success",
+                result=output, elapsed_ms=(time.monotonic() - started) * 1000)
             raw_output = json.dumps({
                 "data_source": "termcp_approved_target", "target_id": settings.TERMCP_SSH_PROFILE,
                 "collected_at": datetime.now(timezone.utc).isoformat(),
@@ -342,13 +347,19 @@ class AIOpsService:
         seen_calls = None
         if settings.ENABLE_STEP_SNAPSHOTS and thread_id:
             try:
-                previous = run_store.list_step_snapshots(thread_id)
+                # run_store 是同步 SQLAlchemy；放进线程池，别占事件循环。
+                previous = await asyncio.to_thread(run_store.list_step_snapshots, thread_id)
                 step_index = max((row["step_index"] for row in previous), default=-1) + 1
-                seen_calls = {row["call_id"] for row in run_store.list_tool_calls(thread_id)}
+                seen_calls = {
+                    row["call_id"]
+                    for row in await asyncio.to_thread(run_store.list_tool_calls, thread_id)
+                }
             except (run_store.StepSnapshotReadError, run_store.ToolCallAuditReadError):
                 # Cannot establish a reliable continuation index; leave the
                 # graph running, and explicitly mark its replay incomplete.
-                run_store._update_run(thread_id, degraded="step_snapshot_write_failed")
+                await asyncio.to_thread(
+                    run_store._update_run, thread_id, degraded="step_snapshot_write_failed"
+                )
         scope_token = terminal_scope.set(thread_id)
         try:
             while True:
@@ -363,13 +374,21 @@ class AIOpsService:
                         if settings.ENABLE_STEP_SNAPSHOTS and thread_id:
                             payload = _snapshot_payload(node_name, node_output)
                             try:
-                                calls = {row["call_id"] for row in run_store.list_tool_calls(thread_id)}
+                                calls = {
+                                    row["call_id"]
+                                    for row in await asyncio.to_thread(
+                                        run_store.list_tool_calls, thread_id
+                                    )
+                                }
                                 payload["tool_call_ids"] = sorted(calls - seen_calls) if seen_calls is not None else []
                                 payload["call_links_status"] = "available" if seen_calls is not None else "unavailable"
                                 seen_calls = calls
                             except run_store.ToolCallAuditReadError:
                                 payload["call_links_status"] = "unavailable"
-                            run_store.add_step_snapshot(thread_id, step_index, node_name, payload)
+                            await asyncio.to_thread(
+                                run_store.add_step_snapshot,
+                                thread_id, step_index, node_name, payload,
+                            )
                         step_index += 1
                         if isinstance(node_output, dict):
                             for item in node_output.get("evidence_events", []) or []:
@@ -458,7 +477,9 @@ class AIOpsService:
 
             try:
                 if managed_run:
-                    run_store.create_run(unique_session, user_id, user_input)
+                    await asyncio.to_thread(
+                        run_store.create_run, unique_session, user_id, user_input
+                    )
                     run_created = True
                     yield {"type": "status", "thread_id": unique_session,
                            "message": "诊断已保存，正在准备排查；切换页面后可继续查看"}
@@ -469,14 +490,19 @@ class AIOpsService:
                     yield event
 
                 final_state = await graph.aget_state(config)
-                failure_event = self._failed_investigation(unique_session, final_state, managed=managed_run)
+                failure_event = await asyncio.to_thread(
+                    self._failed_investigation, unique_session, final_state,
+                    managed=managed_run,
+                )
                 if failure_event:
                     yield failure_event
                     return
 
                 if final_state and NODE_TERMINAL_REVIEW in (final_state.next or ()):
                     approval = (final_state.values or {}).get("terminal_approval") or {}
-                    run_store.mark_pending_terminal(unique_session, approval)
+                    await asyncio.to_thread(
+                        run_store.mark_pending_terminal, unique_session, approval
+                    )
                     yield {
                         "type": "pending_terminal_approval",
                         "stage": "pending_terminal_approval",
@@ -491,7 +517,9 @@ class AIOpsService:
                 if (settings.ENABLE_HITL and final_state
                         and NODE_HUMAN_REVIEW in (final_state.next or ())):
                     draft = (final_state.values or {}).get("response", "")
-                    revision = run_store.mark_pending_review(unique_session, draft)
+                    revision = await asyncio.to_thread(
+                        run_store.mark_pending_review, unique_session, draft
+                    )
                     logger.info(f"[aiops][{session_id}] 报告草稿待人工审批")
                     yield self._yield_pending_review(unique_session, draft, revision)
                     return
@@ -502,23 +530,28 @@ class AIOpsService:
                 if not isinstance(final_response, str) or not final_response.strip():
                     raise RuntimeError("诊断结束但未生成有效报告，已有材料已保留，请重新发起诊断")
                 if managed_run:
-                    run_store.mark_completed(unique_session, final_response)
+                    await asyncio.to_thread(
+                        run_store.mark_completed, unique_session, final_response
+                    )
                     self._thread_runs.pop(unique_session, None)
                 clear_terminal_context(unique_session)
                 yield make_complete_event(final_response, thread_id=unique_session, **_diagnostic_extras(final_state))
                 logger.info(f"[aiops][{session_id}] 诊断完成")
             except (asyncio.CancelledError, GeneratorExit):
                 if run_created:
-                    record = run_store.get_run(unique_session)
+                    record = await asyncio.to_thread(run_store.get_run, unique_session)
                     if record and record.status in {run_store.STATUS_RUNNING, run_store.STATUS_APPROVED}:
-                        run_store.mark_failed(unique_session, "诊断连接已取消，已停止选择后续检查")
+                        await asyncio.to_thread(
+                            run_store.mark_failed, unique_session,
+                            "诊断连接已取消，已停止选择后续检查",
+                        )
                     self._thread_runs.pop(unique_session, None)
                 clear_terminal_context(unique_session)
                 raise
             except Exception as e:
                 logger.exception("[aiops][{}] 诊断失败: {}", session_id, e)
                 if run_created:
-                    run_store.mark_failed(unique_session, str(e))
+                    await asyncio.to_thread(run_store.mark_failed, unique_session, str(e))
                     self._thread_runs.pop(unique_session, None)
                 clear_terminal_context(unique_session)
                 yield {**make_error_event(f"诊断出错: {e}"),
@@ -548,7 +581,7 @@ class AIOpsService:
             thread_id: execute() 挂起时下发的 thread_id。
             decision: {"action": "approve"|"reject", "instruction": str|None}。
         """
-        record = run_store.get_run(thread_id)
+        record = await asyncio.to_thread(run_store.get_run, thread_id)
         if not record or record.status not in {run_store.STATUS_PENDING_REVIEW, run_store.STATUS_PENDING_TERMINAL}:
             yield {**make_error_event("诊断正在续跑或已不在待恢复状态，请重新读取", stage="resume_conflict"),
                    "thread_id": thread_id, "recoverable": True}
@@ -588,7 +621,10 @@ class AIOpsService:
                          else NODE_TERMINAL_REVIEW)
         if not checkpoint or tuple(checkpoint.next or ()) != (expected_node,):
             message = "待恢复的诊断检查点已缺失或与审批状态不一致；已有报告和证据已保留，请重新发起诊断"
-            if run_store.fail_pending(thread_id, expected_status, getattr(record, "updated_at", None), message):
+            if await asyncio.to_thread(
+                run_store.fail_pending, thread_id, expected_status,
+                getattr(record, "updated_at", None), message,
+            ):
                 self._thread_runs.pop(thread_id, None)
                 clear_terminal_context(thread_id)
                 yield {**make_error_event(message, stage="checkpoint_unavailable"), "thread_id": thread_id}
@@ -600,8 +636,9 @@ class AIOpsService:
             try:
                 await verify_terminal_approval(checkpoint.values.get("terminal_approval") or {})
             except TerminalApprovalStatusError as exc:
-                if exc.terminal and run_store.fail_pending(
-                    thread_id, expected_status, getattr(record, "updated_at", None), str(exc)
+                if exc.terminal and await asyncio.to_thread(
+                    run_store.fail_pending,
+                    thread_id, expected_status, getattr(record, "updated_at", None), str(exc),
                 ):
                     self._thread_runs.pop(thread_id, None)
                     clear_terminal_context(thread_id)
@@ -610,25 +647,34 @@ class AIOpsService:
                 return
         async with trace_span("aiops.resume", session_id=thread_id):
             logger.info(f"[aiops] 恢复诊断 {thread_id}: {decision}")
-            if not run_store.claim_resume(thread_id, expected_status, getattr(record, "updated_at", None)):
+            if not await asyncio.to_thread(
+                run_store.claim_resume, thread_id, expected_status,
+                getattr(record, "updated_at", None),
+            ):
                 yield {**make_error_event("诊断正在续跑或状态已变化，请重新读取", stage="resume_conflict"),
                        "thread_id": thread_id, "recoverable": True}
                 return
             try:
                 if NODE_HUMAN_REVIEW in checkpoint.next and "reviewer_id" in decision:
-                    run_store.add_approval(thread_id, decision["reviewer_id"], decision["action"],
-                                           decision.get("instruction"), required=True)
+                    await asyncio.to_thread(
+                        run_store.add_approval, thread_id, decision["reviewer_id"],
+                        decision["action"], decision.get("instruction"), required=True,
+                    )
                 async for event in self._stream_events(graph, config, Command(resume=decision)):
                     yield event
 
                 final_state = await graph.aget_state(config)
-                failure_event = self._failed_investigation(thread_id, final_state)
+                failure_event = await asyncio.to_thread(
+                    self._failed_investigation, thread_id, final_state
+                )
                 if failure_event:
                     yield failure_event
                     return
                 if final_state and NODE_TERMINAL_REVIEW in (final_state.next or ()):
                     approval = (final_state.values or {}).get("terminal_approval") or {}
-                    run_store.mark_pending_terminal(thread_id, approval)
+                    await asyncio.to_thread(
+                        run_store.mark_pending_terminal, thread_id, approval
+                    )
                     yield {
                         "type": "pending_terminal_approval",
                         "stage": "pending_terminal_approval",
@@ -641,28 +687,33 @@ class AIOpsService:
                 # 驳回重诊后再次 respond → 再次挂起等待审批
                 if final_state and NODE_HUMAN_REVIEW in (final_state.next or ()):
                     draft = (final_state.values or {}).get("response", "")
-                    revision = run_store.mark_pending_review(thread_id, draft)
+                    revision = await asyncio.to_thread(
+                        run_store.mark_pending_review, thread_id, draft
+                    )
                     yield self._yield_pending_review(thread_id, draft, revision)
                     return
 
                 final_response = (final_state.values or {}).get("response", "") if final_state else ""
                 if not isinstance(final_response, str) or not final_response.strip():
                     raise RuntimeError("诊断结束但未生成有效报告，已有材料已保留，请重新发起诊断")
-                run_store.mark_completed(thread_id, final_response)
+                await asyncio.to_thread(run_store.mark_completed, thread_id, final_response)
                 self._thread_runs.pop(thread_id, None)
                 clear_terminal_context(thread_id)
                 yield make_complete_event(final_response, thread_id=thread_id, **_diagnostic_extras(final_state))
                 logger.info(f"[aiops] 诊断恢复完成 {thread_id}")
             except (asyncio.CancelledError, GeneratorExit):
-                record = run_store.get_run(thread_id)
+                record = await asyncio.to_thread(run_store.get_run, thread_id)
                 if record and record.status in {run_store.STATUS_RUNNING, run_store.STATUS_APPROVED}:
-                    run_store.mark_failed(thread_id, "诊断连接已取消，已停止选择后续检查")
+                    await asyncio.to_thread(
+                        run_store.mark_failed, thread_id,
+                        "诊断连接已取消，已停止选择后续检查",
+                    )
                 self._thread_runs.pop(thread_id, None)
                 clear_terminal_context(thread_id)
                 raise
             except Exception as e:
                 logger.exception("[aiops] 恢复诊断失败: {}", e)
-                run_store.mark_failed(thread_id, str(e))
+                await asyncio.to_thread(run_store.mark_failed, thread_id, str(e))
                 self._thread_runs.pop(thread_id, None)
                 clear_terminal_context(thread_id)
                 yield make_error_event(f"恢复诊断出错: {e}")

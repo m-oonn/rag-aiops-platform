@@ -68,6 +68,8 @@ def _resolve_request_context(
     """解析助手、知识库、会话与助手配置；同步 /chat/ 与流式 /chat/stream 共用。
 
     返回 `(chat_session, valid_kb_ids, assistant_config)`。
+    本函数是同步阻塞实现（一串 `db.query` / `commit` / `refresh`），两个 async
+    端点都必须经 `run_in_threadpool` 调用，不要在事件循环里直接调。
     """
     # 0. Resolve Assistant & Configuration
     assistant = None
@@ -151,8 +153,8 @@ async def chat(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
-    chat_session, valid_kb_ids, assistant_config = _resolve_request_context(
-        request, current_user, db
+    chat_session, valid_kb_ids, assistant_config = await run_in_threadpool(
+        _resolve_request_context, request, current_user, db
     )
     session_uid = chat_session.session_uid
 
@@ -166,17 +168,16 @@ async def chat(
     )
     
     # 4. Save Interaction
-    interaction = ChatInteraction(
-        session_id=chat_session.id,
-        kb_id=valid_kb_ids[0] if valid_kb_ids else None, # Store primary KB or None
-        query=request.query,
-        answer=result["answer"],
-        retrieved_docs=result.get("source_documents"), # JSON field
-        metrics={} # Placeholder for metrics
+    # 同步 DB 写，丢线程池，别在事件循环里 commit。
+    await run_in_threadpool(
+        _save_chat_interaction,
+        chat_session.id,
+        request.query,
+        result["answer"],
+        result.get("source_documents"),
+        valid_kb_ids[0] if valid_kb_ids else None,
     )
-    db.add(interaction)
-    db.commit()
-    
+
     return ChatResponse(
         session_id=session_uid,
         query=request.query,
@@ -184,16 +185,22 @@ async def chat(
         source_documents=result.get("source_documents", [])
     )
 
-def _save_chat_interaction(session_db_id: int, query_text: str, answer: str) -> None:
+def _save_chat_interaction(
+    session_db_id: int,
+    query_text: str,
+    answer: str,
+    retrieved_docs: Optional[Any] = None,
+    kb_id: Optional[int] = None,
+) -> None:
     """保存一条 ChatInteraction(同步 DB 操作,供 run_in_threadpool 丢线程池)。"""
     db = SessionLocal()
     try:
         interaction = ChatInteraction(
             session_id=session_db_id,
-            kb_id=None,
+            kb_id=kb_id,
             query=query_text,
             answer=answer,
-            retrieved_docs=[],
+            retrieved_docs=retrieved_docs,
             metrics={},
         )
         db.add(interaction)
@@ -220,8 +227,8 @@ async def chat_stream(
     检索、重排、记忆读写与 LLM 同步调用都在 `RAGService.query_stream` 里经
     `asyncio.to_thread` / `iterate_in_threadpool` 执行，事件循环不被阻塞。
     """
-    chat_session, valid_kb_ids, assistant_config = _resolve_request_context(
-        request, current_user, db
+    chat_session, valid_kb_ids, assistant_config = await run_in_threadpool(
+        _resolve_request_context, request, current_user, db
     )
     session_uid = chat_session.session_uid
     session_db_id = chat_session.id

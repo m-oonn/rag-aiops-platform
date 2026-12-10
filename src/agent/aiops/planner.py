@@ -231,7 +231,9 @@ class Plan(BaseModel):
 async def _audited_experience(state, query):
     """Record internal retrieval with the same run ledger as model-selected tools."""
     if not state.get("thread_id"):
-        return _retrieve_experience(query)  # Legacy callers without persisted run context.
+        # Legacy callers without persisted run context. 检索本身是同步阻塞
+        # （Milvus / DashScope HTTP），这条分支同样必须离开事件循环。
+        return await asyncio.to_thread(_retrieve_experience, query)
     arguments = {"query": query, "kb_ids": settings.EXPERIENCE_KB_IDS,
                  "purpose": "选择排查方法；不是现场证据"}
     started = time.monotonic()

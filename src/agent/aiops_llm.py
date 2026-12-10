@@ -6,6 +6,7 @@ RESOLVED_LLM_API_BASE/KEY。RAG的LLMClient按模型前缀选ChatTongyi或ChatOp
 """
 
 import asyncio
+import random
 
 from langchain_openai import ChatOpenAI
 from openai import APIConnectionError, APITimeoutError, InternalServerError, RateLimitError
@@ -137,7 +138,8 @@ async def ainvoke_with_retry(
 
     - 开关: settings.ENABLE_LLM_RETRY=False 时直接单次调用（旧行为,回归兼容）；
     - 次数: 入参 max_attempts > settings.LLM_RETRY_MAX_ATTEMPTS > 3；
-    - 退避: base_delay * 2^(n-1)（默认 1s, 2s, 4s ...）；
+    - 退避: base_delay * 2^(n-1)，再叠加 ±25% 抖动。无抖动时多路并发诊断会在同一
+      相位同时重试，把上游限流窗口反复踩满；抖动把重试打散，期望延迟基本不变。
     - 可见化: 每次重试 logger.warning + AIOPS_LLM_RETRIES_TOTAL 计数。
     """
     attempts = max_attempts or int(getattr(settings, "LLM_RETRY_MAX_ATTEMPTS", 3) or 3)
@@ -154,7 +156,7 @@ async def ainvoke_with_retry(
             if i == attempts - 1:
                 AIOPS_LLM_RETRIES_TOTAL.labels(result="exhausted").inc()
                 raise
-            delay = base_delay * (2 ** i)
+            delay = base_delay * (2 ** i) * (1 + random.uniform(-0.25, 0.25))
             logger.warning(
                 "[llm_retry] %s 第 %d/%d 次调用失败(%s: %s)，%.1fs 后重试",
                 label or "llm", i + 1, attempts, type(e).__name__, str(e)[:120], delay,

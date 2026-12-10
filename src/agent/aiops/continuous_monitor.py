@@ -421,27 +421,88 @@ def _single_process_lock():
         handle.close()
 
 
+def _claim_incident_for_diagnosis(incident_uid: str) -> tuple[bool, str | None, Any]:
+    """同步：把事件从 pending 抢成 running。返回 (是否继续, opened_at, evidence)。
+
+    抢锁走 CAS（`WHERE diagnosis_status='pending'`）。取消路径可能先于本线程把行写成
+    interrupted，此时 CAS 命中 0 行，本线程放弃，不会把终态又盖回 running。
+    """
+    with SessionLocal() as db:
+        incident = db.query(OpsWatchIncident).filter_by(incident_uid=incident_uid).one_or_none()
+        if not incident or incident.diagnosis_status != "pending":
+            return False, None, None
+        if incident.status != "open":
+            db.query(OpsWatchIncident).filter_by(
+                incident_uid=incident_uid, diagnosis_status="pending",
+            ).update({"diagnosis_status": "skipped"})
+            db.commit()
+            return False, None, None
+        opened_at = incident.opened_at.isoformat()
+        evidence = incident.evidence
+        claimed = db.query(OpsWatchIncident).filter_by(
+            incident_uid=incident_uid, diagnosis_status="pending",
+        ).update({"diagnosis_status": "running"})
+        db.commit()
+        if not claimed:
+            return False, None, None
+        return True, opened_at, evidence
+
+
+def _bind_incident_thread(incident_uid: str, thread_id: str) -> None:
+    """同步：在开始消费诊断前先落主体绑定。"""
+    with SessionLocal() as db:
+        db.query(OpsWatchIncident).filter_by(incident_uid=incident_uid).update(
+            {"diagnosis_thread_id": thread_id})
+        db.commit()
+
+
+def _finalize_incident_diagnosis(incident_uid: str, thread_id: str | None,
+                                 status: str, report: str | None,
+                                 only_if_active: bool = False) -> None:
+    """同步：诊断结束后回写事件状态。
+
+    only_if_active 用于取消路径：抢锁线程可能还没提交（行仍是 pending）也可能刚提交
+    running，两种顺序都要收尾；但若抢锁已判 skipped/已由别的路径收尾，就不再覆盖。
+    配 `_claim_incident_for_diagnosis` 的 CAS，两种提交顺序收敛到同一结果。
+    """
+    with SessionLocal() as db:
+        incident = db.query(OpsWatchIncident).filter_by(incident_uid=incident_uid).one_or_none()
+        if not incident:
+            return
+        if only_if_active and incident.diagnosis_status not in {"pending", "running"}:
+            return
+        linked_run = (db.query(AiopsRun).filter_by(thread_id=thread_id, user_id=None).one_or_none()
+                      if thread_id else None)
+        if linked_run and linked_run.status not in {"running", "approved", "rejected"}:
+            status, report = linked_run.status, linked_run.report
+        incident.diagnosis_status = status
+        incident.diagnosis_thread_id = thread_id
+        incident.diagnosis_report = report
+        if status == "interrupted":
+            _interrupt_linked_run(db, thread_id)
+        db.commit()
+
+
 async def _diagnose_incident(incident_uid: str, service_name: str, semaphore: asyncio.Semaphore):
     from src.agent.aiops import aiops_service
 
     async with semaphore:
-        with SessionLocal() as db:
-            incident = db.query(OpsWatchIncident).filter_by(incident_uid=incident_uid).one_or_none()
-            if not incident or incident.diagnosis_status != "pending":
-                return
-            if incident.status != "open":
-                incident.diagnosis_status = "skipped"
-                db.commit()
-                return
-            incident.diagnosis_status = "running"
-            opened_at = incident.opened_at.isoformat()
-            evidence = incident.evidence
-            db.commit()
-
         report = None
         thread_id = None
         status = "failed"
+        finalize_needed = False
+        finalized = False
         try:
+            # SessionLocal 是同步 SQLAlchemy；全部丢到线程池，别堵事件循环。
+            # 抢锁放在 try 内：取消可能正好落在这次 await 上，必须由 finally 收尾，
+            # 否则行会永久停在 running（线程里的 commit 不受协程取消影响）。
+            should_run, opened_at, evidence = await asyncio.to_thread(
+                _claim_incident_for_diagnosis, incident_uid
+            )
+            if not should_run:
+                return
+            finalize_needed = True
+
             prompt = _diagnosis_prompt(incident_uid, service_name, opened_at, evidence)
             async with aclosing(aiops_service.execute(
                     user_input=prompt,
@@ -456,10 +517,7 @@ async def _diagnose_incident(incident_uid: str, service_name: str, semaphore: as
                         thread_id = new_thread_id
                         # execute yields its status before the planner starts.
                         # Persist the principal binding before consuming that work.
-                        with SessionLocal() as db:
-                            db.query(OpsWatchIncident).filter_by(incident_uid=incident_uid).update(
-                                {"diagnosis_thread_id": thread_id})
-                            db.commit()
+                        await asyncio.to_thread(_bind_incident_thread, incident_uid, thread_id)
                     if event.get("type") == "complete":
                         report = event.get("response", "")
                         status = "completed"
@@ -469,25 +527,52 @@ async def _diagnose_incident(incident_uid: str, service_name: str, semaphore: as
                     elif event.get("type") == "error":
                         report = event.get("response") or event.get("message", "诊断失败")
         except asyncio.CancelledError:
+            # 取消可能落在抢锁 await 上（finalize_needed 仍为 False）：线程里的 commit
+            # 不受协程取消影响，行可能已经是 running，也可能还是 pending。
+            # 两种情况都必须收尾，否则行永久停在 running —— 这正是 flaky 的根因。
+            # `_claim_incident_for_diagnosis` 的 CAS 保证：即使线程晚于这里提交，
+            # `WHERE diagnosis_status='pending'` 命中 0 行，不会把终态盖回 running。
             status = "interrupted"
             report = "自动诊断已中断，可核对事件后重新发起诊断"
+            # 关停路径上不能再 await：`await asyncio.to_thread(...)` 自身会被这次取消打断，
+            # 线程里的写入与随后的 raise 形成竞态。这里同步落库，一次 commit 的代价换确定性。
+            _finalize_incident_diagnosis(
+                incident_uid, thread_id, status, report, only_if_active=True,
+            )
+            finalized = True
             raise
         except Exception as exc:
             report = f"自动诊断失败（{type(exc).__name__}）"
         finally:
-            with SessionLocal() as db:
-                incident = db.query(OpsWatchIncident).filter_by(incident_uid=incident_uid).one_or_none()
-                if incident:
-                    linked_run = (db.query(AiopsRun).filter_by(thread_id=thread_id, user_id=None).one_or_none()
-                                  if thread_id else None)
-                    if linked_run and linked_run.status not in {"running", "approved", "rejected"}:
-                        status, report = linked_run.status, linked_run.report
-                    incident.diagnosis_status = status
-                    incident.diagnosis_thread_id = thread_id
-                    incident.diagnosis_report = report
-                    if status == "interrupted":
-                        _interrupt_linked_run(db, thread_id)
-                    db.commit()
+            if finalize_needed and not finalized:
+                try:
+                    await asyncio.to_thread(
+                        _finalize_incident_diagnosis, incident_uid, thread_id, status, report
+                    )
+                except asyncio.CancelledError:
+                    # 收尾的 await 本身被取消：线程可能还没提交，行会停在 running，
+                    # 而调用方紧接着就会读库。同步补一次，保持收尾确定性。
+                    _finalize_incident_diagnosis(
+                        incident_uid, thread_id, status, report, only_if_active=True,
+                    )
+                    raise
+
+
+def _record_service_observation(service_name: str, payload: dict, now: datetime) -> None:
+    with SessionLocal() as db:
+        record_observation(
+            db, service_name, payload, now,
+            settings.OPS_WATCH_STALE_AFTER_SECONDS,
+        )
+
+
+def _list_pending_incidents(services: list[str]) -> list[tuple[str, str]]:
+    with SessionLocal() as db:
+        rows = db.query(OpsWatchIncident.incident_uid, OpsWatchIncident.service_name).filter(
+            OpsWatchIncident.diagnosis_status == "pending",
+            OpsWatchIncident.service_name.in_(services),
+        ).order_by(OpsWatchIncident.opened_at, OpsWatchIncident.id).all()
+        return [(uid, service_name) for uid, service_name in rows]
 
 
 async def run_continuous_watch() -> None:
@@ -528,7 +613,7 @@ async def run_continuous_watch() -> None:
                 logger.info("Continuous monitor is already running in another process; retrying")
             else:
                 try:
-                    _reset_after_restart()
+                    await asyncio.to_thread(_reset_after_restart)
                 except Exception as exc:
                     logger.warning("Continuous monitor state could not be restored (error_type=%s); retrying",
                                    type(exc).__name__)
@@ -578,20 +663,15 @@ async def run_continuous_watch() -> None:
                                     # Keep one pending collector; cancelling to_thread cannot stop its thread.
                                     payload = {"data_source": "unavailable", "samples": [], "error": "collection_timeout"}
                                 try:
-                                    with SessionLocal() as db:
-                                        record_observation(
-                                            db, service_name, payload, datetime.now(timezone.utc),
-                                            settings.OPS_WATCH_STALE_AFTER_SECONDS,
-                                        )
+                                    await asyncio.to_thread(
+                                        _record_service_observation,
+                                        service_name, payload, datetime.now(timezone.utc),
+                                    )
                                 except Exception as exc:
                                     logger.warning("Continuous monitor service failed (service=%s, error_type=%s); retrying",
                                                    service_name, type(exc).__name__)
                             if settings.OPS_WATCH_AUTO_DIAGNOSE:
-                                with SessionLocal() as db:
-                                    pending = db.query(OpsWatchIncident.incident_uid, OpsWatchIncident.service_name).filter(
-                                        OpsWatchIncident.diagnosis_status == "pending",
-                                        OpsWatchIncident.service_name.in_(services),
-                                    ).order_by(OpsWatchIncident.opened_at, OpsWatchIncident.id).all()
+                                pending = await asyncio.to_thread(_list_pending_incidents, services)
                                 for uid, service_name in pending:
                                     if uid not in diagnosis_tasks:
                                         task = asyncio.create_task(_diagnose_incident(uid, service_name, diagnosis_semaphore))

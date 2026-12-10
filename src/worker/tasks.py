@@ -94,7 +94,7 @@ def process_document(doc_id: int, progress: Optional[ProgressCallback] = None) -
         # Determine chunking strategy
         chunk_size = 1000
         chunk_overlap = 200
-        
+
         # Priority: Document Config > KB Config > Default
         kb = db.query(KnowledgeBase).filter(KnowledgeBase.id == doc.kb_id).first()
         
@@ -105,8 +105,9 @@ def process_document(doc_id: int, progress: Optional[ProgressCallback] = None) -
             
         chunk_size = int(config.get("chunk_size", 1000))
         chunk_overlap = int(config.get("chunk_overlap", 200))
-        
+
         chunker = TextChunker(chunk_size=chunk_size, chunk_overlap=chunk_overlap)
+
         # split_document returns List[Chunk] (Pydantic models)
         # PDF 按真实页边界切分，避免跨页 chunk 的引用页码失真。
         if doc.file_type == "pdf":
@@ -166,16 +167,18 @@ def process_document(doc_id: int, progress: Optional[ProgressCallback] = None) -
         # Ideally we should delete old vectors associated with this doc_id first.
         # milvus_client.delete_by_doc_id(doc.id) # Need to implement this in MilvusClient
 
+        # 一次性 add_all：原来是循环里逐条 db.add，数百到数千个对象全挂在 session 的
+        # new 集合里，flush 时逐条 insert，且每个对象都要走一遍 unit-of-work 的级联检查。
+        # 攒成列表统一 add_all 语义不变，省掉每轮的簿记开销。
+        chunk_rows = []
         for i, chunk in enumerate(chunks):
-            # Save to SQL
-            db_chunk = DocumentChunk(
+            chunk_rows.append(DocumentChunk(
                 chunk_uid=chunk.id,
                 doc_id=doc.id,
                 content=chunk.text,
                 page_num=chunk.metadata.page if chunk.metadata.page is not None else 0, # Fix: ensure page is not None
-                vector_id=chunk.id 
-            )
-            db.add(db_chunk)
+                vector_id=chunk.id,
+            ))
             
             # Prepare for Milvus
             # We need to convert Pydantic model to dict for metadata
@@ -191,13 +194,20 @@ def process_document(doc_id: int, progress: Optional[ProgressCallback] = None) -
                 values=embeddings[i],
                 metadata=metadata
             ))
-            
-        db.commit()
-        
-        # 6. Store in Milvus
+
+        # 6. Store in Milvus（先写向量，再提交 SQL）
+        #
+        # 原来顺序是 db.commit() → milvus.insert()：两个存储没有事务边界，而
+        # task_time_limit=600 到点会硬杀进程，一旦死在两者之间就留下「SQL 有 chunk、
+        # Milvus 没有向量、且文档已是 Completed」的状态——检索静默漏内容，不报错。
+        # 调换顺序后同样的硬杀只会留下孤儿向量（文档仍是 Processing/Failed，重试会用
+        # 同一批确定性 chunk id 覆盖写），属于可发现、可重试的失败。
+        # 注意：这里不能只看返回值就放心——降级模式下 insert() 返回 False 但数据已进本地
+        # 存储，检索仍可用，所以仅在明确抛异常时才中断。
         milvus_client.insert(vector_records)
-        
-        # 7. Update Final Status
+
+        # 7. Commit SQL chunks + final status together
+        db.add_all(chunk_rows)
         doc.status = 2 # Completed
         db.commit()
         

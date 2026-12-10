@@ -184,6 +184,15 @@ def _owned_run(thread_id: str, user: User):
     return run
 
 
+async def _owned_run_async(thread_id: str, user: User):
+    """async 端点专用包装：`_owned_run` 里是同步 SQLAlchemy 查询。
+
+    直接调用会占住事件循环（每次 1~2 次 session + query，鉴权失败时还会
+    多查一次 watch 关联表），因此统一丢进线程池。
+    """
+    return await asyncio.to_thread(_owned_run, thread_id, user)
+
+
 class ReviewRequest(BaseModel):
     action: Literal["approve", "reject"]
     instruction: str | None = Field(default=None, max_length=4000)
@@ -250,7 +259,7 @@ def review_experience(thread_id: str, request: ExperienceReviewRequest,
 @router.post("/runs/{thread_id}/review")
 async def review_run(thread_id: str, request: ReviewRequest,
                      current_user: User = Depends(get_current_user)):
-    run = _owned_run(thread_id, current_user)
+    run = await _owned_run_async(thread_id, current_user)
     if run.status != run_store.STATUS_PENDING_REVIEW:
         raise HTTPException(status_code=409, detail="诊断当前不处于报告待审状态")
     if request.expected_updated_at != run_store._utc_iso(run.updated_at):
@@ -290,7 +299,7 @@ def list_user_runs(
 
 @router.get("/runs/{thread_id}")
 async def get_run_status(thread_id: str, current_user: User = Depends(get_current_user)):
-    run = _owned_run(thread_id, current_user)
+    run = await _owned_run_async(thread_id, current_user)
     details = None
     for attempt in range(2):
         revision = run.updated_at
@@ -299,7 +308,7 @@ async def get_run_status(thread_id: str, current_user: User = Depends(get_curren
         except Exception as exc:
             logger.warning("[aiops] 诊断详情暂不可读取(thread=%s, error_type=%s)", thread_id, type(exc).__name__)
             details = {"diagnosis": None, "investigation": None, "knowledge_references": [], "details_status": "unavailable"}
-        latest = _owned_run(thread_id, current_user)
+        latest = await _owned_run_async(thread_id, current_user)
         if latest.updated_at == revision:
             run = latest
             break
@@ -322,13 +331,16 @@ async def get_run_status(thread_id: str, current_user: User = Depends(get_curren
 
 @router.post("/runs/{thread_id}/continue")
 async def continue_run(thread_id: str, current_user: User = Depends(get_current_user)):
-    run = _owned_run(thread_id, current_user)
+    run = await _owned_run_async(thread_id, current_user)
     if run.status == run_store.STATUS_PENDING_TERMINAL:
         try:
             await verify_terminal_approval(run.terminal_approval or {})
         except TerminalApprovalStatusError as exc:
             if exc.terminal:
-                if not run_store.fail_pending(thread_id, run.status, run.updated_at, str(exc)):
+                marked = await asyncio.to_thread(
+                    run_store.fail_pending, thread_id, run.status, run.updated_at, str(exc)
+                )
+                if not marked:
                     raise HTTPException(status_code=409, detail="诊断状态已变化，请重新读取后继续") from exc
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
         decision = {"action": "approve", "expected_status": run.status,
@@ -351,9 +363,9 @@ async def get_run_steps(
     快照由 AIOpsService 在图执行时落库（ENABLE_STEP_SNAPSHOTS 开启时）；
     未开启或无记录时返回空列表。
     """
-    run = _owned_run(thread_id, current_user)
+    run = await _owned_run_async(thread_id, current_user)
     try:
-        steps = run_store.list_step_snapshots(thread_id)
+        steps = await asyncio.to_thread(run_store.list_step_snapshots, thread_id)
     except run_store.StepSnapshotReadError as exc:
         raise HTTPException(status_code=503, detail="步骤快照暂不可读取") from exc
     status = ("write_failed" if run.degraded == "step_snapshot_write_failed" else
@@ -368,13 +380,15 @@ async def get_run_tool_calls(thread_id: str, current_user: User = Depends(get_cu
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", thread_id):
         raise HTTPException(status_code=400, detail="thread_id 非法")
     try:
-        run = run_store.get_run(thread_id)
+        run = await asyncio.to_thread(run_store.get_run, thread_id)
     except run_store.RunReadError as exc:
         raise HTTPException(status_code=503, detail="工具调用审计记录暂不可读取") from exc
     if run:
-        _owned_run(thread_id, current_user)
+        await _owned_run_async(thread_id, current_user)
     try:
-        calls = run_store.list_tool_calls(thread_id, run.user_id if run else current_user.id)
+        calls = await asyncio.to_thread(
+            run_store.list_tool_calls, thread_id, run.user_id if run else current_user.id
+        )
     except run_store.ToolCallAuditReadError as exc:
         raise HTTPException(status_code=503, detail="工具调用审计记录暂不可读取") from exc
     if not run and not calls:
@@ -385,9 +399,9 @@ async def get_run_tool_calls(thread_id: str, current_user: User = Depends(get_cu
 @router.get("/runs/{thread_id}/evidence")
 async def get_run_evidence(thread_id: str, current_user: User = Depends(get_current_user)):
     """Return the redacted evidence ledger for an owned run."""
-    run = _owned_run(thread_id, current_user)
+    run = await _owned_run_async(thread_id, current_user)
     try:
-        rows = run_store.list_evidence(thread_id, run.user_id)
+        rows = await asyncio.to_thread(run_store.list_evidence, thread_id, run.user_id)
     except Exception as exc:
         raise HTTPException(status_code=503, detail="证据台账暂不可读取") from exc
     return {"thread_id": thread_id, "total": len(rows), "evidence": rows,
@@ -396,12 +410,14 @@ async def get_run_evidence(thread_id: str, current_user: User = Depends(get_curr
 
 @router.get("/runs/{thread_id}/evidence/{evidence_id}")
 async def get_run_evidence_item(thread_id: str, evidence_id: str, current_user: User = Depends(get_current_user)):
-    run = _owned_run(thread_id, current_user)
+    run = await _owned_run_async(thread_id, current_user)
     if not re.fullmatch(r"ev-[A-Za-z0-9]{16,80}", evidence_id):
         raise HTTPException(status_code=400, detail="evidence_id 非法")
     is_auditor = getattr(current_user, "role", "user") in {"admin", "auditor"}
     try:
-        row = run_store.get_evidence(thread_id, evidence_id, run.user_id, include_raw=is_auditor)
+        row = await asyncio.to_thread(
+            run_store.get_evidence, thread_id, evidence_id, run.user_id, include_raw=is_auditor
+        )
     except Exception as exc:
         raise HTTPException(status_code=503, detail="证据暂不可读取") from exc
     if not row:
@@ -419,7 +435,7 @@ async def get_probe_target_status(target_id: str, current_user: User = Depends(g
         raise HTTPException(status_code=400, detail="target_id 非法")
     if target_id != settings.PROBE_TARGET_ID:
         raise HTTPException(status_code=404, detail="目标不存在")
-    status = run_store.get_probe_target(target_id)
+    status = await asyncio.to_thread(run_store.get_probe_target, target_id)
     if not status:
         raise HTTPException(status_code=404, detail="目标尚未注册")
     return status

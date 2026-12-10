@@ -100,3 +100,23 @@ async def test_timeout_exc_name_retried():
     r = _FakeRunnable([TimeoutErrorFake(), "ok"])
     res = await ainvoke_with_retry(r, [], base_delay=0.01)
     assert res == "ok" and r.calls == 2
+
+
+# ── 退避抖动 ────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_backoff_has_bounded_jitter(monkeypatch):
+    """退避在 base*2^i 上叠加 ±25% 抖动；多路并发时不再同相位重试。"""
+    slept: list[float] = []
+
+    async def _fake_sleep(delay):
+        slept.append(delay)
+
+    monkeypatch.setattr("src.agent.aiops_llm.asyncio.sleep", _fake_sleep)
+    r = _FakeRunnable([_StatusError(503), _StatusError(503), "ok"])
+    assert await ainvoke_with_retry(r, [], base_delay=1.0, max_attempts=3) == "ok"
+
+    assert len(slept) == 2
+    for delay, base in zip(slept, (1.0, 2.0)):
+        assert base * 0.75 <= delay <= base * 1.25, (delay, base)

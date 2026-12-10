@@ -12,6 +12,7 @@
 """
 
 import asyncio
+import inspect
 import json
 import logging
 import hashlib
@@ -111,6 +112,7 @@ async def load_mcp_tools_safe() -> tuple[list[BaseTool], Optional[str]]:
     collected: list[BaseTool] = []
     failed_servers: list[str] = []
     for name, cfg in settings.MCP_SERVERS.items():
+        sub_client = None
         try:
             sub_client = MultiServerMCPClient(_client_connections({name: cfg}))
             sub_tools = await _with_timeout(
@@ -123,6 +125,10 @@ async def load_mcp_tools_safe() -> tuple[list[BaseTool], Optional[str]]:
         except Exception as se:
             failed_servers.append(name)
             logger.warning("[逐服务] %s 不可用: %s", name, f"{type(se).__name__}: {se}")
+        finally:
+            # 逐个建的子 client 不进缓存，判完即弃，别让引用悬着。
+            if sub_client is not None:
+                _close_client(sub_client, f"degrade({name})")
 
     reset_mcp_client()  # 让下次重试重新整体建连
     if collected:
@@ -196,7 +202,9 @@ async def load_tools_for_config(
         error_msg = f"{type(e).__name__}: {e}"
         logger.warning("per-config 加载 MCP 工具失败(key=%s): %s", cache_key[:40], error_msg)
         # 加载失败时清掉缓存，下次重试会重新建连
-        _config_clients.pop(cache_key, None)
+        stale = _config_clients.pop(cache_key, None)
+        if stale is not None:
+            _close_client(stale, f"failed({cache_key[:40]})")
         return [], error_msg
 
 
@@ -206,14 +214,35 @@ async def load_tools_for_config(
 
 
 def _close_client(client: Any, label: str) -> None:
-    """安全关闭一个 MCP client。"""
+    """释放一个 MCP client。
+
+    注意：MultiServerMCPClient 本身不持有长连接——每次 get_tools / 工具调用
+    都在内部 `create_session()` 里按需建连、退出即拆。因此这里的「关闭」只是
+    丢弃缓存引用；仅当上层换成了带 `aclose`/`close` 的实现时才真的调用它。
+    """
+    close_fn = getattr(client, "aclose", None) or getattr(client, "close", None)
+    if close_fn is None:
+        logger.debug("MCP client (%s) 无长连接，仅丢弃引用", label)
+        return
     try:
-        close_fn = getattr(client, "close", None) or getattr(client, "aclose", None)
-        if close_fn is not None:
-            asyncio.create_task(close_fn())
-            logger.info("已关闭 MCP client (%s)", label)
+        result = close_fn()
     except Exception as e:
         logger.warning("关闭 MCP client (%s) 时出错: %s", label, e)
+        return
+    if inspect.isawaitable(result):
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # 没有运行中的 loop（例如解释器退出阶段）：关掉协程避免警告。
+            result.close()
+            logger.debug("MCP client (%s) 在无事件循环环境跳过异步关闭", label)
+            return
+        try:
+            loop.create_task(result)
+        except Exception as e:
+            logger.warning("调度 MCP client (%s) 关闭任务失败: %s", label, e)
+            return
+    logger.debug("已释放 MCP client (%s)", label)
 
 
 def close_mcp_client() -> None:

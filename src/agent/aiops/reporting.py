@@ -464,6 +464,40 @@ async def finalize_report(state, update):
     return {**update, 'response': response, 'diagnosis': diagnosis, 'investigation_memory': memory}
 
 
+def _mkdir_output(output: Path) -> bool:
+    """同步创建输出目录，供 asyncio.to_thread 调用。"""
+    try:
+        output.mkdir(parents=True, exist_ok=True)
+        return True
+    except OSError:
+        return False
+
+
+def _create_attempt_marker(marker: Path, payload: dict) -> str:
+    """独占创建尝试标记，返回 created / exists / unwritable。
+
+    必须用 'x' 模式原子创建，不能先判存在再写：崩溃点落在付款与 checkpoint
+    提交之间的语义就靠这个排他性保证，改成两步会有竞态。
+    """
+    try:
+        with marker.open('x', encoding='utf-8') as stream:
+            json.dump(payload, stream)
+        return 'created'
+    except FileExistsError:
+        return 'exists'
+    except OSError:
+        return 'unwritable'
+
+
+def _write_attempt_marker(marker: Path, payload: dict) -> bool:
+    """同步覆写尝试标记，供 asyncio.to_thread 调用。"""
+    try:
+        marker.write_text(json.dumps(payload, ensure_ascii=False), encoding='utf-8')
+        return True
+    except OSError:
+        return False
+
+
 async def _model_layout(bundle, thread_id, record, fallback):
     session = _session.get()
     projection = core_fact_projection(bundle)
@@ -475,19 +509,18 @@ async def _model_layout(bundle, thread_id, record, fallback):
         record.update(status='degraded', fallback_reason='missing_report_run_identity')
         return fallback
     marker = session.output / ('report-attempt-' + _hash(thread_id)[:24] + '.json')
-    try:
-        session.output.mkdir(parents=True, exist_ok=True)
-    except OSError:
+    # 目录创建与标记文件写入都是同步文件 IO，在事件循环里做会阻塞整条诊断流。
+    if not await asyncio.to_thread(_mkdir_output, session.output):
         record.update(status='degraded', fallback_reason='report_attempt_record_unwritable')
         return fallback
-    try:
-        # Exclusive creation survives a crash between payment and checkpoint commit.
-        with marker.open('x', encoding='utf-8') as stream:
-            json.dump({'input_sha256': record['input_sha256'], 'status': 'started'}, stream)
-    except FileExistsError:
+    created = await asyncio.to_thread(
+        _create_attempt_marker, marker,
+        {'input_sha256': record['input_sha256'], 'status': 'started'},
+    )
+    if created == 'exists':
         record.update(status='degraded', fallback_reason='previous_report_attempt_not_replayed')
         return fallback
-    except OSError:
+    if created == 'unwritable':
         record.update(status='degraded', fallback_reason='report_attempt_record_unwritable')
         return fallback
     before = {row['number'] for row in session.requests()}
@@ -527,8 +560,10 @@ async def _model_layout(bundle, thread_id, record, fallback):
     finally:
         record['model_outputs'] = trace
         record['request_numbers'] = [row['number'] for row in session.requests() if row['number'] not in before]
-        try:
-            marker.write_text(json.dumps({'input_sha256': record['input_sha256'],
-                'status': record['status'], 'request_numbers': record['request_numbers']}, ensure_ascii=False), encoding='utf-8')
-        except OSError:
+        written = await asyncio.to_thread(
+            _write_attempt_marker, marker,
+            {'input_sha256': record['input_sha256'], 'status': record['status'],
+             'request_numbers': record['request_numbers']},
+        )
+        if not written:
             record.update(status='degraded', fallback_reason='report_attempt_record_update_failed')

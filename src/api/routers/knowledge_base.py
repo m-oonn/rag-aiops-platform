@@ -178,7 +178,7 @@ def _dispatch_document(doc, db, background_tasks):
     db.commit()
     return task.id
 
-MAX_UPLOAD_SIZE = 50 * 1024 * 1024  # 50 MB
+MAX_UPLOAD_SIZE = 50 * 1024 * 1024  # 50 MB，与 legacy 上传入口共用同一上限（见 src/utils/file_security.py）
 
 ALLOWED_EXTENSIONS = {
     ".pdf", ".docx", ".doc", ".xlsx", ".xls", ".csv",
@@ -233,24 +233,14 @@ def _verify_file_signature(content: bytes, ext: str) -> None:
 
 
 def sanitize_filename(filename: str) -> str:
-    """清洗文件名，拒绝路径穿越并移除危险字符。"""
-    if not filename:
-        raise HTTPException(status_code=400, detail="Filename cannot be empty")
+    """清洗文件名，拒绝路径穿越并移除危险字符。
 
-    # 拒绝任何包含路径分隔符或 .. 的文件名
-    if ".." in filename or "/" in filename or "\\" in filename:
-        raise HTTPException(
-            status_code=400, detail="Invalid filename: path traversal detected"
-        )
+    实现已合并到 `src/utils/file_security.py`（全站唯一副本）；这里保留同名
+    函数作为本模块的公开入口，行为不变：非法文件名一律 400。
+    """
+    from src.utils.file_security import assert_safe_filename
 
-    # 仅保留基础名称，防止绝对路径
-    base_name = Path(filename).name
-    if not base_name or base_name in (".", ".."):
-        raise HTTPException(status_code=400, detail="Invalid filename")
-
-    # 移除剩余危险字符
-    safe_name = re.sub(r'[\\/*?:"<>|]', "", base_name)
-    return safe_name
+    return assert_safe_filename(filename)
 
 # --- Endpoints ---
 
@@ -600,12 +590,20 @@ def generate_qa_for_document(
         )
         db.add(qa)
         saved_pairs.append(qa)
-        
+
+    # 原实现是 commit 后 `for qa in saved_pairs: db.refresh(qa)` —— 20 条问答就是 20 次
+    # 单行 SELECT 往返。这里改成 flush 拿到自增主键后一次性 IN 查询回填。
+    # 注意必须在 commit 前取 id：commit 会 expire 全部实例，之后再读 qa.id 又会各发一条
+    # SELECT，等于没优化。
+    db.flush()
+    qa_ids = [qa.id for qa in saved_pairs]
     db.commit()
-    for qa in saved_pairs:
-        db.refresh(qa)
-        
-    return saved_pairs
+
+    refreshed = {
+        row.id: row
+        for row in db.query(GeneratedQAPair).filter(GeneratedQAPair.id.in_(qa_ids)).all()
+    }
+    return [refreshed[qa_id] for qa_id in qa_ids]
 
 from fastapi.responses import StreamingResponse
 import io

@@ -231,7 +231,11 @@ def create_app() -> FastAPI:
                 try:
                     await aiops.shutdown_diagnoses()
                 finally:
-                    await aiops.aiops_service.close()
+                    try:
+                        await aiops.aiops_service.close()
+                    finally:
+                        from src.agent.mcp_client import close_all_clients
+                        close_all_clients()
 
     app = FastAPI(
         title=settings.APP_NAME,

@@ -1,12 +1,18 @@
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker, declarative_base
+from sqlalchemy.pool import StaticPool
 from src.settings import settings
 
 _is_sqlite = "sqlite" in settings.DATABASE_URL
+# 内存库默认 SingletonThreadPool，每个线程各拿一条连接、各是一个空库；
+# 一旦有代码用 asyncio.to_thread 调用同步 ORM，就会报 "no such table"。
+# 用 StaticPool 让所有线程共享同一条内存连接（测试与工具脚本场景）。
+_is_memory_sqlite = _is_sqlite and ":memory:" in settings.DATABASE_URL
 
 engine = create_engine(
     settings.DATABASE_URL,
-    connect_args={"check_same_thread": False} if _is_sqlite else {}
+    connect_args={"check_same_thread": False} if _is_sqlite else {},
+    **({"poolclass": StaticPool} if _is_memory_sqlite else {}),
 )
 
 
