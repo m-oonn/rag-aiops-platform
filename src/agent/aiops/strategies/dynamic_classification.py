@@ -596,7 +596,97 @@ def _local_respond(
         )
     else:
         report += "_——以上判断都基于本次真实采集的证据，可在证据时间线里逐条核对。_"
-    return {"response": report}
+    # 兜底分支原本只回 response,前端因此拿不到 diagnosis/investigation,
+    # 报告页退化成"等待诊断结果"。这里补上结构化结论(不做引用核验,如实标为未确认)。
+    localized = bool(top) and not top_unsupported and top["probability"] >= _RESPOND_CONFIDENCE_FLOOR \
+        and not has_sufficiency_issue
+    diagnosis, memory = _fallback_diagnosis(
+        state, ranked, top, localized=localized, sufficiency_note=sufficiency_note,
+        availability=availability)
+    return {"response": report, "diagnosis": diagnosis, "investigation_memory": memory}
+
+
+def _fallback_hypothesis_rows(ranked: List[dict]) -> List[dict]:
+    """把假设空间快照映射成前端可读的候选行（结论未核验，只标关系与状态）。"""
+    rows: List[dict] = []
+    for hypothesis in ranked:
+        support = _hypothesis_has_support(hypothesis)
+        raw_status = hypothesis.get("status")
+        if raw_status == "falsified":
+            status = "excluded"
+        elif raw_status == "confirmed":
+            status = "confirmed"
+        elif support:
+            status = "supported"
+        else:
+            status = "unresolved"
+        contradicted = not support and hypothesis.get("falsified_step") is not None
+        rows.append({
+            "id": hypothesis["id"],
+            "explanation": hypothesis.get("name") or hypothesis.get("description", ""),
+            "status": status,
+            "relation": "support" if support else ("contradict" if contradicted else "neutral"),
+            "birth_step": hypothesis.get("birth_step") or 0,
+            "probability": round(float(hypothesis.get("probability") or 0.0), 4),
+        })
+    return rows
+
+
+def _fallback_diagnosis(
+    state: PlanExecuteState, ranked: List[dict], top: Optional[dict], *,
+    localized: bool, sufficiency_note: Optional[str], availability: List[dict],
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """构造与 diagnosis_result 同形的兜底结论；本分支没有引用级核验，故 evidence 为空。"""
+    missing = [item.get("label") for item in availability if not item.get("available")]
+    alternatives = _fallback_hypothesis_rows(ranked)[:5]
+    if localized and top:
+        conclusion = f"最像 {top['name']}（把握 {top['probability']:.0%}），直接原因尚待核验"
+    elif top and top.get("name"):
+        conclusion = "未定位根因：现有观测不足以确认任何一条假设"
+    else:
+        conclusion = "未定位根因：本次没有形成可区分的假设"
+    limitations = ["本结论由本地兜底策略生成，未做引用级核验，不包含可逐条引用的证据编号。"]
+    if sufficiency_note:
+        limitations.insert(0, sufficiency_note)
+    if missing:
+        limitations.append("本次缺少以下证据源：" + "、".join(missing) + "。")
+    questions: List[dict] = []
+    if top and not localized:
+        questions.append({
+            "id": "gap-unverified-cause",
+            "question": f"「{top['name']}」的把握只有 {top['probability']:.0%}，还需要哪些观测才能确认或排除它？",
+            "limitation": sufficiency_note or "当前步骤没有取得能区分这几类问题的观测。",
+        })
+    if missing:
+        questions.append({
+            "id": "gap-missing-sources",
+            "question": "补齐缺失的证据源后，结论是否会改变？",
+            "limitation": "缺少证据源：" + "、".join(missing) + "。",
+        })
+    stop_reason = "排查在根因未确认时结束：报告只给出候选排序与步骤摘要，未经核验。"
+    diagnosis = {
+        "version": 1, "kind": "localized_fault" if localized else "unlocated",
+        "root_cause_code": "", "cause_subject": "",
+        "target_id": settings.PROBE_TARGET_ID,
+        "hypothesis_id": top["id"] if localized and top else "",
+        "scope": state.get("input", ""),
+        "conclusion": conclusion,
+        "evidence": [], "alternatives": alternatives,
+        "observed_findings": [], "observation_notes": [],
+        "observation_conflicts": [], "recommendations": [],
+        "unresolved_questions": questions,
+        "validation_issues": [], "contradictions": [],
+        "limitations": limitations, "stop_reason": stop_reason,
+    }
+    tracking = {"version": 4, "config": {}, "leading_id": top["id"] if top else "",
+                "identity_issues": [], "candidates": alternatives, "events": []}
+    memory = {
+        "hypothesis_tracking": tracking, "alternatives": alternatives,
+        "unresolved_questions": questions, "validation_issues": [],
+        "observed_findings": [], "evidence_summaries": [],
+        "blocked_reason": sufficiency_note or "", "stop_reason": stop_reason,
+    }
+    return diagnosis, memory
 
 
 def _maybe_create_judge_llm() -> Any | None:

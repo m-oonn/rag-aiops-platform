@@ -144,6 +144,24 @@ def test_format_note_marks_available_and_absent():
     assert format_availability_note(None) == ""
 
 
+def test_metric_backend_reachable_but_no_samples_reports_degraded():
+    """Prometheus 连得上但没取到采样:是"降级",不是"未核验"也不是"缺席"。"""
+    tools = _tools("query_cpu_metrics", "search_log")
+    checks = [
+        {"tool": "query_cpu_metrics", "status": "unavailable",
+         "reason": "Prometheus 查询未返回有效数值采样",
+         "checked_at": "2026-12-10T08:00:00Z"},
+        {"tool": "search_log", "status": "success", "checked_at": "2026-12-10T08:00:00Z"},
+    ]
+    snap = source_availability(tools, checks)
+    metrics = next(s for s in snap if s["source"] == "metrics")
+    assert metrics["status"] == "degraded"
+    note = format_availability_note(snap)
+    assert "指标(Prometheus)：降级（已调用，但未取到有效数据）" in note
+    # 降级源不算缺席:它有工具、发出过调用,只是本次无采样
+    assert "指标(Prometheus)" not in missing_source_labels(tools)
+
+
 def test_local_respond_annotates_evidence_sources():
     """报告应含证据来源小节,并在 diagnostic_meta 里记录缺席源。"""
     availability = source_availability(_tools("query_cpu_metrics", "search_log"))

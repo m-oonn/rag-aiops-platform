@@ -129,7 +129,11 @@ def source_availability(tools: Iterable[Any] | None, checks: list | None = None)
             else 'permission_denied' if any(s in reason for s in ('permission', 'access_denied', 'accessdenied'))
             else 'stale' if 'expired' in reason or 'stale' in reason
             else 'offline' if 'offline' in reason or 'connection' in reason
-            else 'callable' if status == 'success' else 'unavailable')
+            else 'callable' if status == 'success'
+            # 工具在、调用也发出去了,但没取到有效数据(如 Prometheus 无采样):
+            # 这是降级而非"未核验",报告必须如实区分。
+            else 'degraded' if status == 'unavailable' and item['available']
+            else 'unavailable')
     return snapshot
 
 
@@ -160,6 +164,7 @@ def format_availability_note(availability: List[dict] | None) -> str:
         'permission_denied': '无权限',
         'stale': '凭证过期',
         'offline': '不可达',
+        'degraded': '降级（已调用，但未取到有效数据）',
     }
     lines = []
     for item in availability:

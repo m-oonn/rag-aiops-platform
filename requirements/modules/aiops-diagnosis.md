@@ -409,7 +409,7 @@ stateDiagram-v2
 
 ---
 
-### REQ-DIAG-009 证据来源可用性：6+1 个来源、7 种状态、缺了就写在报告里
+### REQ-DIAG-009 证据来源可用性：6+1 个来源、8 种状态、缺了就写在报告里
 
 **角色**：experience
 
@@ -432,9 +432,9 @@ stateDiagram-v2
 - `host_probe` 在 `PROBE_ENABLED=false` 时**直接跳过不展示**（`src/agent/aiops/evidence_sources.py:57-63`，注释：不要让它显示成"降级"）。
 - `diagnostic` **只在工具实际加载时才出现**（`src/agent/aiops/evidence_sources.py:73-81`）。
 
-**状态取值共 7 个**：`registered`（默认，未核验）/ `callable` / `unavailable` / `authentication_failed` / `permission_denied` / `stale` / `offline`（`src/agent/aiops/evidence_sources.py:49-97`）。映射规则按错误串关键字：含 `401/403/auth` → `authentication_failed`；含 `permission/access_denied/accessdenied` → `permission_denied`；含 `expired/stale` → `stale`；含 `offline/connection` → `offline`；成功 → `callable`；其它 → `unavailable`（`src/agent/aiops/evidence_sources.py:92-95`）。
+**状态取值共 8 个**：`registered`（默认，未核验）/ `callable` / `degraded` / `unavailable` / `authentication_failed` / `permission_denied` / `stale` / `offline`（`src/agent/aiops/evidence_sources.py:49-97`）。映射规则按错误串关键字：含 `401/403/auth` → `authentication_failed`；含 `permission/access_denied/accessdenied` → `permission_denied`；含 `expired/stale` → `stale`；含 `offline/connection` → `offline`；成功 → `callable`；工具已加载但本次调用返回 `unavailable`（服务在、数据没取到，如 Prometheus 无有效采样）→ `degraded`；其它 → `unavailable`（`src/agent/aiops/evidence_sources.py:128-134`）。
 
-**写进报告**：`format_availability_note` 渲染 `## 证据来源` 段落，未验证的显示「已注册（未核验）」（`src/agent/aiops/evidence_sources.py:118-126`）。executor 还会注入一段警告，要求"必须如实说明该项无真实数据，不得用通用经验顶替"（`src/agent/aiops/evidence_sources.py:105-115`）。
+**写进报告**：`format_availability_note` 渲染 `## 证据来源` 段落，未验证的显示「已注册（未核验）」，`degraded` 显示「降级（已调用，但未取到有效数据）」（`src/agent/aiops/evidence_sources.py:167-186`）。executor 还会注入一段警告，要求"必须如实说明该项无真实数据，不得用通用经验顶替"（`src/agent/aiops/evidence_sources.py:150-164`）。
 
 **知识库引用单独成段**：输出 `## 参考知识库`，并注明"以上内容仅用于排查方向参考，现场指标、日志和变更证据优先"（`src/agent/aiops/evidence_sources.py:129-176`）；只认 `data_source=='knowledge_base'` 的结果，正文截 1200 字、最多 6 条（`src/agent/aiops/evidence_sources.py:179-229`）。
 
@@ -607,7 +607,7 @@ stateDiagram-v2
 | 判定枚举 4 字段硬约束 | 是 | 是 | 结论正确率 10/15 |
 | MCP 两层降级 | 是 | 是 | 否 |
 | `PROBE_ENABLED` 移除 4 个原生探测工具 | 是 | 随开关 | 否 |
-| 证据来源可用性 7 状态 | 是 | 是（默认 4 个来源） | 否 |
+| 证据来源可用性 8 状态（含 `degraded` 降级） | 是 | 是（默认 4 个来源） | 否 |
 | 受管运行（建 run + sqlite checkpoint） | 是 | **否**（三开关全关） | 是（在受管配置下跑过） |
 | 默认配置跨重启恢复 | **否**（MemorySaver） | — | — |
 | HITL 挂起 | 是 | **否** | 否 |
