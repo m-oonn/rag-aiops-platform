@@ -4,6 +4,8 @@
 
 Probe 只读采集当前 Windows 目标的服务、进程、端口、资源、白名单日志和配置依赖探测。它没有 `exec`、PowerShell、写文件或服务控制协议；高风险动作继续走 Termcp。
 
+**本机网络快检**读取登记的 `PROBE_TARGET_ID` 的网卡、默认路由、DNS 与采集器账号的手动代理。可选在后端设置 `PROBE_NETWORK_BASELINE_DEPENDENCY`，值应当是该 Probe 的 `dependencies` 中已登记的名字（不是网址）；若要核对 HTTPS，依赖应登记 HTTPS 健康路径。留空只读配置。网关和代理配置不等于连通性，单一目标通过也不代表整网正常。使用快照需网关与采集器都支持 `network` 操作。
+
 1. 在目标机安装 `pywin32` 和项目依赖，创建 `C:\ProgramData\RagAIOpsProbe\config.toml`、`token`、`ca.pem`。配置格式参见 [windows-probe-config.example.toml](windows-probe-config.example.toml)。
 2. 用管理员 PowerShell 执行 `python scripts/windows_probe.py validate`，确认目标名、白名单服务和依赖均正确。
 3. 安装服务：`python scripts/windows_probe.py install`；启动：`Start-Service RagAIOpsProbe`。安装会将 Python、必要依赖及 Probe 代码复制到 ProgramData 下独立的 `runtime-*` 目录，避免服务从普通用户可修改的开发目录加载代码。服务账户固定为 Windows `LocalService`；管理员和 SYSTEM 可以修改部署文件，LocalService 只能读取配置、token 和运行时，在 spool 子目录拥有写权限。ACL 失败会终止安装，已有服务不会被覆盖。Probe 主动连接网关，不监听本机端口。
