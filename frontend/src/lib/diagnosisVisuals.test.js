@@ -191,6 +191,16 @@ describe("readable diagnosis without changing the source", () => {
     expect(config.result).toBe("下游端口：4634 · 下游请求超时（秒）：0.5 · custom_key：7");
     expect(readableText("NotControlledStop controlled_stop_extra")).toBe("NotControlledStop controlled_stop_extra");
   });
+  it("distinguishes non-HTTP log statuses and preserves operation and error codes", () => {
+    const data = { operation: "replace_directory", status: "failed", error_domain: "win32", error_code: 5 };
+    const [installer, other, http] = logEvents({ lines: [data,
+      { status: 500, error_domain: "fixture" }, { event: "request_completed", status: "503" }] });
+    expect(installer.label).toBe("替换安装目录");
+    expect(installer.text).toBe("状态：失败 · 错误：win32 5");
+    expect(installer.data).toEqual(data);
+    expect(other.text).toBe("状态：500");
+    expect(http.text).toBe("HTTP 503");
+  });
   it("keeps negation and uncertainty in shortened candidate headings", () => {
     const [candidate] = visualCandidates({ candidates: [{ explanation: "worker 可能从未启动或启动失败（而非停止后退出）", status: "excluded" }] });
     expect(candidate.text).toBe("后台任务进程 可能从未启动或启动失败");

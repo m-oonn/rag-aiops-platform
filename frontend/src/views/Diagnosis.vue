@@ -68,12 +68,40 @@ const selectedEvidence = ref(null),
   resumeBusy = ref(false),
   restoreBusy = ref(false);
 const startBusy = ref(false);
+const runStartedAt = ref(null),
+  progressNow = ref(Date.now());
+let progressTimer;
 const abortController = ref(null),
   loadVersion = ref(0),
   doneCount = computed(() => steps.value.filter((step) => step.done).length);
 let refreshTimer;
 let auditVersion = 0, evidenceVersion = 0, runReadVersion = 0, evidenceEventVersion = 0, stepEventVersion = 0, stoppedReading = false;
 let startAttempt = 0;
+const quickExamples = [
+  "检查一下本机网络是否正常",
+  "检查 https://www.python.org/ 是否可达",
+  "支付接口从 09:00 开始间歇返回 503",
+];
+const runElapsedLabel = computed(() => {
+  if (!runStartedAt.value) return "刚刚开始";
+  const seconds = Math.max(0, Math.floor((progressNow.value - runStartedAt.value) / 1000));
+  return seconds < 60 ? `已用 ${seconds} 秒` : `已用 ${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
+});
+const progressEvidenceLabel = computed(() => evidence.value.length ? `已取得 ${evidence.value.length} 条现场证据` : "尚未取得现场证据");
+const progressStepsLabel = computed(() => steps.value.length
+  ? `已完成 ${doneCount.value}/${steps.value.length} 项`
+  : "正在确定检查范围");
+function startProgressClock() {
+  clearInterval(progressTimer);
+  runStartedAt.value = Date.now();
+  progressNow.value = runStartedAt.value;
+  progressTimer = setInterval(() => { progressNow.value = Date.now(); }, 1000);
+}
+function stopProgressClock() { clearInterval(progressTimer); progressTimer = undefined; }
+function chooseExample(example) {
+  query.value = example;
+  warning.value = "";
+}
 function stopRefresh() { clearTimeout(refreshTimer); }
 function scheduleRefresh() {
   stopRefresh();
@@ -207,6 +235,7 @@ function onEvent(event) {
       if (Object.hasOwn(event, "response")) report.value = event.response || "";
       runStatusValue.value = "completed";
       statusText.value = event.message || "诊断完成";
+      stopProgressClock();
       approval.value = null;
       saveLocal("completed");
       refreshRunDetails();
@@ -270,6 +299,7 @@ async function start() {
   const sessionId = `web-${crypto.randomUUID()}`;
   runStatusValue.value = "running";
   statusText.value = "正在连接诊断服务";
+  startProgressClock();
   try {
     await stream(
       "/aiops",
@@ -416,6 +446,8 @@ function applyRun(run) {
   if (["running", "approved", "rejected", "completed", "failed", "pending_terminal"].includes(run.status)) clearReviewDraft();
   report.value = run.report || "";
   runStatusValue.value = run.status || "idle";
+  if (runStatusValue.value === "running" && !runStartedAt.value) startProgressClock();
+  if (runStatusValue.value !== "running") stopProgressClock();
   statusText.value = runStatus(runStatusValue.value);
   diagnosis.value = run.diagnosis || null;
   investigation.value = run.investigation || null;
@@ -547,6 +579,9 @@ function resetQuery(draft) {
   warning.value = "";
   terminalUrl.value = "";
   statusText.value = "";
+  stopProgressClock();
+  runStartedAt.value = null;
+  progressNow.value = Date.now();
   usage.value = null;
   selectedEvidence.value = null;
   evidenceError.value = "";
@@ -599,7 +634,7 @@ watch(
   },
   { immediate: true },
 );
-onUnmounted(() => { stopRefresh(); loadVersion.value += 1; abortController.value?.abort(); abortController.value = null; });
+onUnmounted(() => { stopRefresh(); stopProgressClock(); loadVersion.value += 1; abortController.value?.abort(); abortController.value = null; });
 </script>
 
 <template>
@@ -615,6 +650,7 @@ onUnmounted(() => { stopRefresh(); loadVersion.value += 1; abortController.value
           <span id="diagnosis-hint" class="muted">写清受影响的服务、出现时间和错误表现，便于核对现场证据。</span>
           <textarea id="diagnosis-query" v-model="query" maxlength="12000" aria-describedby="diagnosis-hint"
             placeholder="例如：支付接口从 09:00 开始间歇返回 503" :disabled="inputLocked" required />
+          <div class="quick-examples" aria-label="快速填写示例"><span>可以直接问：</span><button v-for="example in quickExamples" :key="example" type="button" class="example-chip" :disabled="inputLocked" @click="chooseExample(example)">{{ example }}</button></div>
         </label>
         <div class="form-settings">
           <label class="check-label terminal-control"><input v-model="terminalEnabled" type="checkbox" :disabled="inputLocked || !terminalAvailable" aria-describedby="terminal-scope" />启用受控终端</label>
@@ -639,7 +675,7 @@ onUnmounted(() => { stopRefresh(); loadVersion.value += 1; abortController.value
     </div>
     <section v-else class="diagnosis-output" aria-label="本次诊断">
       <div class="run-strip">
-        <span :class="['status', tone(runStatusValue)]" role="status">{{ runStatus(runStatusValue) }}</span>
+        <div class="run-state"><span :class="['status', tone(runStatusValue)]" role="status">{{ runStatus(runStatusValue) }}</span><span v-if="runStatusValue === 'running'" class="run-elapsed">{{ runElapsedLabel }}</span></div>
         <div class="actions">
           <button v-if="runStatusValue === 'running' && !restoreBusy" class="button" @click="stopReading">暂停读取进度</button>
           <button v-else-if="threadId" :class="['button', { primary: ['disconnected', 'unavailable'].includes(runStatusValue) }]" :disabled="restoreBusy || resumeBusy" @click="restore(threadId)">
@@ -652,6 +688,7 @@ onUnmounted(() => { stopRefresh(); loadVersion.value += 1; abortController.value
         <p v-if="threadId" class="muted">诊断编号：<code>{{ threadId }}</code></p>
       </details>
       <p v-if="statusText && statusText !== runStatus(runStatusValue) && !warning" class="run-message muted">{{ statusText }}</p>
+      <div v-if="runStatusValue === 'running'" class="progress-summary" role="status" aria-live="polite"><span>{{ progressStepsLabel }}</span><span>{{ progressEvidenceLabel }}</span><span>服务端仍在运行，可离开后从“最近诊断”继续查看</span></div>
       <div v-if="warning" class="inline-feedback" role="alert">{{ warning }}</div>
       <section v-if="!restoreBusy && runStatusValue === 'pending_terminal'" class="decision-panel" aria-labelledby="terminal-heading" :aria-busy="resumeBusy">
         <h2 id="terminal-heading">终端命令待审批</h2>
@@ -731,7 +768,15 @@ onUnmounted(() => { stopRefresh(); loadVersion.value += 1; abortController.value
 .diagnosis-compose .source-list { margin: 0; background: #f5f8fc; }
 .section-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; }
 .section-heading h2, .decision-panel h2 { margin: 0; font-size: 16px; }
-.run-strip { justify-content: space-between; gap: 8px; padding: 8px 12px; background: #fff; border: 1px solid var(--desk-line); border-radius: 8px; }
+.run-strip { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; background: #fff; border: 1px solid var(--desk-line); border-radius: 8px; }
+.run-state { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.run-elapsed { color: #53687d; font-size: 13px; font-variant-numeric: tabular-nums; }
+.progress-summary { display: flex; flex-wrap: wrap; gap: 8px 16px; margin: 8px 0 12px; padding: 10px 12px; border: 1px solid #d6e3f0; border-radius: 8px; background: #f5f9fd; color: #405a73; font-size: 13px; }
+.progress-summary span + span { border-inline-start: 1px solid #c9d9e8; padding-inline-start: 16px; }
+.quick-examples { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; color: #53687d; font-size: 12px; }
+.example-chip { border: 1px solid #cbd9e8; border-radius: 999px; padding: 5px 9px; background: #f5f9fd; color: #245887; cursor: pointer; font: inherit; text-align: left; }
+.example-chip:hover:not(:disabled) { border-color: #4f8bc4; background: #eaf3fc; }
+.example-chip:disabled { cursor: not-allowed; opacity: .6; }
 .run-context { padding: 8px 0 10px; overflow-wrap: anywhere; color: #495d72; }
 .run-context summary { cursor: pointer; width: fit-content; }
 .run-context p { margin: 8px 0; }

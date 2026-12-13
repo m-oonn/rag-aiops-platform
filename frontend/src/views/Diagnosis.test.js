@@ -36,6 +36,18 @@ beforeEach(() => {
   });
 });
 afterEach(() => { wrapper?.unmount(); vi.useRealTimers(); });
+it("offers runnable examples at the entry and exposes progress while a run is active", async () => {
+  mocks.route.query = { new: "1" };
+  mocks.stream.mockImplementation(() => new Promise(() => {}));
+  await mountView();
+  const example = wrapper.get(".example-chip");
+  await example.trigger("click");
+  expect(wrapper.get("#diagnosis-query").element.value).toContain("本机网络");
+  await wrapper.get("form").trigger("submit");
+  await flushPromises();
+  expect(wrapper.get(".run-elapsed").text()).toContain("已用");
+  expect(wrapper.get(".progress-summary").text()).toContain("服务端仍在运行");
+});
 const mountView = async () => {
   wrapper = mount(Diagnosis, { global: { stubs: { Modal: { props: ["modelValue"], template: '<div v-if="modelValue" role="dialog"><slot /></div>' } } } });
   await flushPromises();

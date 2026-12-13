@@ -10,6 +10,111 @@ let wrapper;
 beforeEach(() => { sessionStorage.clear(); session.user = { id: 7, role: "user" }; });
 afterEach(() => { wrapper?.unmount(); vi.useRealTimers(); });
 describe("diagnosis workspace interactions", () => {
+  it("shows the quick report without candidate or deep report sections and opens the same evidence", async () => {
+    wrapper = mount(DiagnosisWorkspace, { props: { ...props, diagnosis: {
+      kind: "healthy_within_scope", conclusion: "站点入口可访问", limitations: ["未验证浏览器挂载"],
+      quick_checks: [{ label: "https://example.com/", result: "HTTP 200", elapsed_ms: 12, evidence_id: evidence[0].evidence_id }],
+    } } });
+    expect(wrapper.get("h2").text()).toBe("站点入口可访问");
+    expect(wrapper.get("table").text()).toContain("HTTP 200");
+    expect(wrapper.get("table").text()).toContain("12 ms");
+    expect(wrapper.text()).toContain("未验证浏览器挂载");
+    expect(wrapper.text()).not.toContain("候选原因");
+    expect(wrapper.text()).not.toContain("模型原始叙述");
+    await wrapper.get('button[aria-label="查看证据：https://example.com/"]').trigger("click");
+    expect(wrapper.get(".evidence-heading").text()).toContain("E01");
+  });
+  it.each([
+    ["evaluation_budget_exceeded", false, "本次诊断到达评测预算限制", "确认新的评测额度"],
+    ["model_request_failed", true, "等待模型服务响应超时", "确认模型服务可用"],
+  ])("explains %s on the report tab and links the retained observations", async (code, timedOut, title, advice) => {
+    const recorded = { ...evidence[0], kind: "dependency_probe", summary: JSON.stringify({
+      dependency: "edge", tcp: "ok", http: { status: 503 },
+    }) };
+    wrapper = mount(DiagnosisWorkspace, { props: { ...props, status: "running", evidence: [recorded] } });
+    await wrapper.setProps({ status: "failed", diagnosis: { kind: "unlocated", failure: {
+      code, timed_out: timedOut, message: "已保留现场证据，未完成诊断。",
+    } } });
+    const section = wrapper.get('[aria-label="诊断中断说明"]');
+    expect(section.get("h2").text()).toBe(title);
+    expect(section.text()).toContain(advice);
+    expect(section.text()).toContain("503");
+    await section.get("button").trigger("click");
+    expect(wrapper.get(".evidence-heading").text()).toContain("E01");
+  });
+  it("names the cited configuration field and folds unresolved questions by default", () => {
+    const [log, ...rest] = evidence;
+    const scope = { service: "localapp", field: "max_attempts" };
+    wrapper = mount(DiagnosisWorkspace, { props: { ...props,
+      evidence: [{ ...log, kind: "text_logs" }, ...rest], diagnosis: {
+        kind: "confirmed_cause", root_cause_code: "configuration_value_rejected", cause_subject: "localapp",
+        evidence: [{ evidence_id: log.evidence_id }], observed_findings: [{
+          code: "configuration_error_log_matches_snapshot", scope, evidence_id: log.evidence_id,
+        }], recommendations: [{ scope, action: "修正配置" }],
+      } } });
+    expect(wrapper.get("h2").text()).toBe("localapp 拒绝了配置 max_attempts");
+    expect(wrapper.get(".action-row summary").text()).toContain("重新加载后复测原入口");
+    expect(wrapper.get(".finding-columns details").attributes("open")).toBeUndefined();
+  });
+  it("puts the next action directly below the quick conclusion, before the evidence table", () => {
+    wrapper = mount(DiagnosisWorkspace, { props: { ...props, diagnosis: {
+      conclusion: "这个网页找不到（HTTP 404）", quick_advice: "先核对网址。",
+      quick_checks: [{ label: "https://example.com/missing", result: "HTTP 404" }],
+    } } });
+    const report = wrapper.get('[aria-label="快速检查结果"]').element;
+    expect(Array.from(report.children).map(el => el.tagName)).toEqual(["H2", "P", "DIV"]);
+    expect(report.children[1].textContent).toBe("先核对网址。");
+  });
+  it("leads with verified homepage and page responses even when root cause is unlocated", async () => {
+    const site = (entry, path, status) => {
+      const url = `https://example.com${path}`;
+      return { ...entry, source: "site_probe", target_id: `site:${url}`, kind: "website_check", fresh: false,
+        summary: JSON.stringify({ url, final_url: url, reachable: true, http_status: status, response_ms: 12 }) };
+    };
+    const sites = [site(evidence[0], "/", 200), site(evidence[1], "/missing", 404)];
+    wrapper = mount(DiagnosisWorkspace, { props: { ...props, evidence: sites, diagnosis: { kind: "unlocated" } } });
+    expect(wrapper.get("h2").text()).toBe("这个网页找不到（HTTP 404），同站首页有响应");
+    expect(wrapper.get("table").text()).toMatch(/HTTP 200.*HTTP 404/);
+    expect(wrapper.text()).toContain("从首页搜索目标内容");
+    expect(wrapper.text()).toContain("不代表当前状态");
+    expect(wrapper.text()).toContain("不能据此判断整站或本机网络都正常");
+    expect(wrapper.get("summary").text()).toContain("完整报告与技术详情");
+    await wrapper.get('button[aria-label="查看证据：https://example.com/missing"]').trigger("click");
+    expect(wrapper.get(".evidence-heading").text()).toContain("E02");
+    await wrapper.get("#diagnosis-tab-report").trigger("click");
+    for (const wrong of [
+      { ...sites[1], source: "model" },
+      { ...sites[1], target_id: "site:https://another.example/missing" },
+      site(evidence[1], "/missing", 503),
+    ]) {
+      await wrapper.setProps({ evidence: [sites[0], wrong] });
+      expect(wrapper.find("table").exists()).toBe(false);
+    }
+    await wrapper.setProps({ evidence: [...sites, evidence[2]] });
+    expect(wrapper.find("table").exists()).toBe(false);
+  });
+  it("shows the log preview boundary, failed operation and version readback without claiming recovery", async () => {
+    const log = { ...evidence[0], kind: "text_logs", summary: JSON.stringify({ service: "installer",
+      _summary_limited: true, lines: [
+        JSON.stringify({ attempt: "B", operation: "extract_package", status: "failed", error_domain: "zipfile", error_code: "BadZipFile" }),
+        JSON.stringify({ attempt: "C", operation: "verify_version", status: "not_recovered", version: "1.0", expected: "2.0" }),
+      ] }) };
+    wrapper = mount(DiagnosisWorkspace, { props: { ...props, evidence: [log] } });
+    await wrapper.get("#diagnosis-tab-evidence").trigger("click");
+    const detail = wrapper.get('[aria-label="当前证据详情"]');
+    expect(detail.text()).toContain("发现异常");
+    expect(detail.text()).toContain("仅展示部分日志内容，不代表完整记录");
+    expect(detail.text()).toContain("解包");
+    expect(detail.text()).toContain("尝试：B");
+    expect(detail.text()).toContain("错误：zipfile BadZipFile");
+    expect(detail.text()).toContain("状态：未恢复");
+    expect(detail.text()).toContain("实测版本：1.0；预期：2.0");
+    expect(detail.text()).not.toContain("HTTP failed");
+    const full = JSON.parse(log.summary);
+    delete full._summary_limited;
+    await wrapper.setProps({ evidence: [{ ...log, summary: JSON.stringify(full) }] });
+    expect(detail.text()).not.toContain("仅展示部分日志内容");
+  });
   it("opens the right evidence group and exact record from the charts", async () => {
     wrapper = mount(DiagnosisWorkspace, { props });
     const bars = wrapper.get('[aria-label="证据分布柱状图"]');

@@ -111,13 +111,28 @@ export function reportQuestions(diagnosis = {}) {
       reason: alternative?.critical === false ? alternative.noncritical_reason : "" }];
   });
 }
+const installerOperations = new Map([
+  ["replace_directory", "替换安装目录"], ["extract_package", "解包"], ["verify_version", "核对安装版本"],
+]);
+const installerStatuses = new Map([
+  ["failed", "失败"], ["succeeded", "成功"], ["not_recovered", "未恢复"], ["passed", "通过"],
+]);
 export function logEvents(payload) {
   return (Array.isArray(payload?.lines) ? payload.lines : []).map((line, index) => {
     const data = parsePayload(line);
     const labels = { service_started: "服务启动", shutdown_requested: "收到停止请求", service_exited: "服务退出", request_completed: "请求完成" };
+    const operation = installerOperations.get(data?.operation);
+    const httpStatus = data?.http_status ?? (data?.event === "request_completed" ? data.status : null);
+    const status = /^[1-5][0-9]{2}$/.test(String(httpStatus)) ? `HTTP ${httpStatus}`
+      : data?.status != null ? `状态：${(operation && installerStatuses.get(data.status)) || readableText(data.status)}` : "";
     return { index, data, time: data?.at || data?.timestamp || "",
-      label: labels[data?.event] || "日志记录",
-      text: data ? [data.status != null && `HTTP ${data.status}`, readableText(data.message || data.msg || ""), readableText(data.reason || ""),
+      label: operation || labels[data?.event] || "日志记录",
+      text: data ? [!operation && data.operation && `操作：${readableText(data.operation)}`,
+        operation && data.attempt != null && `尝试：${readableText(data.attempt)}`, status,
+        data.operation === "verify_version" && data.expected != null &&
+          `实测版本：${data.version == null ? "未读取到" : readableText(data.version)}；预期：${readableText(data.expected)}`,
+        data.error_code != null && `错误：${readableText(data.error_domain || "")} ${readableText(data.error_code)}`.trim(),
+        readableText(data.message || data.msg || ""), readableText(data.reason || ""),
         data.listen_port != null && `监听端口 ${data.listen_port}`,
         data.upstream_request?.phase && `阶段：${readableText(data.upstream_request.phase)}`,
         data.upstream_request?.connection_established === false && "连接未建立",
@@ -203,7 +218,8 @@ export function evidenceRows(items = [], investigation = {}) {
       (kind === "port_check" && Array.isArray(payload?.open_ports) && payload.open_ports.length === 0) ||
       (kind === "service_health" && payload?.healthy === false) ||
       (kind === "api_endpoint" && (payload?.reachable === false || payload?.http_status >= 400)) ||
-      logEvents(payload).some((event) => event.data?.status >= 400);
+      (kind === "text_logs" && logEvents(payload).some(({ data }) => data?.status >= 400 || data?.http_status >= 400 ||
+        (installerOperations.has(data?.operation) && ["failed", "not_recovered"].includes(data?.status))));
     const kindLabel = operationNames[kind] || "现场记录";
     rows.set(id, { id, kind, kindLabel, payload, subject, port, time: item.collected_at || extra.collected_at || "",
       title: [subject ? serviceLabel(subject) : (port != null ? `端口 ${port}` : ""), kindLabel].filter(Boolean).join(" · "),
@@ -333,10 +349,16 @@ export function visualCandidates(investigation = {}, diagnosis = {}, hypotheses 
 export function reportOverview(diagnosis = {}, rows = []) {
   const kind = diagnosis?.kind;
   const code = kind === "confirmed_cause" ? diagnosis.root_cause_code : "";
+  const configuration = objectRows(diagnosis?.observed_findings).find(finding =>
+    finding.code === 'configuration_error_log_matches_snapshot' && finding.scope?.service && finding.scope?.field
+      && (!diagnosis?.cause_subject || finding.scope.service === diagnosis.cause_subject)
+      && evidenceIds(diagnosis?.evidence).includes(finding.evidence_id));
   const titles = {
     downstream_stopped_after_request: ["下游服务停止，业务请求失败", "下游服务收到停止请求后退出"],
     configured_downstream_endpoint_mismatch: ["应用连接到了错误的下游地址", "应用连接地址与登记地址不一致"],
-    configuration_value_rejected: ["应用无法使用当前配置", "配置值被应用拒绝"],
+    configuration_value_rejected: [configuration
+      ? `${configuration.scope.service} 拒绝了配置 ${configuration.scope.field}`
+      : "应用无法使用当前配置", "配置值被应用拒绝"],
     registered_service_stopped: [`${serviceLabel(diagnosis?.cause_subject || "服务")}已停止，对应访问不可用`, "当前服务停止导致对应访问不可用"],
     registered_host_rejected: ["商城拒绝了当前网址的访问，已确认是主机访问配置限制", "应用配置不允许当前网址的主机名"],
     registered_dependency_endpoint_mismatch: ["应用连接地址配置有误，登记地址可达而实际连接失败", "应用加载的连接地址与可用登记地址不一致"],

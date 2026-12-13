@@ -25,7 +25,24 @@ const candidates = computed(() => visualCandidates(props.investigation, props.di
 const facts = computed(() => reportFacts(props.diagnosis, records.value));
 const healthyChecks = computed(() => props.diagnosis?.kind === 'healthy_within_scope'
   ? records.value.filter(row => ['services', 'ports', 'dependency_probe'].includes(row.kind)) : []);
-const actions = computed(() => reportActions(props.diagnosis));
+const allActions = computed(() => reportActions(props.diagnosis));
+const configurationAction = computed(() => props.diagnosis?.kind === 'confirmed_cause'
+  && props.diagnosis.root_cause_code === 'configuration_value_rejected'
+  && allActions.value.find(action => action.scope?.service === props.diagnosis.cause_subject && action.scope?.field));
+const actions = computed(() => configurationAction.value ? [configurationAction.value] : allActions.value);
+const failure = computed(() => props.status === 'failed' ? props.diagnosis?.failure : null);
+const failureTitle = computed(() => ({ evaluation_budget_exceeded: '本次诊断到达评测预算限制',
+  model_request_failed: failure.value?.timed_out ? '等待模型服务响应超时' : '未能获得模型服务响应',
+  model_output_truncated: '模型输出被截断', invalid_model_decision: '模型没有返回可用的决策',
+})[failure.value?.code] || '本次诊断未完成');
+const failureObservations = computed(() => {
+  const selected = new Map();
+  for (const row of records.value) {
+    if (['dependency_probe', 'configuration', 'text_logs', 'resources'].includes(row.kind))
+      selected.set(`${row.target}:${row.kind}:${row.subject}`, row);
+  }
+  return [...selected.values()].slice(-4);
+});
 const comparedEndpoints = computed(() => props.status === "pending_review" ? [] : endpointComparison(props.diagnosis, records.value));
 const overview = computed(() => reportOverview(props.diagnosis, records.value));
 const leadEvidence = computed(() => {
@@ -38,6 +55,8 @@ const currentCandidates = computed(() => candidates.value.filter(row => row.stat
   .sort((a, b) => Number(b.status === "confirmed") - Number(a.status === "confirmed")));
 const pastCandidates = computed(() => candidates.value.filter(row => row.status === "dropped"));
 function actionTitle(action) {
+  if (props.diagnosis?.root_cause_code === 'configuration_value_rejected' && action.scope?.field)
+    return `请复核并修正 ${action.scope.field}，重新加载后复测原入口`;
   if (props.diagnosis?.kind === "confirmed_cause" && props.diagnosis.root_cause_code === "registered_service_stopped"
       && action.scope?.service === props.diagnosis.cause_subject)
     return `请运维人员恢复${serviceLabel(action.scope.service)}，再复测原来失败的操作`;
@@ -45,9 +64,38 @@ function actionTitle(action) {
     return "请运维人员恢复下游服务";
   return readableText(action.action);
 }
+const quickChecks = computed(() => props.diagnosis?.quick_checks || []);
+// Historical run observations remain displayable after the live evidence TTL expires.
+const pageContrast = computed(() => {
+  if (props.status !== "completed" || props.diagnosis?.kind !== "unlocated" || records.value.length !== 2) return [];
+  const rows = records.value;
+  if (!rows.every(({ kind, source, target, payload }) => kind === "website_check" && source === "site_probe"
+      && payload?.reachable === true && !payload.body_error
+      && typeof payload.url === "string" && target === `site:${payload.url}` && payload.url === payload.final_url)) return [];
+  const home = rows.find(row => row.payload.http_status === 200);
+  const missing = rows.find(row => row.payload.http_status === 404);
+  if (!home || !missing) return [];
+  let a, b;
+  try {
+    a = new URL(home.payload.url);
+    b = new URL(missing.payload.url);
+  } catch {
+    return [];
+  }
+  if (!["http:", "https:"].includes(a.protocol) || a.origin !== b.origin
+      || a.pathname !== "/" || b.pathname === "/") return [];
+  return [home, missing].map(row => ({ label: row.payload.url, result: `HTTP ${row.payload.http_status}`,
+    elapsed_ms: row.payload.response_ms, evidence_id: row.id }));
+});
+const checkRows = computed(() => quickChecks.value.length ? quickChecks.value : pageContrast.value);
+const checkTitle = computed(() => pageContrast.value.length && !quickChecks.value.length
+  ? "这个网页找不到（HTTP 404），同站首页有响应" : props.diagnosis?.conclusion);
+const checkAdvice = computed(() => pageContrast.value.length && !quickChecks.value.length
+  ? "先核对网址，或从首页搜索目标内容。" : props.diagnosis?.quick_advice);
 const tabs = computed(() => [
   { id: "report", name: "诊断报告" }, { id: "process", name: "排查过程" },
-  { id: "evidence", name: "现场证据", count: records.value.length }, { id: "causes", name: "候选原因", count: candidates.value.length },
+  { id: "evidence", name: "现场证据", count: records.value.length },
+  ...(quickChecks.value.length ? [] : [{ id: "causes", name: "候选原因", count: candidates.value.length }]),
 ]);
 const conclusionLabel = computed(() => props.status === "pending_review" ? "报告草稿待复核" : ({
   confirmed_cause: "原因已确认", localized_fault: "故障层已定位 · 原因待确认",
@@ -179,7 +227,7 @@ watch([() => props.runId, () => session.user?.id], () => {
 }, { immediate: true });
 watch(() => props.status, (value) => {
   if (!followStatus.value) return;
-  if (value === "completed" || value === "pending_review") tab.value = "report";
+  if (["completed", "pending_review", "failed"].includes(value)) tab.value = "report";
   if (value === "running") tab.value = "process";
 });
 watch(() => records.value.map(row => row.id), (ids, previous) => {
@@ -226,7 +274,37 @@ onUnmounted(pause);
     </nav>
     <section ref="panel" tabindex="-1" :id="`diagnosis-panel-${tab}`" role="tabpanel" :aria-labelledby="`diagnosis-tab-${tab}`" class="workspace-panel">
       <div v-if="tab === 'report' || evidenceOrigin?.tab === 'report'" v-show="tab === 'report'">
-        <template v-if="diagnosis || report">
+        <section v-if="checkRows.length" class="quick-report" :aria-label="quickChecks.length ? '快速检查结果' : '网页实测对照'">
+          <h2>{{ checkTitle }}</h2>
+          <p class="quick-advice" v-if="checkAdvice">{{ checkAdvice }}</p>
+          <div class="quick-table-wrap"><table>
+            <thead><tr><th scope="col">检查项</th><th scope="col">结果</th><th scope="col">耗时</th><th scope="col">依据</th></tr></thead>
+            <tbody><tr v-for="(row, index) in checkRows" :key="index">
+              <th scope="row">{{ row.label }}</th><td>{{ row.result }}</td>
+              <td>{{ row.elapsed_ms == null ? '—' : `${row.elapsed_ms} ms` }}</td>
+              <td><button v-if="row.evidence_id" type="button" class="text-button" :aria-label="`查看证据：${row.label}`" @click="openEvidence(row.evidence_id)">查看证据</button><span v-else>—</span></td>
+            </tr></tbody>
+          </table></div>
+          <template v-if="!quickChecks.length">
+            <p>这是本次诊断保存的两个地址的 HTTP 结果，不代表当前状态；不能据此判断整站或本机网络都正常，也没有检查浏览器控制台或网站后台日志。</p>
+            <details class="report-fold"><summary>完整报告与技术详情</summary><p>根因尚未确认。以下模型叙述未逐句核验，以表中实测为准。</p><Markdown v-if="report" :content="report" @evidence="openEvidence" /><slot name="experience" /></details>
+          </template>
+          <ul v-else-if="diagnosis.limitations?.length"><li v-for="limit in diagnosis.limitations" :key="limit">{{ limit }}</li></ul>
+        </section>
+        <section v-else-if="failure" class="quick-report" aria-label="诊断中断说明">
+          <h2>{{ failureTitle }}</h2>
+          <p>{{ failure.message }}</p>
+          <p>{{ failure.code === 'evaluation_budget_exceeded'
+            ? '先查看本次证据；需要继续时，确认新的评测额度和已有用量后再发起。'
+            : '先查看本次证据；如需继续，请在确认模型服务可用后重新发起。' }}</p>
+          <h3>已采集的现场观察</h3>
+          <ul v-if="failureObservations.length" class="checked-paths"><li v-for="row in failureObservations" :key="row.id">
+            <button class="text-button" @click="openEvidence(row.id)">{{ row.label }} · {{ row.title }}</button><span>{{ row.result }}</span>
+          </li></ul>
+          <p v-else>{{ records.length ? `已保留 ${records.length} 条证据，详见现场证据。` : '暂无可展示的现场证据。' }}</p>
+          <details v-if="report" class="report-fold"><summary>完整中断记录</summary><Markdown :content="report" @evidence="openEvidence" /></details>
+        </section>
+        <template v-else-if="diagnosis || report">
           <header :class="['report-lead', { healthy: status !== 'pending_review' && diagnosis?.kind === 'healthy_within_scope', 'has-lead-evidence': leadEvidence.length }]">
             <div class="lead-summary">
             <span :class="['conclusion-label', { confirmed: status !== 'pending_review' && diagnosis?.kind === 'confirmed_cause' }]">{{ conclusionLabel }}</span>
@@ -299,11 +377,11 @@ onUnmounted(pause);
                   <button v-if="candidate.evidence.length" class="text-button" @click="openEvidence(candidate.evidence[0])">查看依据</button>
                 </li>
               </ul><p v-else class="muted">尚无满足证据标准的排除结论。</p></div>
-              <div><h4>尚未查清的事</h4><ul v-if="questions.length">
+              <details><summary>尚未查清的事<span v-if="questions.length">（{{ questions.length }} 项）</span></summary><ul v-if="questions.length">
                 <li v-for="(question, index) in questions" :key="question.id || index">{{ question.text }}
                   <details v-if="question.reason" class="question-boundary"><summary>对当前结论的影响（模型判断）</summary><p>以下理由仍未独立核验：{{ readableText(question.reason) }}</p></details>
                 </li>
-              </ul><p v-else class="muted">未覆盖的业务路径、时间及历史原因仍不能确定。</p></div>
+              </ul><p v-else class="muted">未覆盖的业务路径、时间及历史原因仍不能确定。</p></details>
             </div>
             <details v-if="diagnosis.limitations?.length" class="evidence-limits">
               <summary>证据范围与校验限制（{{ diagnosis.limitations.length }} 项）</summary>
@@ -314,7 +392,7 @@ onUnmounted(pause);
           <details v-if="report || diagnosis" class="report-fold"><summary>完整报告与技术详情</summary><p>以下保留模型原始叙述，其中自由文本的因果解释未经逐句核验；确认等级及证据边界见上方结论。</p><p v-if="diagnosis?.scope">{{ diagnosis.scope }}</p><Markdown v-if="report" :content="report" @evidence="openEvidence" /><p v-else>{{ diagnosis?.conclusion }}</p></details>
         </template>
         <div v-else class="workspace-empty"><Icon name="pulse" :size="36" /><span>{{ statusText || '尚无诊断报告' }}</span></div>
-        <slot name="experience" />
+        <slot v-if="!pageContrast.length" name="experience" />
       </div>
       <div v-if="tab === 'process' || evidenceOrigin?.tab === 'process'" v-show="tab === 'process'">
         <p v-if="snapshotError" class="workspace-note" role="status">{{ snapshotError }}；现场证据与工具记录仍可单独查看。</p>
@@ -370,6 +448,7 @@ onUnmounted(pause);
           <article v-if="selectedRecord" ref="evidenceDetail" class="evidence-detail" tabindex="-1" aria-label="当前证据详情"><header class="evidence-heading"><div><span class="eyebrow">{{ selectedRecord.label }} · {{ clockTime(selectedRecord.time) }}</span><h2>{{ selectedRecord.title }}</h2></div><div class="evidence-heading-actions"><span :class="['observation-state', selectedRecord.state]">{{ selectedRecord.stateLabel }}</span><button class="button source-button" @click="$emit('evidence', selectedRecord.id)">来源与原文<Icon name="arrow" :size="16" /></button></div></header>
             <p v-if="selectedIsHidden" class="muted">当前证据不在筛选结果中。 <button class="text-button" @click="clearEvidenceFilters">清除筛选</button></p>
             <p class="evidence-result">{{ selectedRecord.result }}</p>
+            <p v-if="selectedRecord.kind === 'text_logs' && selectedRecord.payload?._summary_limited === true" class="muted">仅展示部分日志内容，不代表完整记录。</p>
             <ol v-if="selectedEvents.length" class="event-chain"><li v-for="event in selectedEvents" :key="event.index"><time>{{ clockTime(event.time) }}</time><div><strong>{{ event.label }}</strong><p v-if="event.text">{{ event.text }}</p><details v-if="event.data && ['pid', 'request_id', 'instance_id'].some(key => event.data[key] != null)" class="event-identifiers"><summary>定位信息</summary><dl><template v-for="field in ['pid', 'request_id', 'instance_id']" :key="field"><template v-if="event.data[field] != null"><dt>{{ {pid:'进程号',request_id:'请求编号',instance_id:'实例编号'}[field] }}</dt><dd>{{ event.data[field] }}</dd></template></template></dl></details></div></li></ol>
             <dl v-else-if="selectedRecord.kind === 'configuration' && selectedRecord.payload" class="payload-table"><template v-for="(value, key) in selectedRecord.payload.values || {}" :key="key"><dt>{{ fieldLabel(key) }}</dt><dd><pre v-if="value !== null && typeof value === 'object'">{{ JSON.stringify(value, null, 2) }}</pre><template v-else>{{ value ?? '—' }}</template></dd></template></dl>
             <div v-else-if="selectedRecord.kind === 'processes' && selectedRecord.payload?.processes?.length" class="payload-table-wrap"><table><thead><tr><th>PID</th><th>进程</th><th>内存</th></tr></thead><tbody><tr v-for="process in selectedRecord.payload.processes" :key="process.pid"><td>{{ process.pid }}</td><td>{{ process.name }}</td><td>{{ process.memory_bytes != null ? `${(process.memory_bytes / 1024 / 1024).toFixed(1)} MB` : '—' }}</td></tr></tbody></table></div>
@@ -410,6 +489,11 @@ onUnmounted(pause);
 </template>
 
 <style scoped>
+.quick-report { display: grid; gap: 1rem; }
+.quick-table-wrap { overflow-x: auto; }
+.quick-report table { border-collapse: collapse; width: 100%; text-align: left; }
+.quick-report th, .quick-report td { padding: .55rem; border-bottom: 1px solid currentColor; overflow-wrap: anywhere; }
+
 .diagnostic-workspace { min-width: 0; color: #323130; }
 .workspace-tabs { display: flex; flex-wrap: wrap; gap: 4px 8px; border-bottom: 1px solid var(--desk-line, #e8e7e5); }
 .workspace-tabs button { display: flex; gap: 8px; align-items: center; border: 0; border-bottom: 2px solid transparent; background: transparent; padding: 12px 14px; font: inherit; color: #4c5b6e; cursor: pointer; white-space: nowrap; border-radius: 7px 7px 0 0; }
