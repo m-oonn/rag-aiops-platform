@@ -118,3 +118,8 @@ security_best_practices_report.md
 
 # 评估报告目录(不公开)
 评估报告/
+
+# 本机临时产物：探测/浏览器/工具缓存与本地笔记，均不入库
+/.tmp-*/
+/.trae/
+/frontend/.tmp-*
