@@ -1,3 +1,4 @@
+import sys
 import json
 from contextlib import ExitStack
 from types import SimpleNamespace
@@ -6,7 +7,7 @@ import httpx
 import pytest
 
 from scripts.aiops_test_environment import (
-    _local_test_api_allowed, archive_round, check_environment_round, install_budget, product_environment, save,
+    _local_test_api_allowed, archive_round, backend, check_environment_round, install_budget, product_environment, save,
 )
 from scripts.competing_hypothesis_fixture import CompetingFaultFixture
 from scripts.verify_competing_hypothesis_scenario import write_scenario_files
@@ -25,7 +26,7 @@ def test_local_test_backend_allows_frontend_auth_check_only(method, path, allowe
 
 @pytest.mark.integration
 @pytest.mark.parametrize('fault,status', [('localapp_wrong_endpoint', 503),
-    ('downstream_unreachable', 503), ('normal', 200)])
+    ('downstream_unreachable', 503), ('downstream_slow', 503), ('normal', 200)])
 def test_real_request_after_reset_has_current_matching_logs_and_preserves_previous_round(tmp_path, fault, status):
     with CompetingFaultFixture(fault, tmp_path / 'business', stop_mode='request',
                               startup_configuration=True) as fixture:
@@ -42,10 +43,14 @@ def test_real_request_after_reset_has_current_matching_logs_and_preserves_previo
         assert edge_trace == {'timeout_seconds': 1.5, 'phase': 'completed',
             'connection_established': True, 'response_status': status}
         assert app_trace['timeout_seconds'] == 0.5
-        if status == 503:
+        if status == 503 and fault != 'downstream_slow':
             assert app_trace['phase'] == 'connect'
             assert app_trace['connection_established'] is False
             assert 'response_status' not in app_trace
+        elif fault == 'downstream_slow':
+            assert app_trace['phase'] == 'receive_headers'
+            assert app_trace['connection_established'] is True
+            assert requests['localapp']['error_type'] in {'TimeoutError', 'timeout'}
         else:
             assert app_trace['phase'] == 'completed'
             assert app_trace['connection_established'] is True
@@ -57,8 +62,17 @@ def test_real_request_after_reset_has_current_matching_logs_and_preserves_previo
         second = fixture.trigger_business_request()
         assert second['request_id'] != first['request_id']
         assert second['http_status'] == 200
+        recovered = fixture.observe_controller_side()
+        assert all(recovered[name]['http_status'] == 200 for name in ('edge', 'localapp', 'downstream'))
         assert all(value >= fixture.boundary for value in second['log_times'].values())
         assert first['request_id'] not in (fixture.output / 'edge.log').read_text()
+
+
+def test_backend_refuses_to_start_after_settings_were_loaded(tmp_path, monkeypatch):
+    monkeypatch.setitem(sys.modules, 'src.settings', object())
+    with pytest.raises(RuntimeError, match='fresh Python process'):
+        backend(SimpleNamespace(output=tmp_path))
+    assert not (tmp_path / 'product').exists()
 
 
 def test_product_database_and_boundary_are_isolated_and_closed_environment_is_rejected(tmp_path):
@@ -97,7 +111,6 @@ def test_shared_configuration_keeps_controller_answer_accurate(tmp_path, fault):
 @pytest.mark.asyncio
 async def test_product_model_transport_uses_reserved_body_blocks_unknown_and_binds_all_roles(tmp_path, monkeypatch):
     from src.settings import settings
-    from scripts.evaluate_autonomous_investigation import EvaluationBudgetExceeded
     import src.agent.aiops_llm as models
     monkeypatch.setattr(settings, 'LLM_API_BASE', 'https://api.deepseek.com')
     monkeypatch.setattr(settings, 'LLM_FALLBACK_ENABLED', False)
@@ -131,8 +144,13 @@ async def test_product_model_transport_uses_reserved_body_blocks_unknown_and_bin
             await client.post('https://api.deepseek.com/chat/completions', json={
                 'model': 'deepseek-flash', 'max_completion_tokens': 9000, 'stream': True})
             assert seen == [{'model': 'deepseek-flash', 'max_tokens': 4096, 'stream': False}]
-            with pytest.raises(EvaluationBudgetExceeded, match='unknown usage'):
-                await client.post('https://api.deepseek.com/chat/completions', json={'model': 'deepseek-flash'})
+            from openai import APIStatusError, AsyncOpenAI
+            sdk = AsyncOpenAI(api_key='offline-only', base_url='https://api.deepseek.com', http_client=client, max_retries=0)
+            with pytest.raises(APIStatusError) as blocked:
+                await sdk.chat.completions.create(model='deepseek-flash', messages=[])
+            assert blocked.value.status_code == 402
+            assert blocked.value.body['type'] == 'evaluation_budget_exceeded'
+            assert blocked.value.body['code'] == 'previous_request_usage_unknown'
             with pytest.raises(ValueError, match='endpoint outside'):
                 await client.post('https://example.invalid/chat/completions', json={'model': 'deepseek-flash'})
             assert len(seen) == 1
@@ -148,8 +166,9 @@ async def test_product_model_transport_uses_reserved_body_blocks_unknown_and_bin
             resumed_cost = json.loads((tmp_path / 'product-model/cost.json').read_text())
             assert len(resumed_cost['requests']) == 1
             assert resumed_cost['request_limits']['inherited_requests'] == 0
-            with pytest.raises(EvaluationBudgetExceeded, match='unknown usage'):
-                await resumed.post('https://api.deepseek.com/chat/completions', json={'model': 'deepseek-flash'})
+            blocked = await resumed.post('https://api.deepseek.com/chat/completions', json={'model': 'deepseek-flash'})
+            assert blocked.status_code == 402
+            assert blocked.json()['error']['code'] == 'previous_request_usage_unknown'
         finally:
                 await resumed.aclose()
 
@@ -181,7 +200,6 @@ async def test_new_product_model_round_keeps_unknown_history_but_gets_fresh_five
 
 @pytest.mark.asyncio
 async def test_backend_restart_preserves_spend_and_original_unknown_baseline(tmp_path, monkeypatch):
-    from scripts.evaluate_autonomous_investigation import EvaluationBudgetExceeded
     from src.settings import settings
     monkeypatch.setattr(settings, 'LLM_API_BASE', 'https://api.deepseek.com')
     monkeypatch.setattr(settings, 'LLM_FALLBACK_ENABLED', False)
@@ -202,9 +220,9 @@ async def test_backend_restart_preserves_spend_and_original_unknown_baseline(tmp
     with ExitStack() as stack:
         client = install_budget(args, stack)
         try:
-            with pytest.raises(EvaluationBudgetExceeded) as error:
-                await client.post('https://api.deepseek.com/chat/completions', json={'model': 'deepseek-flash'})
-            assert error.value.reason_code == 'per_run_cost_limit'
+            blocked = await client.post('https://api.deepseek.com/chat/completions', json={'model': 'deepseek-flash'})
+            assert blocked.status_code == 402
+            assert blocked.json()['error']['code'] == 'per_run_cost_limit'
             resumed = json.loads(path.read_text())
             assert resumed['request_limits']['inherited_requests'] == 1
             assert resumed['requests'][0] == history

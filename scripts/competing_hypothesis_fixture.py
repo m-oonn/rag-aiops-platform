@@ -148,6 +148,7 @@ class CompetingFaultFixture:
             self._reservation = None
         for name in ('edge', 'localapp', 'downstream'):
             (self.output / (name + '.log')).write_text('', encoding='utf-8')
+        (self.output / 'downstream.mode').write_text('normal', encoding='utf-8')
         boundary = utc_now()
         self.boundary = boundary
         if self.startup_configuration:

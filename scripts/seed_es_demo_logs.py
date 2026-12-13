@@ -18,6 +18,7 @@ search_topic_by_service_name → search_log 两层链路才跑得出东西。
 import json
 import sys
 from datetime import datetime, timedelta, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import requests
@@ -49,6 +50,26 @@ def _index_name(service: str) -> str:
     return pattern.replace("*", datetime.now(timezone.utc).strftime("%Y.%m.%d"))
 
 
+def _delete_family_indices(base: str, common: dict) -> None:
+    """删除与服务日志索引模式同族的历史索引。
+
+    按天滚动时会残留旧日期演示数据：topic 检索按最新优先还能命中当天，但旧数据
+    会让"最近 N 分钟"窗口外的查询看起来正常、也会让同一内容出现在多个索引里。
+    """
+    family = settings.CLS_INDEX_PATTERN.format(service="*")
+    try:
+        rows = requests.get(f"{base}/_cat/indices", params={"format": "json", "h": "index"},
+                            timeout=10, **common).json()
+    except Exception as e:
+        print(f"  列举索引失败,跳过历史清理: {e}")
+        return
+    for row in rows:
+        name = row.get("index", "")
+        if name and fnmatchcase(name, family):
+            requests.delete(f"{base}/{name}", timeout=10, **common)
+            print(f"  清理历史索引: {name}")
+
+
 def main() -> int:
     if not settings.CLS_ES_URL.strip():
         print("CLS_ES_URL 未配置,请先在 .env 填写目标 ES 地址")
@@ -71,9 +92,10 @@ def main() -> int:
     # 必须用 UTC: 下面 strftime 打的是 "Z" 后缀,若取本地时间会变成"未来 8 小时",
     # 探测脚本按真实 UTC 取"近 30 分钟"就一条都查不到
     now = datetime.now(timezone.utc)
+    # 先清掉同族历史索引，避免旧日期演示数据让"最近窗口"查不到 / 多索引重复。
+    _delete_family_indices(base, common)
     for service, lines in SAMPLE_LOGS.items():
         index = _index_name(service)
-        requests.delete(f"{base}/{index}", timeout=10, **common)
         created = requests.put(f"{base}/{index}", timeout=10, **common)
         if created.status_code >= 400:
             print(f"建索引失败 {index}: HTTP {created.status_code} {created.text[:200]}")

@@ -63,6 +63,7 @@ from run_full_pipeline import MCP_SERVERS, _port_ready, _stop_servers, _wait_for
 from scripts.blind_fault_gen import (ROOT_CAUSE_NAMES, SERVICE_ID, USER_REPORT,
                                      assert_no_verbatim_answer, gen_scenario,
                                      write_scenario)
+from src.agent.aiops.core.hypothesis import rank_candidates
 
 # change 服务(8106)不在 run_full_pipeline 的启动清单里，这里补上，保证证据源齐全。
 SERVERS: List[tuple] = list(MCP_SERVERS) + [("mcp_servers/change_server.py", 8106)]
@@ -142,11 +143,13 @@ class _Runner:
         usage = meter.as_dict() if meter else {}
         top = _top_hypothesis(hyp_space)
         meta = _extract_meta(report)
+        ranking = rank_candidates(hyp_space, k=3)
         return {
             "steps": steps,
             "top_name": top["name"] if top else "",
             "top_prob": top["probability"] if top else 0.0,
             "hypothesis_space": hyp_space,
+            "candidate_ranking": ranking,
             "conclusion_state": meta.get("conclusion_state"),
             "evidence_sufficiency": meta.get("evidence_sufficiency"),
             "ablation_meta": meta.get("ablation"),
@@ -212,9 +215,13 @@ async def _eval_one(seed: int, difficulty: int, root: str, configs: List[str],
             continue
         elapsed = round(time.monotonic() - t0, 1)
         hit = (res["top_name"] == ground_truth)
+        ranking = res.get("candidate_ranking") or []
+        top3_names = [row.get("name") for row in ranking]
+        top3_hit = ground_truth in top3_names
         results[key] = {
-            "hit": hit, "steps": res["steps"], "top_prob": res["top_prob"],
+            "hit": hit, "top3_hit": top3_hit, "steps": res["steps"], "top_prob": res["top_prob"],
             "top_name": res["top_name"], "ground_truth": ground_truth, "config": cfg,
+            "candidate_ranking": ranking,
             "conclusion_state": res["conclusion_state"],
             "evidence_sufficiency": res["evidence_sufficiency"],
             "ablation_meta": res["ablation_meta"], "elapsed_s": elapsed,
@@ -222,7 +229,8 @@ async def _eval_one(seed: int, difficulty: int, root: str, configs: List[str],
             "output_tokens": res["output_tokens"], "total_tokens": res["total_tokens"],
             "cost_cny_estimated": res["cost_cny_estimated"],
         }
-        print(f"  [{cfg}] 命中={'是' if hit else '否'}  top='{res['top_name']}' "
+        print(f"  [{cfg}] top1={'是' if hit else '否'} top3={'是' if top3_hit else '否'}  "
+              f"top='{res['top_name']}' "
               f"conf={res['top_prob']:.0%}  步数={res['steps']}  状态={res['conclusion_state']}  "
               f"耗时={elapsed}s  LLM={res['llm_calls']}次  token={res['total_tokens']}  "
               f"≈¥{res['cost_cny_estimated']}")
@@ -232,7 +240,8 @@ async def _eval_one(seed: int, difficulty: int, root: str, configs: List[str],
 # ── 汇总 ────────────────────────────────────────────────────
 def _aggregate(results: Dict[str, Any], configs: List[str]) -> Dict[str, Any]:
     agg: Dict[str, Any] = {
-        c: {"n": 0, "hits": 0, "steps_sum": 0, "steps_n": 0, "conf_sum": 0.0, "conf_n": 0,
+        c: {"n": 0, "hits": 0, "top3_hits": 0, "top3_n": 0,
+            "steps_sum": 0, "steps_n": 0, "conf_sum": 0.0, "conf_n": 0,
             "elapsed_sum": 0.0, "elapsed_n": 0, "states": {}, "suff": {}, "ablation_ok": True,
             "tok_sum": 0, "tok_n": 0, "calls_sum": 0, "cost_sum": 0.0}
         for c in configs
@@ -245,6 +254,10 @@ def _aggregate(results: Dict[str, Any], configs: List[str]) -> Dict[str, Any]:
         a["n"] += 1
         if r.get("hit") is True:
             a["hits"] += 1
+        if r.get("top3_hit") is not None:
+            a["top3_n"] += 1
+            if r.get("top3_hit") is True:
+                a["top3_hits"] += 1
         if r.get("steps") is not None:
             a["steps_sum"] += r["steps"]; a["steps_n"] += 1
         if r.get("top_prob"):
@@ -272,6 +285,7 @@ def _aggregate(results: Dict[str, Any], configs: List[str]) -> Dict[str, Any]:
             a["ablation_ok"] = False
     for a in agg.values():
         a["hit_rate"] = a["hits"] / a["n"] if a["n"] else 0.0
+        a["top3_rate"] = a["top3_hits"] / a["top3_n"] if a["top3_n"] else 0.0
         a["avg_steps"] = a["steps_sum"] / a["steps_n"] if a["steps_n"] else 0.0
         a["avg_conf"] = a["conf_sum"] / a["conf_n"] if a["conf_n"] else 0.0
         a["avg_elapsed"] = a["elapsed_sum"] / a["elapsed_n"] if a["elapsed_n"] else 0.0
@@ -284,7 +298,7 @@ def _write_report(results: Dict[str, Any], plan: List[tuple], configs: List[str]
     agg = _aggregate(results, configs)
     lines = ["# 消融实验批量跑分结果", "",
              f"- 场景数: {len(plan)}   配置: {', '.join(configs)}",
-             "- 定判: 最终假设空间 top 假设 name == 场景 ground_truth",
+             "- 定判: 最终假设空间 top 假设 name == 场景 ground_truth；top-3 覆盖 = 真实名称出现在前 3 候选",
              "- 口径: 每个配置只关一个机制，其余链路不变（对齐开题报告消融设计）", "",
              "## 逐场景明细", "",
              "| 场景 | 难度 | ground_truth | " + " | ".join(configs) + " |",
@@ -299,18 +313,22 @@ def _write_report(results: Dict[str, Any], plan: List[tuple], configs: List[str]
                 continue
             hit = r.get("hit")
             mark = "√" if hit else ("✗" if hit is False else "?")
+            top3 = r.get("top3_hit")
+            top3_mark = "3√" if top3 is True else ("3✗" if top3 is False else "3?")
             cells.append(f"{r.get('top_name') or 'N/A'} ({r.get('top_prob', 0):.0%},"
-                         f"{r.get('steps')}步,{mark})")
+                         f"{r.get('steps')}步,{mark};{top3_mark})")
         lines.append("| " + " | ".join(cells) + " |")
 
     lines += ["", "## 汇总", "",
-              "| 配置 | 命中率 | 平均收敛步数 | 平均置信度 | 平均耗时(s) | 平均LLM调用 | 平均token | 合计token | 估算费用(¥) | 结论状态分布 | 证据充分性 |",
-              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+              "| 配置 | top-1 命中率 | top-3 覆盖率 | 平均收敛步数 | 平均置信度 | 平均耗时(s) | 平均LLM调用 | 平均token | 合计token | 估算费用(¥) | 结论状态分布 | 证据充分性 |",
+              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
     for cfg in configs:
         a = agg[cfg]
         states = ", ".join(f"{k}:{v}" for k, v in sorted(a["states"].items())) or "—"
         suff = ", ".join(f"{k}:{v}" for k, v in sorted(a["suff"].items())) or "—"
-        lines.append(f"| {cfg} | {a['hits']}/{a['n']} ({a['hit_rate']:.0%}) | "
+        top3 = (f"{a['top3_hits']}/{a['top3_n']} ({a['top3_rate']:.0%})"
+                if a["top3_n"] else "—")
+        lines.append(f"| {cfg} | {a['hits']}/{a['n']} ({a['hit_rate']:.0%}) | {top3} | "
                      f"{a['avg_steps']:.1f} | {a['avg_conf']:.0%} | {a['avg_elapsed']:.1f} | "
                      f"{a['avg_calls']:.1f} | {a['avg_tokens']:,.0f} | {a['tok_sum']:,} | "
                      f"{a['cost_sum']:.4f} | {states} | {suff} |")
@@ -321,8 +339,10 @@ def _write_report(results: Dict[str, Any], plan: List[tuple], configs: List[str]
             if cfg == "full":
                 continue
             delta = agg[cfg]["hit_rate"] - base
-            lines.append(f"- **{cfg}**: 命中率 {agg[cfg]['hit_rate']:.0%} "
-                         f"（Δ {delta:+.0%}），平均步数 {agg[cfg]['avg_steps']:.1f} "
+            top3_delta = agg[cfg]["top3_rate"] - agg["full"]["top3_rate"]
+            lines.append(f"- **{cfg}**: top-1 命中率 {agg[cfg]['hit_rate']:.0%} "
+                         f"（Δ {delta:+.0%}），top-3 覆盖率 {agg[cfg]['top3_rate']:.0%} "
+                         f"（Δ {top3_delta:+.0%}），平均步数 {agg[cfg]['avg_steps']:.1f} "
                          f"（Δ {agg[cfg]['avg_steps'] - agg['full']['avg_steps']:+.1f}）")
     bad = [c for c in configs if not agg[c]["ablation_ok"]]
     if bad:
@@ -334,6 +354,40 @@ def _write_report(results: Dict[str, Any], plan: List[tuple], configs: List[str]
 
 
 # ── 服务启停：仅启动端口未监听的，避免与已在跑的服务冲突 ──────────
+def _restart_mcp_servers() -> None:
+    """终止占用 MCP 端口的旧进程，确保新代码/场景夹具生效（仅 Windows dev 环境）。"""
+    import os
+    import subprocess
+
+    if os.name != "nt":
+        print("[提示] --restart-mcp 目前只实现 Windows 版本，请手动重启 MCP 服务")
+        return
+    ports = {port for _, port in SERVERS}
+    try:
+        out = subprocess.check_output(
+            ["netstat", "-ano", "-p", "tcp"], text=True, errors="ignore"
+        )
+    except Exception as exc:
+        print(f"[警告] 无法枚举端口，跳过重启: {exc}")
+        return
+    pids = set()
+    for line in out.splitlines():
+        if "LISTENING" not in line:
+            continue
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        local = parts[1]
+        if ":" not in local:
+            continue
+        port = local.rsplit(":", 1)[1]
+        if port.isdigit() and int(port) in ports:
+            pids.add(parts[-1])
+    for pid in sorted(pids):
+        print(f"[重启] 终止占用 MCP 端口的进程 PID={pid}")
+        subprocess.run(["taskkill", "/PID", pid, "/F"], capture_output=True, text=True)
+
+
 def _ensure_servers() -> list:
     procs = []
     import subprocess
@@ -351,6 +405,7 @@ def _ensure_servers() -> list:
         log_path = os.path.join(PROJECT_ROOT, "logs", f"{os.path.basename(script)}.log")
         proc = subprocess.Popen(
             [sys.executable, path], cwd=PROJECT_ROOT,
+            env={**os.environ, "AIOPS_SCENARIO_FILE": SCENARIO_FILE},
             stdout=subprocess.DEVNULL, stderr=open(log_path, "w", encoding="utf-8"),
         )
         proc._log_path = log_path
@@ -362,10 +417,16 @@ async def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--scenarios", type=int, default=len(SCENARIO_PLAN))
+    ap.add_argument("--start", type=int, default=1,
+                    help="从第 N 个场景开始（1-based，配合 --scenarios 做分段跑）")
+    ap.add_argument("--only", default="",
+                    help="只跑指定场景序号（1-based，逗号分隔，如 6,9,10,12）")
     ap.add_argument("--configs", nargs="+", choices=list(_CONFIGS), default=list(_CONFIGS))
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--once", type=int, default=0, help="只跑第 N 个场景（cli 首页为 1）")
     ap.add_argument("--tag", default="", help="结果/报告文件后缀，用于多轮隔离")
+    ap.add_argument("--restart-mcp", action="store_true",
+                    help="先终止占用 MCP 端口的旧进程，确保场景夹具/新代码生效")
     args = ap.parse_args()
 
     if args.tag:
@@ -373,9 +434,17 @@ async def main() -> None:
         RESULTS_FILE = os.path.join(RUNTIME_DIR, f"ablation_results_{args.tag}.json")
         REPORT_FILE = os.path.join(RUNTIME_DIR, f"ablation_report_{args.tag}.md")
 
-    plan = [SCENARIO_PLAN[args.once - 1]] if args.once else SCENARIO_PLAN[: args.scenarios]
+    if args.only:
+        picked = [int(x) for x in args.only.split(",") if x.strip()]
+        plan = [SCENARIO_PLAN[i - 1] for i in picked]
+    elif args.once:
+        plan = [SCENARIO_PLAN[args.once - 1]]
+    else:
+        plan = SCENARIO_PLAN[args.start - 1: args.start - 1 + args.scenarios]
     results = {} if args.dry_run else _load_results()
 
+    if args.restart_mcp:
+        _restart_mcp_servers()
     procs = _ensure_servers()
     try:
         _wait_for_ports([p for _, p in SERVERS], procs) if procs else None

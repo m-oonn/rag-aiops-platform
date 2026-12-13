@@ -28,6 +28,7 @@ CASES = (
     ("CPU 内存磁盘异常", "windows-resource-anomaly"),
     ("Windows Event Log 错误", "windows-event-log"),
     ("应用文本日志报错", "windows-text-log"),
+    ("Windows 安装升级失败，替换目录拒绝访问，后来解包失败", "windows-text-log"),
 )
 
 

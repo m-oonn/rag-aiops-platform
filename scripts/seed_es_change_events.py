@@ -19,6 +19,7 @@ search_changes 才跑得出东西。
 import json
 import sys
 from datetime import datetime, timedelta, timezone
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import requests
@@ -63,6 +64,22 @@ def _index_name() -> str:
     return pattern.replace("*", datetime.now(timezone.utc).strftime("%Y.%m.%d"))
 
 
+def _delete_family_indices(base: str, common: dict) -> None:
+    """删除与 CHANGE_INDEX_PATTERN 同族的历史索引，避免旧日期数据污染查询。"""
+    family = settings.CHANGE_INDEX_PATTERN
+    try:
+        rows = requests.get(f"{base}/_cat/indices", params={"format": "json", "h": "index"},
+                            timeout=10, **common).json()
+    except Exception as e:
+        print(f"  列举索引失败,跳过历史清理: {e}")
+        return
+    for row in rows:
+        name = row.get("index", "")
+        if name and fnmatchcase(name, family):
+            requests.delete(f"{base}/{name}", timeout=10, **common)
+            print(f"  清理历史索引: {name}")
+
+
 def main() -> int:
     if not settings.RESOLVED_CHANGE_ES_URL.strip():
         print("CHANGE_ES_URL / CLS_ES_URL 均未配置,请先在 .env 填写目标 ES 地址")
@@ -80,7 +97,9 @@ def main() -> int:
     base = client.base_url
     index = _index_name()
 
-    requests.delete(f"{base}/{index}", timeout=10, **common)
+    # 先清掉同族历史索引：按天滚动时会残留旧日期的演示数据，导致同一 change_id
+    # 同时命中多份文档(get_change_detail 报 ambiguous)、以及查询窗口对不上。
+    _delete_family_indices(base, common)
     created = requests.put(f"{base}/{index}", json=_MAPPING, timeout=10, **common)
     if created.status_code >= 400:
         print(f"建索引失败 {index}: HTTP {created.status_code} {created.text[:200]}")

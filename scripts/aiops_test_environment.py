@@ -211,13 +211,18 @@ def _local_test_api_allowed(method, path):
 
 def backend(args):
     output = args.output.resolve()
-    os.environ.update(product_environment(output))
+    if {'src.settings', 'src.database.sql_session', 'src.main'} & sys.modules.keys():
+        raise RuntimeError('start the isolated test backend in a fresh Python process before importing product resources')
+    isolated = product_environment(output)
+    os.environ.update(isolated)
     if args.run_model:
         if not args.previous_cost:
             raise ValueError('real diagnosis requires the latest previous-cost ledger')
         from scripts.with_agent_test_env import profile_environment
-        os.environ.update(profile_environment(args.profile))
+        os.environ.update(profile_environment(args.profile, {}))
     from src.settings import settings
+    if settings.DATABASE_URL != isolated['DATABASE_URL'] or settings.PROBE_TARGET_ID != isolated['PROBE_TARGET_ID']:
+        raise RuntimeError('isolated database or Probe target configuration did not take effect')
     from scripts.evaluate_windows_probe import business_catalog, local_runbook_retrieval
     from src.probe.windows.config import load_config
     settings.DIAGNOSTIC_TARGET_CATALOG = business_catalog(load_config(output / 'config.toml'))
@@ -327,7 +332,7 @@ def install_budget(args, stack):
     import importlib
     from copy import deepcopy
     from scripts.evaluate_windows_probe import read_cost_ledger, validate_timeout_authorization, _evaluation_request_api_base
-    from scripts.evaluate_autonomous_investigation import PaidRequestBudget
+    from scripts.evaluate_autonomous_investigation import EvaluationBudgetExceeded, PaidRequestBudget
     from scripts.model_request_diagnostics import record_model_response
     from src.agent.aiops_llm import create_agent_llm
     from src.settings import settings
@@ -398,7 +403,11 @@ def install_budget(args, stack):
             if endpoint is None:
                 raise ValueError('model endpoint outside the configured evaluation scope')
             body = json.loads(await request.aread())
-            row = budget.reserve(body, require_known_usage=True, api_base=endpoint)
+            try:
+                row = budget.reserve(body, require_known_usage=True, api_base=endpoint)
+            except EvaluationBudgetExceeded as error:
+                return httpx.Response(402, request=request, json={'error': {
+                    'message': str(error), 'type': 'evaluation_budget_exceeded', 'code': error.reason_code}})
             directory = output / 'model-inputs'
             directory.mkdir(exist_ok=True)
             path = directory / (str(row['number']) + '.json')
