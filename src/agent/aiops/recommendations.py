@@ -64,7 +64,7 @@ def manual_recommendations(findings, *, resolution=None, records=None):
                       f'修正为{expected}；按该应用既有方式使配置生效。')
             prerequisite = (f'本轮已独立核对配置快照与 {error["error_type"]} 日志的来源及字段值；'
                             '操作前复核文件仍为报告所指版本，并确认正确取值及回退值。')
-            verification = '处理后独立请求下游和入口，确认HTTP状态及响应内容正常，核对新日志不再出现对应配置解析错误。'
+            verification = '修正并重新加载配置后，复测原来失败的业务请求，确认预期 HTTP 状态及业务响应内容，并核对同一新请求日志不再出现该字段的配置解析错误。'
         elif code == 'configured_downstream_endpoint_mismatch':
             mismatch = finding['endpoint_mismatch']
             action = (f'复核 {mismatch["service"]} 配置字段 {mismatch["field"]}；确认应连接登记的 '

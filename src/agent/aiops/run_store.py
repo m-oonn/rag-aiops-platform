@@ -495,6 +495,37 @@ def add_evidence(thread_id: str, user_id: int | None, target_id: str, kind: str,
     return evidence_id
 
 
+def delete_evidence(thread_id: str, evidence_ids: list[str],
+                    *, source: str | None = None) -> int:
+    """删除指定证据行（含原始文件），返回删除条数。
+
+    只用于"采集了但本次诊断没有引用"的运行时证据：证据台账应只保留本次
+    诊断真正引用/产出的证据，避免环境里的实时采集污染回放计数。
+    """
+    ids = [str(i) for i in evidence_ids if i]
+    if not ids:
+        return 0
+    db = SessionLocal()
+    try:
+        query = db.query(AiopsEvidence).filter(
+            AiopsEvidence.thread_id == thread_id,
+            AiopsEvidence.evidence_id.in_(ids),
+        )
+        if source:
+            query = query.filter(AiopsEvidence.source == source)
+        paths = [row.raw_ref for row in query.all() if row.raw_ref]
+        deleted = query.delete(synchronize_session=False)
+        db.commit()
+    finally:
+        db.close()
+    for path in paths:
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return int(deleted or 0)
+
+
 def list_evidence(thread_id: str, user_id: int | None = None) -> list[dict]:
     db = SessionLocal()
     try:

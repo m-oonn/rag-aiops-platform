@@ -104,6 +104,23 @@ def _sanitize_search_log_query(query: str) -> str:
     return " ".join(final).strip(" ,|")
 
 
+def _widen_error_level_query(query: str) -> str:
+    """ERROR-only 查询扩召回为 ERROR+WARN。
+
+    配置/接口类故障的主治日志常以 WARN 落盘（如 config mismatch、endpoint
+    degraded）。LLM 只写 level:ERROR 时会把它们全部漏掉，导致假设拿不到任何
+    支持（404 配置场景因此从 97% 掉到 no_support）。ERROR 权重仍高于 WARN，
+    扩召回不会让 WARN 压过真正的 ERROR 主治。
+    """
+    if not query:
+        return query
+    if re.search(r"level\s*:\s*ERROR\b", query, re.I) and not re.search(
+        r"level\s*:\s*WARN\b", query, re.I
+    ):
+        return f"{query} OR level:WARN"
+    return query
+
+
 def _reanchor_metric_time_window(tool_name: str, tool_args: dict) -> None:
     """把指标查询的时间窗确定性地锚定到"现在",只保留 LLM 想查的时长。
 
@@ -250,6 +267,10 @@ class GenericWordFilterGuard:
             return None
         raw_q = str(args.get("query", ""))
         cleaned = _sanitize_search_log_query(raw_q)
+        widened = _widen_error_level_query(cleaned)
+        if widened != cleaned:
+            logger.info("[tool_guards] search_log 级别扩召回: '%s' -> '%s'", cleaned[:60], widened[:60])
+        cleaned = widened
         new_args = dict(args)
         if cleaned:
             if cleaned == raw_q:

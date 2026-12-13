@@ -46,10 +46,70 @@ _FALLBACK_KEYWORDS: dict[str, tuple[list[str], list[str]]] = {
         ["配置正确", "配置正常", "配置匹配", "默认配置正常"],
     ),
     "外部依赖故障": (
-        ["database", "redis", "api", "外部", "依赖", "第三方", "mq", "消息队列", "kafka", "replication", "主从", "同步", "不一致", "降级", "熔断", "慢查询", "锁等待", "连接池"],
+        ["database", "redis", "api", "外部", "依赖", "第三方", "mq", "消息队列", "kafka", "replication", "主从", "同步", "不一致", "降级", "熔断", "慢查询", "锁等待", "连接池",
+         "hikari", "connection pool", "slow query", "lock wait"],
         ["依赖正常", "外部服务正常", "database 正常", "redis 正常"],
     ),
+    "服务接口异常": (
+        ["endpoint", "p99", "circuit", "fallback", "熔断", "降级", "接口 错误率", "接口 耗时",
+         "upstream connect", "reset before headers", "http 503", "503+upstream"],
+        ["接口正常", "接口恢复", "无熔断"],
+    ),
 }
+
+# ── 证据特异性（两级匹配：对象/复合信号 > 泛化症状词）──────────────
+# 规则裁判是子串匹配，`api`、`依赖`、`超时`、`503` 这类泛词会在几乎每类故障里
+# 出现。若与具体组件词同等计分，多个假设会同时被抬起，排序被"最泛的类别"吸收。
+# 这里对命中的模式做特异性分级：具体组件/复合信号记 1.0，纯泛词记 0.45，
+# 中间态记 0.8。特异性乘进支持证据的 log-odds，不改变已落盘证据原文。
+_GENERIC_PATTERNS = frozenset({
+    "error", "exception", "api", "依赖", "上游", "超时", "连接", "服务",
+    "异常", "错误", "timeout", "503", "不可用", "不可达", "降级", "熔断",
+    "同步", "不一致", "负载", "资源", "oom", "耗尽", "使用率高", "性能",
+    "thread", "线程", "gc", "5xx", "端口", "请求", "响应", "失败",
+})
+
+_SPECIFIC_TERMS = frozenset({
+    "redis", "database", "kafka", "kubelet", "oomkilled", "crashloopbackoff",
+    "dns", "tls", "ssl", "inode", "deadlock", "connection refused",
+    "connection reset", "connection timed out", "dial tcp", "reset by peer",
+    "handshake", "堆栈", "线程池", "死循环", "连接池", "慢查询", "锁等待",
+    "主从", "缓存集群", "消息队列", "文件描述符", "端口冲突", "证书过期",
+    "握手失败", "丢包", "重传", "限流", "配置项", "阈值设置", "时钟偏移",
+    # 英文实证症状(真实 ES 日志原文)：这些是组件/类名级的确定信号，
+    # 与中文同义词(慢查询/锁等待/连接池)同等对待。
+    "hikari", "connection pool", "slow query", "lock wait",
+    "connection is not available", "rejectedexecution", "nullpointerexception",
+    "upstream connect", "reset before headers", "no healthy upstream",
+    "http 503", "endpoint latency", "error rate on",
+})
+
+
+def pattern_specificity(pattern: str) -> float:
+    """返回单个命中模式的特异性权重。
+
+    两级口径：
+      1. 具体对象/复合失败信号（组件名、协议名、带数字或分隔符的复合词）→ 1.0；
+      2. 纯泛化症状词（`api`、`依赖`、`超时`、`503`）→ 0.45，避免"谁都能命中"的词
+         把某个类别抬成吸铁石；
+      3. 其余短词 → 0.8，保留一定区分力但不与复合信号同权。
+
+    `a+b` 是**复合模式**（要求同时出现），本身即高特异性信号 → 1.0。
+    """
+    value = str(pattern or "").strip().lower()
+    if not value:
+        return 0.4
+    if _COMPOSITE_SEP in value:
+        return 1.0
+    if value in _SPECIFIC_TERMS:
+        return 1.0
+    if value in _GENERIC_PATTERNS:
+        return 0.45
+    if (any(ch.isdigit() for ch in value) or len(value) >= 6
+            or any(sep in value for sep in (" ", "-", "_", "/", ":"))):
+        return 1.0
+    return 0.8
+
 
 # ── 严重级权重（1a 机制收口）────────────────────────────────────
 # 故障日志常按严重级标注 [ERROR]/[WARN]/[INFO]。主治症状以 ERROR/WARN 出现，
@@ -59,11 +119,40 @@ _FALLBACK_KEYWORDS: dict[str, tuple[list[str], list[str]]] = {
 _SEVERITY_WEIGHT = {"ERROR": 1.0, "WARN": 0.9, "INFO": 0.45}
 _SEVERITY_UNKNOWN = 0.7  # 观察文本无严重级标注时给一个中性折扣
 
+# 证据累计（1010 修复）：同一步内的额外具体症状按 0.6^k 递减累计，
+# 最多追加 3 条（0.6/0.36/0.216，总增量≈1.18），避免单批日志无限抬置信度。
+_EXTRA_SUPPORT_DECAY = 0.6
+_MAX_EXTRA_SUPPORTS = 3
+
+
+def _iter_log_entries(value: Any, depth: int = 0):
+    """从结构化日志返回里逐条产出 (level, message)；解析不了则什么都不产出。"""
+    if depth > 8:
+        return
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped[:1] not in ("{", "["):
+            return
+        try:
+            value = json.loads(stripped)
+        except ValueError:
+            return
+    if isinstance(value, dict):
+        level = value.get("level") or value.get("severity")
+        message = value.get("message") or value.get("msg") or value.get("text")
+        if isinstance(level, str) and isinstance(message, str):
+            yield level.upper(), message
+        for item in value.values():
+            yield from _iter_log_entries(item, depth + 1)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _iter_log_entries(item, depth + 1)
+
 # 严重级归属用关键词：比"判定关键词"更宽，用于判断某条日志行"关系到哪个假设"，
 # 从而只对确实来自 INFO 干扰行的支持证据做压制（不削弱 ERROR 主治）。
 _ATTR_KEYWORDS: dict[str, list[str]] = {
     "基础设施/资源瓶颈": [k.lower() for k in _FALLBACK_KEYWORDS["基础设施/资源瓶颈"][0]]
-    + ["cpu 使用", "内存使用", "线程池", "gc pause", "负载", "排队"],
+    + ["cpu 使用", "内存使用", "线程池", "gc pause", "负载", "排队", "worker pool"],
     "应用层异常": ["exception", "error", "stacktrace", "堆栈", "oom", "outofmemory",
                 "nullpointer", "rejected", "rejected execution", "crash", "崩溃",
                 "死锁", "deadlock", "线程", "thread", "st str", "stall", "gc", "5xx"],
@@ -74,10 +163,39 @@ _ATTR_KEYWORDS: dict[str, list[str]] = {
               "permission", "权限", "时钟偏移", "timeout setting", "revision", "rate limit"],
     "外部依赖故障": ["database", "redis", "mq", "kafka", "api", "503", "依赖",
                  "fallback", "降级", "熔断", "慢查询", "锁等待", "replication",
-                 "主从", "cache cluster", "消息队列", "consumer", "消费", "上游"],
+                 "主从", "cache cluster", "消息队列", "consumer", "消费", "上游",
+                 "hikari", "connection pool", "slow query", "lock wait"],
+    "服务接口异常": ["endpoint", "p99", "5xx", "upstream", "circuit", "fallback",
+                 "接口", "熔断", "降级", "reset before headers"],
 }
 
 _LEVEL_TAG_RE = re.compile(r"\[(error|warn|info)\]\s*", flags=re.IGNORECASE)
+
+# ── 复合模式（同一批观测里必须同时出现）─────────────────────────
+# 单个 `503` 是泛词(外部依赖/应用层都会命中)，单看它会把"网关对外 5xx、上游转发
+# 失败"读成依赖故障；`503+upstream` 这种组合只在接口层出现，是高特异性信号。
+_COMPOSITE_SEP = "+"
+
+# 条件矛盾：某条矛盾模式只在该观测**缺少更明确的同类根因信号**时才算数。
+# `gc pause` 本是 707(资源瓶颈) 用来排除应用层的旁证；但当同一批日志里已有
+# ERROR 级的应用层主治(NullPointerException / RejectedExecutionException)时，
+# GC 停顿是它的**次生症状**，不能再抵消应用层支持(search-service 实测评测：
+# NPE 堆栈 + WARN "GC pause 1.2s" 曾因这条矛盾把应用层压下去)。
+_CONDITIONAL_CONTRADICTIONS: dict[str, dict[str, tuple[str, ...]]] = {
+    "应用层异常": {
+        "gc pause": ("nullpointer", "rejectedexecution", "stacktrace", "outofmemory",
+                     "thread dump", "deadlock", "死锁", "堆栈"),
+    },
+}
+
+
+def _pattern_hit(text: str, pattern: str) -> bool:
+    """模式是否在 text 中成立（支持 `a+b` 复合模式与 `503 未复现` 这类否定语境）。"""
+    parts = [p.strip() for p in str(pattern or "").split(_COMPOSITE_SEP) if p.strip()]
+    if len(parts) > 1:
+        return all(_has_affirmed_hit(text, p) for p in parts)
+    return _has_affirmed_hit(text, pattern)
+
 
 # ── 否定语境识别（规则裁判，2026-12-08）──────────────────────────
 # 规则裁判是裸子串匹配：`503 未复现`、`与下游依赖不可用无关` 都会命中支持词，
@@ -174,7 +292,13 @@ def _has_affirmed_hit(text: str, pattern: str) -> bool:
 #   2. `"id": "lc_2487431b-fd65-..."` 的 UUID 片段命中基础设施裸词 `fd`；
 #   3. 键名 `"endpoint"` 命中服务接口的裸词 `endpoint`。
 # 清洗只作用于关键词匹配的输入，不影响落盘审计与 LLM 裁判看到的原文。
-_SHELL_KEYS = ("query", "id", "call_uid", "tool_call_id")
+_SHELL_KEYS = (
+    "query", "id", "call_uid", "tool_call_id",
+    # 指标查询的字段名与白名单是"我们查了什么"，不是现场观测：
+    # `allowed_fields` 会把 fd / inode / oom 等全部字段名带进匹配文本，
+    # 曾让 909 容器场景在"验证容器问题"步骤被基础设施假设以 1.0 抢走。
+    "metric", "metric_name", "allowed_fields", "promql", "expression",
+)
 # ── 非观测返回的整行剔除（2026-12-09）──────────────────────────
 # 原始返回里混着三类"不是现场观测"的东西，规则裁判却把它们当现场：
 #   1. 工具调用失败的回显（`工具 'x' 调用超时(>15s)，请检查该服务是否正常运行`）：
@@ -187,6 +311,11 @@ _SHELL_KEYS = ("query", "id", "call_uid", "tool_call_id")
 #      就把 4 条假设同时抬到 1.0）。
 # 只剔除这三类整行，真实日志/指标/端口/健康探测的正文不受影响。
 _DROP_DATA_SOURCES = frozenset({"unavailable", "knowledge_base", "tool_execution"})
+# 探测层：结果只描述"探测目标"，不直接等于被诊断服务的故障层。
+# 目标地址往往是执行器自己猜的（127.0.0.1 / 服务名），refused、DNS 失败甚至
+# 超时都可能只是"目标没部署/目标名不可解析"，不能据此判服务的网络故障。
+# 健康现场实测：端口探测 refused/超时被读成网络故障 53%~57% 并给出确定性结论。
+_PROBE_DATA_SOURCE = "probe_target"
 _TOOL_FAILURE_ECHO_RE = re.compile(r"^工具 '[^']*' 调用(超时|失败|连接失败)")
 
 
@@ -229,14 +358,20 @@ def _iter_payload_dicts(value: Any, depth: int = 0):
 
 
 def _line_is_non_observational(line: str) -> bool:
-    """判断一行原始返回是否属于"非现场观测"（失败回显/未采到/知识库）。"""
+    """判断一行原始返回是否属于"非现场观测"（失败回显/未采到/知识库/探测目标不可用）。"""
     stripped = line.strip()
     if not stripped:
         return True
     decoded = _decode_layers(stripped)
     if isinstance(decoded, str):
         return bool(_TOOL_FAILURE_ECHO_RE.match(decoded.strip()))
-    for node in _iter_payload_dicts(decoded):
+    nodes = list(_iter_payload_dicts(decoded))
+    # 探测结果描述的是"探测目标"而不是被诊断服务：目标地址常由执行器猜测，
+    # 连接被拒绝/解析失败/超时都可能是"目标没部署"，不能判服务的故障层。
+    if any(str(node.get("data_source") or "").strip().lower() == _PROBE_DATA_SOURCE
+           for node in nodes):
+        return True
+    for node in nodes:
         source = node.get("data_source")
         if isinstance(source, str) and source.strip().lower() in _DROP_DATA_SOURCES:
             return True
@@ -289,7 +424,9 @@ def _payload_leaves(value: Any, depth: int = 0) -> List[str]:
                 pass
         return [value]
     if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return [str(value)]
+        # 数值样本（指标点、耗时、条数）不参与关键词匹配：真实数据里 `1.503`
+        # 这类采样值会被裸词 `503` 命中，把正常指标读成外部依赖故障。
+        return []
     return []
 
 
@@ -530,21 +667,56 @@ class EvidenceJudge:
             if not support_patterns and not contradict_patterns:
                 support_patterns, contradict_patterns = self._fallback_patterns(h.name)
 
-            # 命中必须"未被否定"：`503 未复现` 不算观察到 503。
-            support_hits = [p for p in support_patterns if _has_affirmed_hit(match_text, p)]
-            contradict_hits = [p for p in contradict_patterns if _has_affirmed_hit(match_text, p)]
+            # 命中必须"未被否定"：`503 未复现` 不算观察到 503；`a+b` 复合模式要求同时出现。
+            support_hits = [p for p in support_patterns if _pattern_hit(match_text, p)]
+            # 条件矛盾：同一批观测里已有更明确的同类根因信号时，次生症状不再算矛盾
+            # （NPE 堆栈 + "GC pause" → GC 停顿是次生，不是"不是应用层"的旁证）。
+            conditional = _CONDITIONAL_CONTRADICTIONS.get(h.name, {})
+            contradict_hits = [
+                p for p in contradict_patterns
+                if _pattern_hit(match_text, p)
+                and not any(_pattern_hit(match_text, sup)
+                            for sup in conditional.get(p.strip().lower(), ()))
+            ]
 
             if support_hits:
+                # 两级匹配：具体对象/复合信号与纯泛词命中不同权。support_hits 里只要
+                # 有一条具体信号就按 1.0；全是泛词时降到 0.45，避免 `api`/`依赖`/`503`
+                # 这类词把多个类别同时抬起。
+                specificity = max(pattern_specificity(p) for p in support_hits)
                 evidences.append(
                     Evidence(
                         source=source,
                         target_hypothesis_id=h.id,
                         relation="support",
                         strength=self._compute_strength(support_hits, support_patterns),
+                        specificity=specificity,
                         description=f"观测命中支持模式: {', '.join(support_hits)}",
                         step=step,
                     )
                 )
+                # 证据累计（1010 修复）：一步日志里常有多个**互相独立**的症状
+                # （p99 升高 / error rate / circuit breaker / fallback）。旧实现把它们
+                # 压成一条 strength≤1.0 的证据，7 类假设竞争归一后只能到 ~0.33，
+                # 排序正确却判 uncertain。这里对额外命中的具体模式按 0.6^k 递减追加，
+                # 只累计 specificity≥0.8 的具体信号，纯泛词仍只算基础那一条。
+                extra_patterns = [
+                    p for p in sorted(support_hits, key=pattern_specificity, reverse=True)
+                    if pattern_specificity(p) >= 0.8
+                ][1:]
+                for rank, pattern in enumerate(extra_patterns[:_MAX_EXTRA_SUPPORTS], start=1):
+                    evidences.append(
+                        Evidence(
+                            source=source,
+                            target_hypothesis_id=h.id,
+                            relation="support",
+                            strength=round(_EXTRA_SUPPORT_DECAY ** rank, 3),
+                            specificity=pattern_specificity(pattern),
+                            description=f"追加命中支持模式: {pattern}",
+                            pattern=f"rule:{pattern}",
+                            step=step,
+                        )
+                    )
 
             if contradict_hits:
                 evidences.append(
@@ -591,12 +763,26 @@ class EvidenceJudge:
           - WARN       → 0.9
           - INFO 干扰  → 0.45(被系统性压制)
         从代码层实现「ERROR 主治 > INFO 干扰」，不依赖 LLM 是否自觉遵守 prompt。
+
+        2026-12-12: 真实 CLS/夹具返回是 JSON（`"level": "INFO"`），不是
+        `[INFO]` 文本标签；且一批日志压在一行里，按行取"最高级别"会让一条
+        ERROR 主治把同批 INFO 干扰也抬到 1.0（606 网络场景因此被 worker pool
+        等 INFO 干扰翻成基础设施）。这里先按结构化日志逐条归属，再退回行级标签。
         """
         attrs = _ATTR_KEYWORDS.get(hypothesis_name, [])
         if not attrs:
             return 1.0
         if not isinstance(observation, str):
             observation = str(observation)
+
+        entry_weights = [
+            _SEVERITY_WEIGHT[level]
+            for level, message in _iter_log_entries(observation)
+            if any(kw in message.lower() for kw in attrs)
+        ]
+        if entry_weights:
+            return max(entry_weights)
+
         found = False
         best = 0.0
         for line in observation.split("\n"):

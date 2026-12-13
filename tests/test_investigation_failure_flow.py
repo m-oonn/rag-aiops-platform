@@ -92,6 +92,10 @@ async def test_failed_investigation_preserves_report_and_owned_refresh(
             tid = terminal['thread_id']
             assert terminal['stage'] == 'investigation_failed'
             assert terminal['diagnosis']['kind'] == 'unlocated'
+            assert terminal['diagnosis']['failure'] == terminal['investigation_failure']
+            if failure_type is httpx.ReadTimeout:
+                assert terminal['diagnosis']['failure']['timed_out'] is True
+                assert '响应超时' in terminal['response']
             if failure_type in {'budget', 'per_run_budget'}:
                 assert terminal['investigation_failure']['code'] == 'evaluation_budget_exceeded'
                 assert terminal['investigation_failure']['reason_code'] == (

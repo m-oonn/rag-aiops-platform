@@ -45,6 +45,7 @@ from src.agent.aiops.termcp_tools import (
 )
 from src.agent.aiops.human_review import build_human_review_node
 from src.agent.aiops.planner import planner
+from src.agent.aiops.quick_check import QUICK_TIMEOUT, quick_request
 from src.agent.aiops.replanner import create_replanner
 from src.agent.aiops.roles import ROLE_EXECUTOR, ROLE_REPLANNER
 from src.agent.aiops.state import PlanExecuteState
@@ -436,6 +437,7 @@ class AIOpsService:
         if not user_input or not user_input.strip():
             yield make_error_event("诊断输入不能为空,请描述当前遇到的故障现象", stage="validation_error")
             return
+        started = time.monotonic()
         # 每次诊断使用唯一 thread_id,防止 MemorySaver 累积 past_steps
         unique_session = f"{session_id[:24]}-{uuid4().hex}"
 
@@ -473,6 +475,9 @@ class AIOpsService:
                 "user_id": user_id,
                 "evidence_events": [],
             }
+            if not terminal_enabled and (request := quick_request(user_input)):
+                initial["quick_check"] = request
+                initial["quick_deadline"] = started + QUICK_TIMEOUT
             config = {"configurable": {"thread_id": unique_session}}
 
             try:
@@ -529,6 +534,10 @@ class AIOpsService:
                     final_response = final_state.values.get("response", "")
                 if not isinstance(final_response, str) or not final_response.strip():
                     raise RuntimeError("诊断结束但未生成有效报告，已有材料已保留，请重新发起诊断")
+                # 规则命中的故障类型要进入用户可见正文，而不只留在结构化 diagnosis 里
+                from src.agent.aiops.fault_rules.integration import append_fault_section
+
+                final_response = append_fault_section(final_response, final_state.values or {})
                 if managed_run:
                     await asyncio.to_thread(
                         run_store.mark_completed, unique_session, final_response
@@ -696,6 +705,9 @@ class AIOpsService:
                 final_response = (final_state.values or {}).get("response", "") if final_state else ""
                 if not isinstance(final_response, str) or not final_response.strip():
                     raise RuntimeError("诊断结束但未生成有效报告，已有材料已保留，请重新发起诊断")
+                from src.agent.aiops.fault_rules.integration import append_fault_section
+
+                final_response = append_fault_section(final_response, (final_state.values or {}) if final_state else {})
                 await asyncio.to_thread(run_store.mark_completed, thread_id, final_response)
                 self._thread_runs.pop(thread_id, None)
                 clear_terminal_context(thread_id)

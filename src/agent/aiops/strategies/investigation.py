@@ -4,6 +4,8 @@ import json
 import ast
 import hashlib
 import ntpath
+import re
+from urllib.parse import urlsplit
 from copy import deepcopy
 from datetime import datetime
 from typing import Literal
@@ -155,6 +157,10 @@ condition 只表达现场条件，例如 dependency_probe/downstream/tcp/failed�
 {prediction_contract}
 contradictions 只保存待核实说明；日志为空、缺少退出历史不等于互相矛盾的现场事实。
 比较网络错误须核对请求、端点、时间、超时与失败阶段。不同超时设置下的TimeoutError和ConnectionRefusedError本身不构成事实冲突。
+调查安装/升级失败时，按实际操作、尝试和时间分别记录目录替换与随后解包，不跨阶段套用错误码。
+拒绝访问、同名进程、PID 或 ACL 都不能单独证明目录被占用。没有直接证据就保留解释，不扩范围。
+分开记录诊断、经单独授权和终端审批的处置，以及处置后复测。除非原来失败的操作有独立成功证据，
+且核对到正确版本或该功能的健康信号，否则不得把安装/升级标为已恢复；进程仍在或没有新错误日志不够。
 日志若有upstream_request，connection_established说明连接是否建立，phase说明实际完成或失败阶段，response_status说明收到的上游状态；只据实际字段判断。
 竞争解释须有具体依据或尚缺的鉴别证据；没有依据的任意可能性不应无限增加。已知同请求上游响应与入口转发状态时，分别核对响应传播与未证实的内部错误，不将二者混为一个解释。
 只描述该有限条件的解释填写 claim_type=observed_condition；深层因果解释保持 causal_explanation，不能用条件冒充因果排除。
@@ -515,6 +521,30 @@ def diagnosis_result(state, decision, kind, records, reason='', *, tracking=None
                '配置变更者、变更动机及未覆盖的历史仍未知。'))
     if tracking is not None:
         result['mechanisms'] = _public_tracking(tracking)
+    # 故障类型定位：用台账规则对同一批证据求值，结果与假设排序并列，不改写结论层级。
+    try:
+        from src.agent.aiops.fault_rules.integration import (
+            apply_rule_causes, apply_rule_localization, fault_localization,
+            load_runtime_records,
+        )
+        localization = fault_localization(state, records)
+        if localization:
+            result['fault_localization'] = localization
+        # 采集快照已落盘：并进本轮记录，规则命中才有编号可引用
+        runtime_records = load_runtime_records(state)
+        if runtime_records:
+            records = {**records, **runtime_records}
+        # 只有 D 级且证据编号可在本轮记录里核对时才把 unlocated 升级为 localized_fault。
+        # 调查未完成（模型输出无效/超时/预算拦截，reason 非空）时不升级：
+        # 规则只能补充线索，不能替一次失败的调查改结论层级。
+        if not reason:
+            result = apply_rule_localization(result, records)
+            # 规则原因合同：证据原文可逐字对上的，才升级为 confirmed_cause
+            result = apply_rule_causes(result, records)
+    except Exception as exc:  # 规则包异常不应吞掉诊断本身，但必须如实可见
+        import logging
+        logging.getLogger(__name__).exception('故障类型规则判定失败')
+        result['fault_localization'] = {'error': str(exc)[:300]}
     return result
 
 
@@ -3463,17 +3493,17 @@ def investigation_context(state, records):
         if key in records and quote and quote in records[key]["payload"]:
             quotes.setdefault(key, quote[:2000])
     # Keep the latest configured source facts citable after unrelated raw outputs roll over.
-    sources = {}
+    sources, scoped = {}, {}
     for key, record in current_probe_records(records).items():
         raw = json.loads(record['payload'])
+        if not in_business_scope(raw, state.get('target_resolution'), records):
+            continue
+        scoped[key] = record
         operation, body = raw.get('operation'), raw.get('payload') or {}
-        if (operation in {'configuration', 'text_logs', 'dependency_probe'}
-                and in_business_scope(raw, state.get('target_resolution'), records)):
+        if operation in {'configuration', 'text_logs', 'dependency_probe'}:
             subject = (body.get('dependency') if operation == 'dependency_probe' else
                        (body.get('service'), body.get('path'), body.get('contains', '')))
             sources[(operation, subject)] = key
-    scoped = {key: record for key, record in current_probe_records(records).items()
-        if in_business_scope(json.loads(record['payload']), state.get('target_resolution'), records)}
     cause_ids = sorted(set().union(*_direct_cause_evidence(scoped, state).values()))
     # Emit keys in arrival order so a new observation appends to the end of the
     # projection instead of reshuffling it; the serialized context is the prompt
@@ -3491,7 +3521,7 @@ def investigation_context(state, records):
         context[key] = {"step": records[key]["step"],
                         **records[key].get('provenance', {}), **records[key].get('sampling', {}),
                         "excerpt": records[key]["payload"][:2000]}
-        if cited:
+        if cited and quotes[key] not in context[key]["excerpt"]:
             context[key]["verified_quote"] = quotes[key]
     # Project only successful run-scoped reads, reconstructed from validated originals.
     from src.agent.aiops.evidence_reader import read_query_key, stored_excerpt
@@ -4124,9 +4154,78 @@ def empty_terminal_claim(decision):
                 or decision.supporting_evidence)
 
 
+def scoped_business_status(state, records):
+    """Answer an explicit registered-path status question, not a health verdict."""
+    scope = state.get('target_resolution') or {}
+    service = scope.get('service', '')
+    question = re.fullmatch(
+        r'\s*(?:帮我)?(?:检查(?:一下)?|看看)\s*([\w.-]+)\s+的?\s*(/[^\s；。？?]+)\s*'
+        r'(?:业务)?(?:链路|接口|入口)?\s*是否正常'
+        r'(?:[；;]\s*引用证据[，,]\s*说明检查范围及仍未知之处)?[。？?！!]?\s*', state.get('input', ''))
+    if (not question or question[1].casefold() != service.casefold()
+            or scope.get('status') != 'resolved' or scope.get('mismatches') or state.get('investigation_failure')):
+        return None
+    path = question[2]
+    entries = [(url, alias) for url, alias in scope.get('services', {}).get(service, {}).get('entries', {}).items()
+               if urlsplit(url).path == path]
+    deps = list(dict.fromkeys(scope.get('allowed_dependencies', [])))
+    if len(entries) != 1 or entries[0][1] not in deps:
+        return None
+    if _localized_findings(records, state) or _observation_conflicts(records, state):
+        return None
+    entry, entry_alias = entries[0]
+    current = current_probe_records(records)
+    by_dep = {}
+    for key, record in current.items():
+        raw = json.loads(record['payload'])
+        body = raw.get('payload') or {}
+        if not in_business_scope(raw, scope, current):
+            continue
+        if raw.get('operation') == 'text_logs':
+            for line in body.get('lines', []):
+                try:
+                    event = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if (isinstance(event, dict) and event.get('path') == path
+                        and type(event.get('status')) is int and event['status'] >= 400):
+                    return None
+        name = body.get('dependency')
+        if raw.get('operation') != 'dependency_probe' or name not in deps:
+            continue
+        http = body.get('http') or {}
+        status = dependency_http_status(http)
+        if (raw.get('truncated') or not record.get('readable') or not dependency_healthy(body)
+                or status is None or not 200 <= status < 300 or not http.get('url')
+                or (name == entry_alias and http['url'] != entry)):
+            return None
+        citation = _record_citation(key, record, ('http',))
+        if not citation:
+            return None
+        by_dep[name] = ({'label': f'{name} · {http["url"]}', 'result': f'HTTP {status}',
+                         'evidence_id': key}, citation.model_dump())
+    if not all(name in by_dep for name in deps):
+        return None
+    ordered = [entry_alias, *[name for name in deps if name != entry_alias]]
+    checks, citations = map(list, zip(*(by_dep[name] for name in ordered)))
+    title = f'{path} 与登记依赖本次均收到成功的 HTTP 响应'
+    boundary = '仅代表本次采样的 HTTP 响应；未核验业务响应内容、浏览器控制台或其他功能，也不代表当前状态。'
+    response = '\n'.join([title, *(f'[{row["evidence_id"]}] {row["label"]}：{row["result"]}' for row in checks), boundary])
+    return {'plan': [], 'response': response, 'diagnosis': {
+        'version': 1, 'kind': 'unlocated', 'scope': entry, 'conclusion': title,
+        'quick_checks': checks, 'evidence': citations, 'limitations': [boundary], 'alternatives': [],
+        'stop_reason': '已回答本次 HTTP 状态查询，未进行根因判定。'},
+        'investigation_memory': {**(state.get('investigation_memory') or {}),
+            'next_check': '', 'next_tools': [], 'next_arguments': None, 'decision_trace': None,
+            'status_closeout': {'policy': 'scoped_business_status', 'step': len(state.get('past_steps', [])),
+                                'evidence_ids': [row['evidence_id'] for row in checks]}}}
+
+
 class InvestigationStrategy(BaseReplanStrategy):
     async def decide(self, state):
         records = evidence_index(state)
+        if (status := scoped_business_status(state, records)) is not None:
+            return status
         # Keep every evidence identifier and the previously cited facts, even when
         # long tool outputs are shortened for model context. Full output stays in SQLite.
         memory = state.get("investigation_memory", {})
@@ -4225,6 +4324,7 @@ class InvestigationStrategy(BaseReplanStrategy):
                 result['diagnosis'] = diagnosis_result(state, saved_decision, 'unlocated',
                     evidence_index(state), fallback['blocked_reason'],
                     tracking=fallback.get('hypothesis_tracking'))
+                result['diagnosis']['failure'] = result['investigation_failure']
             if cause_correction is not None:
                 if cause_correction['status'] == 'requested':
                     cause_correction['status'] = result.get('investigation_failure', {}).get('code', 'rejected')
@@ -4524,7 +4624,7 @@ class InvestigationStrategy(BaseReplanStrategy):
                 reason_code = error['code']
                 if correction is not None:
                     correction['status'] = 'evaluation_budget_exceeded'
-                reason = f'本地评测预算门槛拒绝发送（{reason_code}），调查中断；保留已采证据，未完成诊断。'
+                reason = '本地评测预算拦截了下一次模型请求，请求未发送。已保留现场证据，未完成诊断。'
                 records = evidence_index(state)
                 return finish({'plan': [], 'response': incomplete_report(state, records, reason),
                         'investigation_failure': {'code': 'evaluation_budget_exceeded',
@@ -4538,12 +4638,14 @@ class InvestigationStrategy(BaseReplanStrategy):
                 raise
             if correction is not None:
                 correction['status'] = 'model_request_failed'
-            reason = (f'模型决策请求失败（{type(exc).__name__}），已停止调查并保留已有证据；'
-                      '需要重新发起调查。')
+            timed_out = isinstance(exc, TimeoutError) or type(exc).__name__ in {'APITimeoutError', 'ReadTimeout', 'ConnectTimeout'}
+            reason = ('等待模型服务响应超时，调查已停止，现场证据已保留。' if timed_out else
+                      '未能获得模型服务响应，调查已停止，现场证据已保留。')
             records = evidence_index(state)
             decision = InvestigationDecision(hypothesis='')
             return finish({'plan': [], 'response': incomplete_report(state, records, reason),
-                    'investigation_failure': {'code': 'model_request_failed', 'error_type': type(exc).__name__, 'message': reason},
+                    'investigation_failure': {'code': 'model_request_failed', 'error_type': type(exc).__name__,
+                        'timed_out': timed_out, 'message': reason},
                     'diagnosis': diagnosis_result(state, decision, 'unlocated', records, reason)})
         return finish(result)
 

@@ -563,3 +563,59 @@ async def test_fatal_parallel_failure_waits_for_sibling_cancellation(monkeypatch
         released.set()
         await asyncio.wait_for(closed.wait(), 1)
         await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('case', ['reuse', 'expired', 'wrong_target', 'not_persisted', 'truncated',
+                                  'wrong_source', 'wrong_hash', 'collector_error', 'scope_conflict',
+                                  'terminal', 'mixed', 'different_arguments', 'later_step'])
+async def test_first_executor_reuses_only_the_fresh_saved_planning_inventory(case, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from importlib import import_module
+    from langchain_core.messages import AIMessage, ToolMessage
+    from src.probe.protocol import evidence
+
+    module = import_module('src.agent.aiops.executor')
+    monkeypatch.setattr(module.settings, 'PROBE_ENABLED', True)
+    target = module.settings.PROBE_TARGET_ID
+    original = evidence(target_id='other-host' if case == 'wrong_target' else target,
+        operation='inventory', payload={'configured_services': {'orders': {}}}, truncated=case == 'truncated')
+    if case == 'expired':
+        original['collected_at'] = (datetime.now(timezone.utc) - timedelta(minutes=4)).isoformat()
+    if case == 'wrong_source':
+        original['data_source'] = 'termcp_approved_target'
+    if case == 'wrong_hash':
+        original['payload']['extra'] = 'not covered by the hash'
+    if case == 'collector_error':
+        original = evidence(target_id=target, operation='inventory', payload={'error': 'unavailable'})
+    saved_id = 'ev-' + 'a' * 32
+    state = {'autonomous_investigation': True, 'terminal_enabled': case == 'terminal', 'thread_id': 'inventory-reuse',
+        'target_resolution': {'status': 'resolved', 'target_id': target, 'allowed_services': ['orders'],
+                              'mismatches': ['orders identity conflict'] if case == 'scope_conflict' else []},
+        'raw_evidence': [('probe_inventory', json.dumps(original))],
+        'evidence_events': [] if case == 'not_persisted' else [{'evidence_id': saved_id, 'kind': 'inventory',
+            **{k: original[k] for k in ('target_id', 'raw_hash', 'collected_at')}}],
+        'past_steps': [('existing step', 'done')] if case == 'later_step' else []}
+    tools = [_make_fake_tool('probe_inventory', 0), _make_fake_tool('probe_resource_snapshot', 0)]
+    monkeypatch.setattr(module, '_get_tools_for_state', AsyncMock(return_value=(tools, None)))
+    monkeypatch.setattr(module, 'create_agent_llm', MagicMock())
+    calls = [{'name': 'probe_inventory', 'id': 'inventory', 'args': {'limit': 5} if case == 'different_arguments' else {}}]
+    if case == 'mixed':
+        calls.append({'name': 'probe_resource_snapshot', 'id': 'resources', 'args': {}})
+    invoke = AsyncMock(side_effect=[AIMessage(content='', tool_calls=calls), AIMessage(content='step summary')])
+    monkeypatch.setattr(module, 'ainvoke_with_retry', invoke)
+    actual_tool = AsyncMock(side_effect=lambda tc, *_: ToolMessage(content='live result', tool_call_id=tc['id']))
+    monkeypatch.setattr(module, '_run_single_tool', actual_tool)
+
+    summary, raw = await module._run_step('核对主机清单', state)
+
+    if case == 'reuse':
+        assert saved_id in summary
+        assert json.loads(raw) == {'data_source': 'planning_evidence_reuse', 'tool': 'probe_inventory',
+                                   'evidence_id': saved_id}
+        assert invoke.await_count == 1
+        actual_tool.assert_not_awaited()
+    else:
+        assert summary == 'step summary'
+        assert invoke.await_count == 2
+        assert [c.args[0]['name'] for c in actual_tool.await_args_list] == [c['name'] for c in calls]

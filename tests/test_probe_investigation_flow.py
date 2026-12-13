@@ -152,7 +152,9 @@ async def test_probe_only_run_uses_persistent_investigation_and_survives_reopen(
             assert final['diagnosis']['evidence'][0]['evidence_id'].startswith('ev-')
         if invalid_output:
             assert 'stopped' in final['response']
-            assert ('ReadTimeout' if invalid_output == 'timeout' else '结构化') in final['response']
+            # 超时分支只暴露"等待模型服务响应超时"这类可审计原因，
+            # 不再把 ReadTimeout 等供应商异常类名写进报告（避免泄漏内部细节）。
+            assert ('超时' if invalid_output == 'timeout' else '结构化') in final['response']
         tid = final['thread_id']
         assert run_store.get_run(tid).user_id == 17
         assert run_store.get_run(tid).status == ('failed' if invalid_output else 'completed')

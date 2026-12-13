@@ -254,3 +254,56 @@ async def test_segmented_investigation_runs_beyond_graph_default_recursion_witho
         "past_steps": [], "response": "", "autonomous_investigation": True})]
     assert calls == list(range(35))
     assert events[-1]["type"] == "report"
+
+
+# ── 计划层变更核查保底（_ensure_change_check_step） ──────────────────
+
+
+def _named_tool(name: str):
+    tool = MagicMock()
+    tool.name = name
+    return tool
+
+
+def test_planner_appends_change_check_when_missing():
+    """有变更查询能力但计划漏排时，确定性补一步变更核查。"""
+    from src.agent.aiops.planner import _CHANGE_CHECK_STEP, _ensure_change_check_step
+    steps = ["查 CPU 指标", "查服务日志"]
+    out = _ensure_change_check_step(steps, [_named_tool("search_changes")])
+    assert len(out) == 3 and out[-1] == _CHANGE_CHECK_STEP
+
+
+def test_planner_keeps_existing_change_check():
+    from src.agent.aiops.planner import _ensure_change_check_step
+    steps = ["查 CPU 指标", "查一下最近有没有发布或配置变更"]
+    assert _ensure_change_check_step(steps, [_named_tool("search_changes")]) == steps
+
+
+def test_planner_skips_change_check_without_tool():
+    from src.agent.aiops.planner import _ensure_change_check_step
+    steps = ["查 CPU 指标"]
+    assert _ensure_change_check_step(steps, [_named_tool("query_metrics")]) == steps
+
+
+def test_planner_change_check_respects_plan_cap():
+    """已满 6 步时替换最后一步，不突破计划费用边界。"""
+    from src.agent.aiops.planner import _CHANGE_CHECK_STEP, _ensure_change_check_step
+    steps = [f"步骤{i}" for i in range(6)]
+    out = _ensure_change_check_step(steps, [_named_tool("search_changes")])
+    assert len(out) == 6 and out[-1] == _CHANGE_CHECK_STEP
+
+
+def test_planner_summary_mention_is_not_a_change_check():
+    """`结合变更情况给出结论` 只是总结措辞，不算已做变更核查。"""
+    from src.agent.aiops.planner import _CHANGE_CHECK_STEP, _ensure_change_check_step
+    steps = ["查 CPU 指标", "结合变更情况给出根因判断"]
+    out = _ensure_change_check_step(steps, [_named_tool("search_changes")])
+    assert out[-1] == _CHANGE_CHECK_STEP and len(out) == 3
+
+
+def test_planner_summary_with_change_words_is_not_a_change_check():
+    """总结句里写"汇总…变更记录"不算已核查变更，仍要补一步真查询。"""
+    from src.agent.aiops.planner import _CHANGE_CHECK_STEP, _ensure_change_check_step
+    steps = ["查 CPU 指标", "汇总内存、CPU、变更记录和日志，给出根因判断"]
+    out = _ensure_change_check_step(steps, [_named_tool("search_changes")])
+    assert out[-1] == _CHANGE_CHECK_STEP and len(out) == 3

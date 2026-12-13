@@ -24,7 +24,12 @@ import re
 from typing import Any, Dict, List, Optional
 
 from src.agent.aiops.core.evidence_judge import EvidenceJudge
-from src.agent.aiops.core.hypothesis import Evidence, Hypothesis, HypothesisManager
+from src.agent.aiops.core.hypothesis import (
+    Evidence,
+    Hypothesis,
+    HypothesisManager,
+    rank_candidates,
+)
 from src.agent.aiops.core.hypothesis_generator import HypothesisGenerator
 from src.agent.aiops.core.hypothesis_reinterpreter import HypothesisReinterpreter
 from src.agent.aiops.evidence_sources import format_availability_note, format_knowledge_references
@@ -54,6 +59,23 @@ _SIDEBAR_PLAN_CAP = 6
 # 隐藏假设孵化触发条件：至少执行 2 步且 top 概率低于阈值
 _INCUBATE_AFTER_STEPS = 2
 _INCUBATE_TOP_THRESHOLD = 0.35
+
+# 结论/汇总步骤是模型对观测的自我解释，不是现场观测。把它送进证据裁判等于自证，
+# 会把"我在总结里提到的依赖/接口"变成支持证据（1010 接口场景曾被总结步骤翻成外部依赖）。
+_SUMMARY_STEP_MARKERS = ("汇总", "总结", "给出根因", "诊断结论", "综合判断", "出报告")
+# 知识库/经验检索是参考资料，不是现场观测。检索结果里天然会同时出现
+# "CPU 高 / 接口超时 / 依赖不可用" 等所有故障词，送进裁判会把所有假设一起抬高。
+_KNOWLEDGE_STEP_MARKERS = ("知识库", "检索知识", "knowledge_base", "排查经验")
+
+
+def _is_summary_step(step: str) -> bool:
+    text = str(step or "")
+    return any(marker in text for marker in _SUMMARY_STEP_MARKERS)
+
+
+def _is_knowledge_step(step: str) -> bool:
+    text = str(step or "")
+    return any(marker in text for marker in _KNOWLEDGE_STEP_MARKERS)
 
 
 # ── 默认假设模板 ──────────────────────────────────────────
@@ -100,6 +122,10 @@ _DEFAULT_HYPOTHESES: List[Hypothesis] = [
             # 命中, 无差别把应用层抬到主治之上(规则裁判偏应用层根因之一)。改用具体应用层信号:
             "outofmemory", "out of memory", "oom", "5xx", "nullpointer",
             "stacktrace", "rejected execution",
+            # 真实 ES 日志里的英文类名是**连写**的: `RejectedExecutionException`
+            # 不含空格, 上面的 "rejected execution" 匹配不到, 只能靠泛词 exception
+            # 记 0.45 特异性(report-service 实测因此被压到与干扰同级)。
+            "rejectedexecution", "nullpointerexception",
             # 具体应用层特征词(中文侧)：堆栈/线程池耗尽/死循环/请求超时,
             # 修复 e2e 与对抗场景"app 证据不足"——这些词在依赖或网络故障日志中不出现。
             "堆栈", "线程池", "死循环", "请求超时",
@@ -162,7 +188,7 @@ _DEFAULT_HYPOTHESES: List[Hypothesis] = [
             "时钟偏移",
             # 英文实证症状(与盲测主治对齐; 修复规则裁判"英文主治不命中→被泛词带走"):
             "config revision", "config mismatch", "rate limit",
-            "timeout setting", "throttl",
+            "timeout setting",
         ],
         contradictions=["配置正确", "配置匹配", "阈值合理", "无明显异常"],
         probability=0.20,
@@ -182,8 +208,14 @@ _DEFAULT_HYPOTHESES: List[Hypothesis] = [
             # 给外部依赖凭空累积支持，压过真正的配置根因。改为复合信号，
             # 仅在"上游本身不可用/故障"的语义下命中(303 的 "upstream third-party ... 503"
             # 仍由 api/503/upstream third-party 命中，回归不受影响)。
-            "upstream unavail", "upstream 不可用", "upstream api", "upstream third-party",
+            "upstream unavail", "upstream 不可用", "upstream third-party",
+            # 原 `upstream api` 是裸子串: 网关日志 `upstream api-gateway -> order-service`
+            # 也命中, 把"网关转发给谁"读成"依赖不可用"(api-gateway 真实验证被抬到 85%)。
             "上游",
+            # 英文实证症状(真实 ES 日志; 中文同义词匹配不到英文原文):
+            # HikariPool / MySQL 锁等待 / 慢查询是依赖侧的确定性信号。
+            "connection pool", "pool exhausted", "hikari",
+            "connection is not available", "slow query", "lock wait",
             "不一致", "降级", "熔断", "慢查询", "锁等待", "连接池",
             # 同步类仅"同步失败/延迟"语义命中,防 data-sync 等含"同步"业务词的
             # 正常日志被裸词误抬(infra_cpu 剧本 CPU 飙升被误判外部依赖的根因):
@@ -191,6 +223,11 @@ _DEFAULT_HYPOTHESES: List[Hypothesis] = [
         ],
         contradictions=[
             "依赖正常", "外部服务正常", "database 正常", "redis 正常",
+            # 英文可对照：`database and cache appear reachable` 是"依赖可达"的否定证据，
+            # 但裸词 database/cache 仍会命中支持侧，必须显式给矛盾证据（1010 接口场景）。
+            # 不用裸 reachable：它是 unreachable 的子串，会把 303 的依赖故障反判掉。
+            "database and cache appear reachable", "database reachable", "cache reachable",
+            "dependencies reachable",
             # 否定/正常语境脱敏：裸词 database/redis/api/锁等待/降级 会被
             # "查询正常/响应正常/无锁等待/无降级" 等**正常信号**命中误判支持
             # (thread_pool/gc_pause 场景依赖被无脑抬升的历史根因)。补矛盾侧:
@@ -234,6 +271,13 @@ _DEFAULT_HYPOTHESES: List[Hypothesis] = [
             "错误率 飙升", "错误率 上升", "错误率 12", "p99", "endpoint",
             "circuit", "熔断", "fallback", "服务 降级", "服务降级",
             "5xx 返回", "5xx 错误", "大量 5xx",
+            # 英文实证症状(Envoy/网关侧 5xx 与上游连接失败是接口层的主要观测)。
+            # 复合模式用 `+` 表示"同一批观测里同时出现"：单个 `503` 是泛词(外部依赖
+            # 也命中), 但 `503 + upstream` 这种组合只在"网关对外 5xx、上游转发失败"
+            # 时出现，属接口层高特异性信号(api-gateway 真实日志实测)。
+            "upstream connect", "reset before headers", "no healthy upstream",
+            "http 503", "503+upstream", "5xx+endpoint",
+            "endpoint latency", "error rate on",
         ],
         contradictions=["接口正常", "接口 稳定", "无熔断",
                         # "fallback to default profile" 是配置回退语义, 非接口降级:
@@ -306,7 +350,8 @@ def _clean_step_result(text: str, max_len: int = 240) -> str:
     return collapsed[:max_len] + "…"
 
 
-def _evidence_sufficiency_problem(past_steps: list, availability: list | None = None) -> str | None:
+def _evidence_sufficiency_problem(past_steps: list, availability: list | None = None,
+                                  has_support_evidence: bool = False) -> str | None:
     """检测关键证据源的状态: 整体缺失 或 降级来源(工具故障但已本地兜底)。
 
     返回的说明分两类(供 _local_respond 标注):
@@ -319,18 +364,31 @@ def _evidence_sufficiency_problem(past_steps: list, availability: list | None = 
     2026-12-08: 门控此前只看日志一个来源 (web-844ed79e 暴露: 日志"成功查询 0 条"不算缺失,
     探针缺席、指标正常, 于是门控放行了一个 93% 的假阳性)。现在补上整轮空洞判定,
     并把可用性快照里缺席的来源一并写进说明。
+
+    2026-12-12: 只要 top 假设已经拿到正向支持证据，单一来源（日志/探针）缺席就不再
+    把结论降级为 missing。来源缺席仍由 `evidence_source_availability` 在报告中单独
+    标注，门控只负责"有没有证据能支撑结论"这一件事。
     """
+    if has_support_evidence:
+        return None
     degraded = False
-    for step, result in past_steps:
-        low_step = str(step).lower()
-        if "log" in low_step or "日志" in str(step) or "search_log" in low_step:
-            text = str(result)
-            # 方案 C: search_log 不可用时 executor 从本地日志缓存降级读取,文本含本来源标记
-            if "本地副本降级" in text or "local_cache" in text or "日志服务不可达" in text:
-                degraded = True
-                continue
-            if any(kw in text for kw in ("不存在", "跳过", "缺失", "服务可能未启动", "连接失败", "无法获取")):
-                return f"日志证据缺失(检索工具不可用), {len(past_steps)} 步观测中日志步骤无法取证"
+    log_steps = [
+        (step, result) for step, result in past_steps
+        if "log" in str(step).lower() or "日志" in str(step) or "search_log" in str(step).lower()
+    ]
+    # 只要有一个日志步骤真正拿到了条目，就不能因为另一个步骤"主题不存在/跳过"
+    # 把整轮判成日志缺失（2026-12-12：101 场景拓扑查找失败但日志查询成功，曾被误判）。
+    has_log_data = any(_has_log_rows(result) for _, result in log_steps)
+    for step, result in log_steps:
+        text = str(result)
+        # 方案 C: search_log 不可用时 executor 从本地日志缓存降级读取,文本含本来源标记
+        if "本地副本降级" in text or "local_cache" in text or "日志服务不可达" in text:
+            degraded = True
+            continue
+        if not has_log_data and any(
+            kw in text for kw in ("不存在", "跳过", "缺失", "服务可能未启动", "连接失败", "无法获取")
+        ):
+            return f"日志证据缺失(检索工具不可用), {len(past_steps)} 步观测中日志步骤无法取证"
     if degraded:
         return f"日志证据来自本地降级副本(日志服务不可达), {len(past_steps)} 步观测中日志步骤已本地兜底"
 
@@ -356,11 +414,27 @@ _EMPTY_OBSERVATION_MARKERS = (
 )
 
 
+def _has_log_rows(result: object) -> bool:
+    """日志结果里是否真的带回了条目（而不是"成功查询 0 条"）。"""
+    text = str(result)
+    if '"logs": [' in text and '"logs": []' not in text:
+        return True
+    return "成功查询" in text and "成功查询 0 条" not in text
+
+
 def _observation_is_empty(result: object) -> bool:
-    """观测文本是否只是"没查到"这一类空结论（没有任何数据点）。"""
+    """观测文本是否只是"没查到"这一类空结论（没有任何数据点）。
+
+    结构化返回（指标点/日志条目）即使摘要里出现"未超过阈值"等字样，也已经有
+    可核对的数据，不能算空观测；否则纯指标型诊断会被门控误判为 missing。
+    """
     text = str(result)
     if not text.strip():
         return True
+    if "成功查询 0 条" in text or '"logs": []' in text or "没有查到匹配的记录" in text:
+        return True
+    if any(key in text for key in ('"data_points": [', '"statistics": {', '"logs": [')):
+        return False
     return any(marker in text for marker in _EMPTY_OBSERVATION_MARKERS)
 
 
@@ -430,6 +504,110 @@ def _change_conflict_evidences(step: str, result: Any, pre_top_id: Optional[str]
                     relation="support", strength=0.7,
                     description="[变更相关性] 已取得变更记录，需继续核对与故障的关系",
                     step=step_no)]
+
+
+# ── 变更层裁定（因果分层，2026-12-12）────────────────────────────
+# 同一组真实证据，LLM 语义裁判有时把结论抬到"变更/发布引入"、有时停在
+# "应用层异常"（真实后端两次实测 98.7% vs 97.6%），层级归属不稳定。这里把
+# "根因归到哪一层"从语义裁判里拿出来，用确定性规则裁定：
+#   - 变更内容与用户报告的症状属于同一因果概念（JVM 堆 → OOM/GC）→ 变更层是
+#     根因层，症状层只是表征；
+#   - 只有时间共现、内容无交集 → 变更层只是候选，概率封顶，不能凭"同期有发布"
+#     夺走根因位（对齐 test_concurrent_change_does_not_disprove_existing_symptom_evidence）。
+_CHANGE_CAUSE_CONCEPTS: dict[str, tuple[str, ...]] = {
+    "内存": ("jvm", "heap", "xmx", "outofmemory", "oom", "gc", "堆", "内存", "memory"),
+    "超时": ("timeout", "timed out", "deadline", "超时", "响应时间"),
+    "连接池": ("连接池", "connection pool", "pool", "连接数", "线程池", "thread pool"),
+    "网络": ("dns", "tls", "ssl", "connection", "connect", "refused", "reset", "网络", "握手", "丢包"),
+    "限流": ("限流", "rate limit", "429", "throttl", "quota", "配额"),
+    "索引": ("索引", "index", "rebuild", "重建", "慢查询"),
+    "磁盘": ("disk", "inode", "磁盘", "空间不足"),
+    "资源": ("cpu", "load", "负载", "副本", "replica", "scale", "扩缩容"),
+    "消息队列": ("kafka", "mq", "队列", "queue", "lag", "积压", "consumer", "消费"),
+}
+# 仅时间共现时变更层的概率上限：低于 _RESPOND_CONFIDENCE_FLOOR(0.50)，
+# 保证它只能是"强候选/触发线索"，不能单独构成确定性根因。
+_CHANGE_CORRELATION_CAP = 0.35
+# 因果确认时变更层相对症状层领先的幅度（根因层优先，但保留症状层作为表征）。
+_CHANGE_ROOT_TARGET_MARGIN = 0.10
+
+
+def _iter_change_records(value: Any, depth: int = 0) -> List[dict]:
+    """从工具返回里取出结构化变更记录；只认 changes/found 结构，不认提示语。"""
+    if depth > 10:
+        return []
+    if isinstance(value, str):
+        stripped = value.strip()
+        # 执行器会把工具返回的 JSON 字符串再 json.dumps 一次（双重编码），
+        # 此时外层以引号开头，也必须继续解包，否则真实变更记录会被漏掉。
+        if not stripped or stripped[:1] not in ('"', "{", "["):
+            return []
+        try:
+            return _iter_change_records(json.loads(stripped), depth + 1)
+        except ValueError:
+            # 一步里可能拼接多个工具返回（每个一行 JSON）：整体解析失败时逐行解包。
+            lines = value.splitlines()
+            if len(lines) <= 1:
+                return []
+            records: List[dict] = []
+            for line in lines:
+                records.extend(_iter_change_records(line, depth + 1))
+            return records
+    if isinstance(value, list):
+        records: List[dict] = []
+        for item in value:
+            records.extend(_iter_change_records(item, depth + 1))
+        return records
+    if not isinstance(value, dict):
+        return []
+    if value.get("error") or value.get("data_source") == "unavailable":
+        return []
+    changes = value.get("changes")
+    if isinstance(changes, list):
+        return [c for c in changes if isinstance(c, dict) and c.get("change_id")]
+    if value.get("found") is True and isinstance(value.get("change"), dict):
+        change = value["change"]
+        return [change] if change.get("change_id") else []
+    if value.get("type") == "text":
+        return _iter_change_records(value.get("text"), depth + 1)
+    return _iter_change_records(value.get("content"), depth + 1)
+
+
+def _change_cause_concepts(text: str) -> set[str]:
+    low = str(text or "").lower()
+    return {name for name, words in _CHANGE_CAUSE_CONCEPTS.items()
+            if any(word in low for word in words)}
+
+
+def _change_layer_verdict(change_result: Any,
+                          symptom_text: str) -> tuple[Optional[str], List[str]]:
+    """返回 (裁定, 共同概念)：confirmed=因果确认，correlation=仅时间共现，None=无变更记录。"""
+    records = _iter_change_records(change_result)
+    if not records:
+        return None, []
+    change_text = " ".join(
+        f"{record.get('change_type', '')} {record.get('description', '')}"
+        for record in records
+    )
+    matched = sorted(_change_cause_concepts(change_text) & _change_cause_concepts(symptom_text))
+    return ("confirmed" if matched else "correlation"), matched
+
+
+def _apply_change_layer_arbitration(manager, verdict: str, concepts: List[str]) -> Optional[dict]:
+    """按裁定调整变更层概率；只改竞争归一后的分布，不改证据与排序分。"""
+    change = manager.get_hypothesis(_CHANGE_HYPOTHESIS.id)
+    if change is None or change.status == "falsified":
+        return None
+    if verdict == "confirmed":
+        others = [h for h in manager.get_active_hypotheses() if h.id != change.id]
+        top_other = max((h.probability for h in others), default=0.0)
+        target = min(0.95, max(change.probability, top_other + _CHANGE_ROOT_TARGET_MARGIN))
+        if target <= change.probability:
+            return None
+        return manager.arbitrate_layer(change.id, target)
+    if change.probability > _CHANGE_CORRELATION_CAP:
+        return manager.arbitrate_layer(change.id, _CHANGE_CORRELATION_CAP)
+    return None
 
 
 def _local_respond(
@@ -566,14 +744,19 @@ def _local_respond(
 
     report += format_knowledge_references(state.get("raw_evidence"))
 
-    # 候选根因及置信度。top 自己不能再列进"证据不支持"——否则同一假设既当结论
+    # 候选根因排序。top 自己不能再列进"证据不支持"——否则同一假设既当结论
     # 又被标注为不支持（web-844ed79e 的真实报告就出现了这种自相矛盾）。
+    # 排序按"特异性支持质量 - 反证惩罚"，不是只看归一化概率；低概率但无反证的
+    # 候选保留为待查，避免把可能并存的第二个原因提前丢掉。
+    candidate_rows = rank_candidates(hypothesis_space, k=3)
     if hypothesis_space and top:
-        others = [h for h in sorted(hypothesis_space, key=lambda h: h["probability"], reverse=True)
-                  if h["id"] != top["id"]][:3]
+        others = [row for row in candidate_rows if row["id"] != top["id"]][:3]
         if others:
             lines = "\n".join(
-                f"- **{h['name']}**（把握 {h['probability']:.0%}）" for h in others
+                f"- **{row['name']}**（把握 {row['probability']:.0%}；"
+                f"支持 {row['support_count']} / 反证 {row['contradict_count']}）"
+                f"——{row['retention_reason']}"
+                for row in others
             )
             # top 自己也没到阈值时，别把并列候选说成"证据不支持"——那等于宣称已排除它们。
             heading = (
@@ -581,7 +764,12 @@ def _local_respond(
                 if top["probability"] < _RESPOND_CONFIDENCE_FLOOR
                 else "## 其他可能（目前证据不支持）"
             )
-            report += f"{heading}\n{lines}\n\n"
+            report += (
+                f"{heading}\n"
+                f"> 以下候选按证据质量排序，彼此不互斥；若多条同时有支持，"
+                f"可能是并发/耦合故障，需要分别核实。\n"
+                f"{lines}\n\n"
+            )
     # 证据来源标注: 明确本次可用/缺席的证据源,让结论的可信边界可见(静默失效可见化)
     report += format_availability_note(availability)
     # 没有任何可核对数据时不能宣称"基于本次真实采集的证据"——本轮就没有证据。
@@ -603,6 +791,7 @@ def _local_respond(
     diagnosis, memory = _fallback_diagnosis(
         state, ranked, top, localized=localized, sufficiency_note=sufficiency_note,
         availability=availability)
+    diagnosis["candidate_ranking"] = candidate_rows
     return {"response": report, "diagnosis": diagnosis, "investigation_memory": memory}
 
 
@@ -610,6 +799,7 @@ def _fallback_hypothesis_rows(ranked: List[dict]) -> List[dict]:
     """把假设空间快照映射成前端可读的候选行（结论未核验，只标关系与状态）。"""
     rows: List[dict] = []
     for hypothesis in ranked:
+        detail = rank_candidates([hypothesis], k=1)[0]
         support = _hypothesis_has_support(hypothesis)
         raw_status = hypothesis.get("status")
         if raw_status == "falsified":
@@ -628,6 +818,11 @@ def _fallback_hypothesis_rows(ranked: List[dict]) -> List[dict]:
             "relation": "support" if support else ("contradict" if contradicted else "neutral"),
             "birth_step": hypothesis.get("birth_step") or 0,
             "probability": round(float(hypothesis.get("probability") or 0.0), 4),
+            # 候选排序的可见依据：支持/反证条数、特异性支持数、保留原因。
+            "support_count": detail["support_count"],
+            "contradict_count": detail["contradict_count"],
+            "specific_support_count": detail["specific_support_count"],
+            "retention_reason": detail["retention_reason"],
         })
     return rows
 
@@ -745,6 +940,10 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
         # 是否已观测到非中性证据(孵化门控依据,见 _incubate_allowed)
         self._evidence_seen = False
         self._consumed_steps = 0
+        # 变更层裁定：观测到变更记录时定性并沿用，避免同一次诊断里在
+        # "变更层是根因"和"症状层是根因"之间随裁判措辞摇摆。
+        self._change_layer_verdict: Optional[str] = None
+        self._change_layer_concepts: List[str] = []
 
     def reset(self) -> None:
         """清空策略内部状态，供每次新诊断前复用同一实例。"""
@@ -760,6 +959,8 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
         self._belief_history = []
         self._evidence_seen = False
         self._consumed_steps = 0
+        self._change_layer_verdict = None
+        self._change_layer_concepts = []
 
     def checkpoint(self) -> dict:
         return {
@@ -769,6 +970,8 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
             "belief_history": self._belief_history,
             "evidence_seen": self._evidence_seen,
             "consumed_steps": self._consumed_steps,
+            "change_layer_verdict": self._change_layer_verdict,
+            "change_layer_concepts": self._change_layer_concepts,
         }
 
     def restore_checkpoint(self, data: dict) -> None:
@@ -778,6 +981,8 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
         self._sidebar_branches = [SidebarBranch.model_validate(b) for b in data.get("sidebar_branches", [])]
         self._belief_history = list(data.get("belief_history", []))
         self._evidence_seen = bool(data.get("evidence_seen"))
+        self._change_layer_verdict = data.get("change_layer_verdict")
+        self._change_layer_concepts = list(data.get("change_layer_concepts") or [])
         # 旧检查点没有游标；已记录的信念轮次之前不能再次施加证据。
         self._consumed_steps = int(data.get("consumed_steps", max(
             (item.get("step", 0) for item in self._belief_history), default=0
@@ -837,17 +1042,27 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
                 if raw_for_step:
                     judge_observation = raw_for_step
 
-            evidences = await self.judge.judge_async(
-                (self.manager.get_active_hypotheses() if settings.ABLATION_DISABLE_HYPOTHESIS_PROTECTION
-                 else self.manager.get_all_hypotheses()),
-                judge_observation,
-                step=self._step_count,
-                source=latest_step,
-            )
-            # 事件边界优先用对应原文，助手总结不能把空查询改写成实际命中。
-            change_evs = _change_conflict_evidences(
-                latest_step, raw_for_step or latest_result, pre_top_id, self._step_count, latest_step
-            )
+            if _is_summary_step(latest_step) or _is_knowledge_step(latest_step):
+                # 汇总/结论步骤是模型自述，知识库是参考资料；两者都不是现场观测。
+                # 但变更记录是**工具返回的确定性观测**：真实后端出现过"检索知识库…
+                # 结合变更情况给出结论"这一步里确实查到了变更，整步丢弃会让变更层
+                # 裁定永远不触发，所以只保留变更事件这条确定性证据。
+                evidences = []
+                change_evs = _change_conflict_evidences(
+                    latest_step, raw_for_step or latest_result, pre_top_id, self._step_count, latest_step
+                )
+            else:
+                evidences = await self.judge.judge_async(
+                    (self.manager.get_active_hypotheses() if settings.ABLATION_DISABLE_HYPOTHESIS_PROTECTION
+                     else self.manager.get_all_hypotheses()),
+                    judge_observation,
+                    step=self._step_count,
+                    source=latest_step,
+                )
+                # 事件边界优先用对应原文，助手总结不能把空查询改写成实际命中。
+                change_evs = _change_conflict_evidences(
+                    latest_step, raw_for_step or latest_result, pre_top_id, self._step_count, latest_step
+                )
             if change_evs:
                 if self.manager.get_hypothesis(_CHANGE_HYPOTHESIS.id) is None:
                     self.manager.add_hypotheses([_CHANGE_HYPOTHESIS.model_copy(deep=True)])
@@ -857,7 +1072,37 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
             # 假设空间——必须等默认假设被真实证据检验过才允许"现有假设解释不了"的判断。
             if any(ev.relation != "neutral" and ev.strength > 0 for ev in evidences):
                 self._evidence_seen = True
+            logger.info(
+                "[dynamic_class] 证据: %s",
+                [(ev.target_hypothesis_id, ev.relation, round(ev.strength, 2),
+                  ev.description)
+                 for ev in evidences if ev.relation != "neutral"],
+            )
             self.manager.update_beliefs(evidences)
+            # 变更层裁定：只在第一次观测到变更记录时定性，后续步骤沿用同一裁定，
+            # 避免"同一条变更在日志步骤后才被抬成根因"这类跨步摇摆。
+            if self._change_layer_verdict is None and change_evs:
+                verdict, concepts = _change_layer_verdict(
+                    raw_for_step or latest_result, state.get("input", "")
+                )
+                if verdict:
+                    self._change_layer_verdict = verdict
+                    self._change_layer_concepts = concepts
+                    logger.info(
+                        "[dynamic_class] 变更层裁定: %s, 共同概念=%s",
+                        ("因果确认 → 变更层为根因层" if verdict == "confirmed"
+                         else "仅时间共现 → 变更层为候选（不夺根因位）"),
+                        concepts or "无",
+                    )
+            if self._change_layer_verdict:
+                adjusted = _apply_change_layer_arbitration(
+                    self.manager, self._change_layer_verdict, self._change_layer_concepts
+                )
+                if adjusted:
+                    logger.info(
+                        "[dynamic_class] 按层裁定调整概率: h_change %.3f → %.3f",
+                        adjusted["old"], adjusted["new"],
+                    )
             # 消融(关假设保护): 不施加弱信号保护性抬升,让低概率假设直接参与淘汰竞争。
             if not settings.ABLATION_DISABLE_HYPOTHESIS_PROTECTION:
                 self._incubate_weak_signals(evidences)
@@ -886,10 +1131,22 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
         # 证据充分性门控: 关键证据源(日志)整体缺失(工具故障/服务不可达)时记下说明,
         # 供 _local_respond 在报告中诚实标注"证据不足", 不把并列猜测伪装成锁定根因。
         # 消融(关证据门控): 不再计算该说明 → 报告一律给出确定性结论(诚实性关闭)。
+        # 门控要看"概率最高的假设是否已有正向支持"，不能用 snapshot[0]
+        # （它是假设定义顺序，不是概率顺序；1212 曾因此把 99% 的外部依赖误判成无支持）。
+        top_for_gate = (
+            max(snapshot, key=lambda row: float(row.get("probability") or 0))
+            if snapshot else None
+        )
         sufficiency_note = (
             None if settings.ABLATION_DISABLE_EVIDENCE_GATE
-            else _evidence_sufficiency_problem(past_steps, state.get("evidence_source_availability"))
+            else _evidence_sufficiency_problem(
+                past_steps,
+                state.get("evidence_source_availability"),
+                has_support_evidence=bool(_hypothesis_has_support(top_for_gate)),
+            )
         )
+        if sufficiency_note:
+            logger.info("[dynamic_class] 证据门控: %s", sufficiency_note)
         # 消融开关透传给报告层(降级标注)
         degradation_label = not settings.ABLATION_DISABLE_DEGRADATION_LABEL
 
@@ -1082,7 +1339,12 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
         return shifted
 
     def _build_replan(self, past_steps: list, current_plan: List[str]) -> List[str]:
-        """基于当前假设排序生成验证计划。"""
+        """基于当前假设排序生成验证计划。
+
+        计划层仍以概率 >= 0.10 的候选为准：把低概率候选也塞进计划会引入大量
+        泛化验证步骤，挤掉日志/指标取证，实测会让证据充分性从 ok 掉到 missing。
+        低概率候选只在报告的候选排序里保留，不进入取证计划。
+        """
         done = {s for s, _ in past_steps}
         candidates: List[str] = []
         for h in self.manager.get_top_hypotheses(k=3):
@@ -1096,6 +1358,19 @@ class DynamicClassificationStrategy(BaseReplanStrategy):
                 candidates.append(detail)
         if not candidates:
             candidates = ["收集更多诊断信息", "交叉验证当前假设"]
+        # 变更核查是因果层证据，replan 重建计划时必须保留，不能被"验证某假设"
+        # 挤出计划——真实后端实测：初始计划含变更步骤，但两步后的 replan 把它
+        # 丢掉，结论就落回症状层，同一故障两次归因不一致。
+        change_markers = ("变更", "发布", "回滚", "扩缩容", "上线")
+        pending_change = [
+            step for step in current_plan
+            if step not in done
+            and any(marker in str(step) for marker in change_markers)
+            and not _is_summary_step(step)  # 总结句里提到"变更"不等于要查变更
+        ]
+        for step in pending_change:
+            if step not in candidates:
+                candidates.insert(0, step)
         # 保留原 plan 中未执行的步骤作为补充，但不超过 4 步
         for step in current_plan:
             if step not in done and step not in candidates:

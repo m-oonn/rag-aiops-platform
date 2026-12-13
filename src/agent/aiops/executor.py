@@ -32,6 +32,7 @@ from src.probe.evidence import (EvidenceValidationError, SITE_TOOL_OPERATIONS, s
                                 PROBE_TOOL_OPERATIONS)
 from src.probe.protocol import redact
 from src.agent.aiops.state import PlanExecuteState
+from src.agent.aiops.quick_check import QUICK_TIMEOUT, dependency_rows, network_rows, quick_report, site_outcome
 from src.agent.aiops.tool_guards import GuardContext, _pick_real_identifier, run_guards
 from src.agent.aiops.termcp_tools import TerminalApprovalPending, TerminalProtocolError, register_shell_session
 from src.agent.aiops.tools import load_agent_tools, investigation_tool_catalog, config_file_read_unavailable
@@ -380,6 +381,10 @@ async def _run_single_tool(tc: dict, tool_map: dict, real_ids: str = "",
 
     if tool_name == "search_log" and (status == "unavailable" or reason in {"timeout", "connection_error"}):
         local = _local_log_fallback(tool_args)
+        # 守卫可能把 level:ERROR 扩召回成 level:ERROR OR level:WARN；缓存是按
+        # 原始查询写的，找不到时用原始 query 再匹配一次，避免扩召回反而丢掉本地快照。
+        if not local and proposed_args.get("query") != tool_args.get("query"):
+            local = _local_log_fallback({**tool_args, "query": proposed_args.get("query")})
         if local:
             status, reason, content = "fallback", "local_log_cache", local
             logger.info("[executor] search_log 服务调用失败，使用同查询本地快照")
@@ -632,6 +637,24 @@ def _probe_request_limit(tc: dict, state: PlanExecuteState) -> str:
     return ''
 
 
+def _reusable_planning_inventory(state: PlanExecuteState) -> str | None:
+    scope = state.get('target_resolution') or {}
+    if (not settings.PROBE_ENABLED or not state.get('autonomous_investigation') or state.get('terminal_enabled')
+            or not state.get('thread_id') or state.get('past_steps') or state.get('investigation_memory')
+            or scope.get('status') != 'resolved' or scope.get('target_id') != settings.PROBE_TARGET_ID
+            or scope.get('mismatches')):
+        return None
+    from src.agent.aiops.strategies.investigation import evidence_index
+
+    # Re-validate after the model wait. A readable record is linked to this run's persisted evidence.
+    ids = [key for key, record in evidence_index(state).items() if record['readable']
+           and record['step'] == 'probe_inventory' and record['provenance'].get('operation') == 'inventory'
+           and record['provenance'].get('data_source') == 'probe_target'
+           and not record['provenance'].get('truncated')
+           and not json.loads(record['payload'])['payload'].get('error')]
+    return ids[0] if len(ids) == 1 else None
+
+
 async def _run_step(task: str, state: PlanExecuteState) -> tuple[str, str]:
     """执行单个诊断步骤（不弹 plan），返回 (步骤结果文本, 工具原始返回文本)。
 
@@ -774,13 +797,21 @@ async def _run_step(task: str, state: PlanExecuteState) -> tuple[str, str]:
             max_iter = 3
             result = ""
             executed: dict[str, bool] = {}
-            for _ in range(max_iter):
+            for iteration in range(max_iter):
                 resp = await ainvoke_with_retry(llm_with_tools, messages, label="executor.react")
                 messages.append(resp)
                 tcs = getattr(resp, "tool_calls", None)
                 if not tcs:
                     result = resp.content if hasattr(resp, "content") else str(resp)
                     break
+                if (iteration == 0 and len(tcs) == 1 and tcs[0].get('name') == 'probe_inventory'
+                        and tcs[0].get('args') == {} and 'probe_inventory' in tool_map):
+                    existing_id = _reusable_planning_inventory(state)
+                    if existing_id:
+                        # A replayable reference, not a new tool call or a new observation.
+                        return (f'已复用本轮规划采集的主机清单 [{existing_id}]，未重新采集；由调查继续选择检查。',
+                                json.dumps({'data_source': 'planning_evidence_reuse', 'tool': 'probe_inventory',
+                                            'evidence_id': existing_id}, ensure_ascii=False))
                 for tc in tcs:
                     executed[tc.get("name", "")] = True
                 autonomous = state.get('autonomous_investigation')
@@ -850,6 +881,138 @@ async def _run_step(task: str, state: PlanExecuteState) -> tuple[str, str]:
         return err_text, "\n".join(raw_evidence_parts)
 
 
+async def _quick_site_observation(state, task, tool_map, target, expected, call_id, row, events):
+    message = await _run_single_tool({'name': 'check_website', 'args': {'url': target, 'timeout_s': 5, 'deep': False},
+                                     'id': call_id}, tool_map, state=state, step=task)
+    artifact = message.artifact
+    if artifact.get('status') == 'success':
+        item = validate_site_evidence(site_evidence(message.content, tool_name='check_website'),
+                                      expected_operation='website_check')
+        payload = item['payload']
+        if payload.get('url') != target:
+            raise EvidenceValidationError('quick check target mismatch')
+        status, result, elapsed = site_outcome(payload, expected)
+        key = next((k for k in ('http_status', 'failure_layer') if payload.get(k) is not None), 'url')
+        observed = _store_evidence(state, item, item['target_id'], item['operation'], 'site_probe')
+        events.append(observed)
+        row.update(status=status, result=redact(result), elapsed_ms=elapsed, evidence_id=observed['evidence_id'],
+                   quote=json.dumps(redact(payload[key]), ensure_ascii=False))
+        # Only a status observed on the exact endpoint is comparable to its contract.
+        if payload.get('reachable') is True and payload.get('final_url') == target and (
+            expected is not None or (payload.get('http_status') == 404
+                                     and not any(payload.get(k) for k in ('body_error', 'body_truncated', 'body_warning')))
+        ):
+            row['http_status'] = payload.get('http_status')
+    elif artifact.get('reason') == 'timeout':
+        row['result'] = '采集超时，未取得响应'
+    elif str(artifact.get('reason', '')).startswith('EvidenceValidationError'):
+        raise EvidenceValidationError('quick check observation rejected')
+    return json.dumps(message.content, ensure_ascii=False) + '\n' + json.dumps(artifact, ensure_ascii=False)
+
+
+async def _execute_quick_check(state, task):
+    request = state['quick_check']
+    site = request['kind'] == 'site'
+    name = 'check_website' if site else 'probe_network_snapshot'
+    target = request['target']
+    row = {'label': redact(target), 'status': 'partial', 'result': '没有可用的现场观测', 'elapsed_ms': None}
+    rows = [row]
+    raw = ''
+    events = []
+    timed_out = False
+    pending = row
+    deadline = state.get('quick_deadline', time.monotonic() + QUICK_TIMEOUT)
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        async with asyncio.timeout(remaining):
+            if request.get('unsupported'):
+                row['result'] = '请提供不含空格、凭据、查询串或片段的 ASCII 网址，并与描述用空格分隔；本次未发起请求'
+                tool_map = {}
+            elif state.get('terminal_enabled') or (site and settings.PROBE_ENABLED) or (not site and not settings.PROBE_ENABLED):
+                row['result'] = '当前采集模式不支持此目标的快速检查'
+                tool_map = {}
+            else:
+                try:
+                    tools, _ = await _get_tools_for_state(state)
+                except Exception as exc:
+                    logger.warning('[executor] 快速检查工具加载失败: %s', type(exc).__name__)
+                    tools = []
+                tool_map = _build_tool_map(tools)
+                if name not in tool_map:
+                    row['result'] = '当前未加载目标所需的采集工具'
+            if name in tool_map and site:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                expected = request.get('expected_http_status')
+                raw = await _quick_site_observation(state, task, tool_map, target, expected, 'quick-baseline', row, events)
+                # A validated contract mismatch may be retested once; no other repeat or expansion.
+                if expected is not None and row['status'] == 'abnormal' and type(row.get('http_status')) is int:
+                    pending = {'label': '同一入口复核', 'status': 'partial', 'result': '未取得可比复核结果'}
+                    rows.append(pending)
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError
+                    raw += '\n' + await _quick_site_observation(state, task, tool_map, target, expected,
+                                                                 'quick-contract-recheck', pending, events)
+            elif name in tool_map:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                message = await _run_single_tool({'name': name, 'args': {}, 'id': 'quick-baseline'},
+                                                 tool_map, state=state, step=task)
+                artifact = message.artifact
+                raw = json.dumps(message.content, ensure_ascii=False) + '\n' + json.dumps(artifact, ensure_ascii=False)
+                if artifact.get('status') == 'success':
+                    item = validate_tool_evidence(message.content, tool_name=name, target_id=target)
+                    payload = item['payload']
+                    if not payload.get('hostname') or not isinstance(payload.get('interfaces'), list):
+                        raise EvidenceValidationError('quick check target or result mismatch')
+                    observed = _store_evidence(state, item, target, item['operation'], 'windows_probe')
+                    events.append(observed)
+                    row.update(status='observed', result=redact('采集器：' + str(payload['hostname'])),
+                               elapsed_ms=artifact['elapsed_ms'], evidence_id=observed['evidence_id'],
+                               quote=json.dumps(redact(payload['hostname']), ensure_ascii=False))
+                    rows.extend(network_rows(payload, observed['evidence_id']))
+                    baseline = settings.PROBE_NETWORK_BASELINE_DEPENDENCY.strip()
+                    pending = {'label': '登记目标 DNS / TCP / HTTPS', 'status': 'partial',
+                               'result': '未配置 HTTPS 基线目标' if not baseline else '未取得登记目标观测'}
+                    rows.append(pending)
+                    followup = 'probe_dependency_probe'
+                    if baseline and followup in tool_map:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError
+                        reply = await _run_single_tool({'name': followup, 'args': {'dependency': baseline},
+                                                       'id': 'quick-https-baseline'}, tool_map, state=state, step=task)
+                        if reply.artifact.get('status') == 'success':
+                            dependency = validate_tool_evidence(reply.content, tool_name=followup, target_id=target)
+                            facts = dependency['payload']
+                            if facts.get('dependency') != baseline:
+                                raise EvidenceValidationError('quick check dependency mismatch')
+                            result = _store_evidence(state, dependency, target, dependency['operation'], 'windows_probe')
+                            events.append(result)
+                            rows[-1:] = dependency_rows(facts, result['evidence_id'])
+                            raw += '\n' + json.dumps(reply.content, ensure_ascii=False) + '\n' + json.dumps(reply.artifact, ensure_ascii=False)
+                        elif reply.artifact.get('reason') == 'timeout':
+                            raise TimeoutError
+                        elif str(reply.artifact.get('reason', '')).startswith('EvidenceValidationError'):
+                            raise EvidenceValidationError('quick check dependency observation rejected')
+                    elif baseline:
+                        pending['result'] = '当前未加载登记依赖探测工具'
+                elif artifact.get('reason') == 'timeout':
+                    row['result'] = '采集超时，未取得响应'
+                elif str(artifact.get('reason', '')).startswith('EvidenceValidationError'):
+                    row['result'] = '采集结果未通过身份或内容校验'
+    except TimeoutError:
+        timed_out = True
+        pending['result'] = '已达检查时限，未取得响应'
+    except EvidenceValidationError:
+        pending['result'] = '采集结果未通过身份或内容校验'
+    stop_reason = '已达快速检查时限；保留已取得的结果，不再补查。' if timed_out else None
+    update = quick_report(request, rows, stop_reason=stop_reason)
+    return {**update, 'raw_evidence': [(task, raw)], 'evidence_events': events,
+            'past_steps': [(task, row['result'])], '_step_progress': {'done': 1, 'total': 1}}
+
+
 async def executor(state: PlanExecuteState) -> Dict[str, Any]:
     """执行节点:执行 plan[0],结果写入 past_steps。
 
@@ -866,6 +1029,8 @@ async def executor(state: PlanExecuteState) -> Dict[str, Any]:
         return {}
 
     task = plan[0]
+    if state.get("quick_check"):
+        return await _execute_quick_check(state, task)
     logger.info(f"[executor] 当前步骤: {task}")
 
     # 证据源可用性快照: 由本次实际加载到的 MCP 工具确定性映射,随状态回传,

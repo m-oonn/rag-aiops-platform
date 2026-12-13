@@ -67,8 +67,11 @@ def test_real_log_text_is_still_evidence() -> None:
     )
     judge = EvidenceJudge()
     hits = [e for e in judge.judge(_hypotheses(), raw) if e.relation == "support"]
-    assert len(hits) == 1
-    assert "database" in hits[0].description or "connection refused" in hits[0].description
+    assert hits
+    # 同批日志里 database 与 connection refused 是两个独立具体症状，
+    # 会按证据累计规则各出一条，首条强度最高。
+    assert hits[0].strength == max(e.strength for e in hits)
+    assert "database" in " ".join(e.description for e in hits)
 
 
 def test_plain_transcript_passes_through() -> None:

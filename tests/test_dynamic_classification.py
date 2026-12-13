@@ -36,8 +36,12 @@ from src.agent.aiops.strategies.dynamic_classification import (
     _MAX_STEPS,
     _REPLAN_TRIGGER_DELTA,
     _RESPOND_THRESHOLD,
+    _apply_change_layer_arbitration,
     _change_conflict_evidences,
+    _change_layer_verdict,
     _evidence_sufficiency_problem,
+    _is_knowledge_step,
+    _is_summary_step,
     _local_respond,
 )
 
@@ -649,6 +653,17 @@ async def test_change_classification_uses_matching_raw_result(raw, summary, obse
     assert (strategy.manager.get_hypothesis("h_change") is not None) is observed
 
 
+@pytest.mark.asyncio
+async def test_summary_step_keeps_deterministic_change_record():
+    """总结步骤里查到的变更记录仍要产出证据，否则变更层裁定永远不触发。"""
+    strategy = DynamicClassificationStrategy(judge=ScriptedJudge())
+    label = "检索知识库并结合变更情况给出结论"
+    state = _state(plan=["继续核查"], past_steps=[(label, "已完成")])
+    state["raw_evidence"] = [(label, json.dumps({"changes": [{"change_id": "c1"}]}))]
+    await strategy.decide(state)
+    assert strategy.manager.get_hypothesis("h_change") is not None
+
+
 def test_change_unavailable_not_treated_as_absent():
     """变更数据不可用/未取得 → 不产出任何证据(不得当成'无变更'判矛盾)。"""
     for text in ("变更服务不可用", "未取得变更数据", "search_changes 调用失败"):
@@ -682,6 +697,96 @@ def test_non_change_step_produces_no_evidence():
         "查询 CPU 指标", "cpu 使用率 96%", "h_infra", 3, "查询 CPU 指标"
     )
     assert evs == []
+
+
+def test_replan_preserves_pending_change_check():
+    """初始计划里的变更核查不能被 replan 重建时挤掉。"""
+    strategy = DynamicClassificationStrategy(judge=ScriptedJudge())
+    strategy.reset()
+    plan = ["查一下服务日志", "查一下最近有没有发布或配置变更"]
+    steps = strategy._build_replan([("查指标", "cpu 正常")], plan)
+    assert any("变更" in step for step in steps)
+
+
+# ── C2. 变更层裁定（因果分层，2026-12-12） ─────────────────────
+# 同一组证据必须稳定落到同一层：变更内容与症状同源 → 变更层为根因；
+# 只有时间共现 → 变更层封顶为候选，不能夺走症状层的根因位。
+
+
+def _change_result(description: str, change_type: str = "config") -> dict:
+    return {"data_source": "elasticsearch", "total": 1, "changes": [{
+        "change_id": "chg-1", "change_type": change_type, "description": description,
+        "timestamp": "2026-12-11T07:10:05Z", "service": "order-service",
+    }]}
+
+
+def test_change_layer_confirmed_when_change_shares_symptom_concept():
+    verdict, concepts = _change_layer_verdict(
+        _change_result("调整 JVM 堆参数(-Xmx 2g→1g)并触发索引全量重建"),
+        "order-service 出现大量 OOM 告警与 GC 停顿",
+    )
+    assert verdict == "confirmed" and concepts == ["内存"]
+
+
+def test_change_layer_parses_double_encoded_tool_return():
+    """执行器把工具返回的 JSON 字符串再 dumps 一次，裁定必须能解包。"""
+    payload = json.dumps({"changes": [{"change_id": "c1", "change_type": "config",
+                                       "description": "调整 JVM 堆参数"}]},
+                         ensure_ascii=False)
+    verdict, concepts = _change_layer_verdict(json.dumps(payload), "OOM 告警与 GC 停顿")
+    assert verdict == "confirmed" and concepts == ["内存"]
+
+
+def test_change_layer_parses_multiline_tool_returns():
+    """一步里拼接多个工具返回（每行一个 JSON）时，也要能找到变更记录。"""
+    change = json.dumps([{"type": "text", "text": json.dumps(
+        {"changes": [{"change_id": "c1", "change_type": "config",
+                      "description": "调整 JVM 堆参数"}]}, ensure_ascii=False)}],
+        ensure_ascii=False)
+    artifact = json.dumps({"data_source": "tool_execution", "tool": "search_changes"})
+    raw = "\n".join([json.dumps("1796975025286"), artifact, change])
+    verdict, concepts = _change_layer_verdict(raw, "OOM 告警与 GC 停顿")
+    assert verdict == "confirmed" and concepts == ["内存"]
+
+
+def test_change_layer_correlation_when_change_has_no_shared_concept():
+    verdict, concepts = _change_layer_verdict(
+        _change_result("常规版本发布: 无结构性变更", change_type="deploy"),
+        "order-service 出现大量 OOM 告警与 GC 停顿",
+    )
+    assert verdict == "correlation" and concepts == []
+
+
+def test_change_layer_verdict_ignores_unavailable_and_text_hints():
+    assert _change_layer_verdict(
+        {"data_source": "unavailable", "error": "ES 查询失败", "changes": []},
+        "OOM",
+    ) == (None, [])
+    assert _change_layer_verdict("正在准备查询变更记录", "OOM") == (None, [])
+
+
+def test_confirmed_change_layer_outranks_symptom_layer():
+    manager = HypothesisManager()
+    manager.add_hypotheses([
+        Hypothesis(id="h_app", name="应用层异常", probability=0.90),
+        Hypothesis(id=_CHANGE_HYPOTHESIS.id, name="变更/发布引入", probability=0.33),
+    ])
+    adjusted = _apply_change_layer_arbitration(manager, "confirmed", ["内存"])
+    assert adjusted and adjusted["new"] > 0.90
+    assert manager.get_hypothesis(_CHANGE_HYPOTHESIS.id).probability > \
+        manager.get_hypothesis("h_app").probability
+
+
+def test_correlation_only_change_layer_capped_below_conclusion_floor():
+    manager = HypothesisManager()
+    manager.add_hypotheses([
+        Hypothesis(id="h_app", name="应用层异常", probability=0.10),
+        Hypothesis(id=_CHANGE_HYPOTHESIS.id, name="变更/发布引入", probability=0.90),
+    ])
+    adjusted = _apply_change_layer_arbitration(manager, "correlation", [])
+    assert adjusted and adjusted["new"] == 0.35
+    total = sum(h.probability for h in manager.get_active_hypotheses())
+    assert abs(total - 1.0) < 0.02
 
 
 # ── D. 证据不足时的诚实声明（_evidence_sufficiency_problem / _local_respond） ──
@@ -751,6 +856,55 @@ def test_sufficiency_problem_none_when_any_step_has_data():
     """只要有一步拿到真实数据, 就不算空洞。"""
     past = [("检查端口", "未取得"), ("查询指标", "cpu 使用率 36.1%")]
     assert _evidence_sufficiency_problem(past) is None
+
+
+def test_sufficiency_problem_metric_only_is_not_missing():
+    """纯指标诊断：有 data_points/statistics 就不是证据缺失（202-infra 回归）。"""
+    metric = ('{"metric_name": "CPU使用率", "data_points": [{"value": 98.0}], '
+              '"statistics": {"count": 1, "max": 98.0}, '
+              '"summary": "CPU使用率偏高：资源使用率高"}')
+    note = _evidence_sufficiency_problem([("查询 CPU 指标", metric)])
+    assert note is None
+
+
+def test_sufficiency_problem_log_rows_override_failed_topic_lookup():
+    """一个日志步骤主题不存在，另一个步骤真拿到了日志 → 不判整体缺失。"""
+    past = [
+        ("查询日志主题", "主题 blind-svc 不存在"),
+        ("查询日志", '{"logs": [{"level": "ERROR", "message": "dial tcp failed"}]}'),
+    ]
+    assert _evidence_sufficiency_problem(past) is None
+
+
+def test_sufficiency_problem_empty_log_rows_still_missing():
+    """日志条目为 0 且无其它数据 → 仍然是空洞。"""
+    note = _evidence_sufficiency_problem([("查询日志", '{"logs": []}')])
+    assert note and "先验" in note
+
+
+def test_summary_step_is_not_observation():
+    """汇总/结论步骤是模型自述，不能当现场证据参与裁判。"""
+    assert _is_summary_step("汇总以上证据，给出根因判断和诊断结论")
+    assert _is_summary_step("综合判断当前故障层级")
+    assert not _is_summary_step("查看 blind-svc 最近 15 分钟的日志")
+
+
+def test_knowledge_step_is_not_observation():
+    """知识库检索是参考资料，不能把手册里的故障词当现场证据。"""
+    assert _is_knowledge_step("检索知识库里关于接口变慢的排查经验")
+    assert _is_knowledge_step("search_knowledge_base: CPU 高怎么排查")
+    assert not _is_knowledge_step("查看 blind-svc 的 ERROR 日志")
+
+
+def test_sufficiency_problem_support_evidence_overrides_log_failure():
+    """top 假设已有正向支持证据时，日志来源缺席不再把结论降级；缺席由报告单独标注。"""
+    past = [("查询日志", "主题 blind-svc-log 不存在")]
+    assert _evidence_sufficiency_problem(past, has_support_evidence=True) is None
+
+
+def test_sufficiency_problem_support_evidence_overrides_all_empty():
+    past = [("检查端口", "未取得"), ("查询日志", "没有查到匹配的记录")]
+    assert _evidence_sufficiency_problem(past, has_support_evidence=True) is None
 
 
 def test_local_respond_does_not_list_top_as_unsupported():

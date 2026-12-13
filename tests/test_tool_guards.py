@@ -97,6 +97,12 @@ class TestGenericWordFilterGuard:
             "search_log", {"query": "level:ERROR OR level:WARN"}, GuardContext()
         ) is None
 
+    def test_error_only_query_widened_to_warn(self):
+        """只查 ERROR 会漏掉 WARN 主治日志，守卫确定性补上 WARN。"""
+        out = self.guard.apply("search_log", {"query": "level:ERROR"}, GuardContext())
+        assert out is not None
+        assert "level:ERROR" in out["query"] and "level:WARN" in out["query"]
+
     def test_clean_query_no_rewrite(self):
         assert self.guard.apply(
             "search_log", {"query": "connection refused"}, GuardContext()

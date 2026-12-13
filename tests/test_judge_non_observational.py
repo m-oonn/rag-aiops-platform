@@ -89,16 +89,33 @@ def test_real_log_text_still_evidence() -> None:
                "message": "连接 database 失败: dial tcp 10.0.0.5:3306: connection refused"}],
     )
     hits = _supports(raw)
-    assert len(hits) == 1
+    assert hits
+    # 同一批日志里的 database / connection refused 是两个独立具体症状，
+    # 按证据累计规则各出一条（首条 strength 最高）。
+    assert hits[0].strength == max(ev.strength for ev in hits)
+    assert "database" in " ".join(ev.description for ev in hits)
 
 
-def test_probe_result_still_evidence() -> None:
-    """端口探测的真实结果（哪怕全 refused）是现场观测，必须保留。"""
+def test_probe_refused_is_target_unavailable_not_network_fault() -> None:
+    """端口 refused = 目标未监听（服务没起），不能当成被诊断服务的网络故障。"""
     raw = _tool_result(
         host="127.0.0.1", data_source="probe_target",
-        ports=[{"port": 6379, "open": False, "error": "connection refused"}],
+        ports=[{"port": 6379, "open": False, "status": "refused",
+                "error": "connection refused"}],
     )
-    assert _supports(raw)
+    assert _line_is_non_observational(raw)
+    assert _supports(raw) == []
+
+
+def test_probe_timeout_is_not_service_fault_evidence() -> None:
+    """探测超时同样不能判被诊断服务的故障层：目标地址是执行器猜的。"""
+    raw = _tool_result(
+        host="10.0.0.8", data_source="probe_target",
+        ports=[{"port": 6379, "open": False, "status": "timeout",
+                "error": "redis 连接超时"}],
+    )
+    assert _line_is_non_observational(raw)
+    assert _supports(raw) == []
 
 
 def test_plain_transcript_passes_through() -> None:

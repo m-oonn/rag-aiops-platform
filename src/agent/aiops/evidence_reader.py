@@ -89,6 +89,11 @@ def read_stored_evidence(row, evidence_id):
         if (raw.get('data_source') != 'site_probe' or raw.get('operation') != row['kind']
                 or not isinstance(raw.get('payload'), dict)):
             raise ValueError('evidence integrity check failed')
+    elif source == 'runtime_collector':
+        # 采集器快照：结构固定为 {data_source, source, payload{facts,summary_lines}}
+        if (raw.get('data_source') != 'runtime_collector'
+                or not isinstance(raw.get('payload'), dict)):
+            raise ValueError('evidence integrity check failed')
     elif (source != 'windows_probe'
             or raw.get('data_source') != 'probe_target' or raw.get('platform') != 'windows'
             or raw.get('operation') != row['kind']):

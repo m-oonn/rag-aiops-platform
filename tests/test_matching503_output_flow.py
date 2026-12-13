@@ -62,7 +62,11 @@ async def test_real_sse_and_reopened_refresh_preserve_historical_fault_boundary(
             'ENABLE_STEP_SNAPSHOTS': True, 'ENABLE_DYNAMIC_CLASSIFICATION': False,
             'INVESTIGATION_HYPOTHESIS_PROTECTION': protection, 'INVESTIGATION_CONTRADICTION_TRIGGER': trigger,
             'AIOPS_CHECKPOINT_DB_PATH': str(tmp_path / 'checkpoints.sqlite'),
-            'PROBE_EVIDENCE_DIR': str(tmp_path / 'evidence')}.items():
+            'PROBE_EVIDENCE_DIR': str(tmp_path / 'evidence'),
+            # 历史回放只认保存下来的证据：关闭现场补采，避免台账条数随本机
+            # Prometheus/容器/DB 是否在线而漂移（回放测试必须可复现）。
+            'METRICS_EVIDENCE_ENABLED': False, 'CONTAINER_EVIDENCE_ENABLED': False,
+            'MIDDLEWARE_EVIDENCE_ENABLED': False, 'DB_EVIDENCE_ENABLED': False}.items():
         monkeypatch.setattr(settings, name, value)
     database = create_engine('sqlite:///' + (tmp_path / 'runs.sqlite').as_posix())
     Base.metadata.create_all(database)

@@ -17,7 +17,17 @@ class Evidence(BaseModel):
         description="证据关系：支持/矛盾/中性"
     )
     strength: float = Field(ge=0.0, le=1.0, description="证据强度")
+    specificity: float = Field(
+        default=1.0,
+        ge=0.0,
+        le=1.0,
+        description="证据特异性：具体组件/复合信号为 1.0，纯泛化症状词降权（默认 1.0）",
+    )
     description: str = Field(default="", description="自然语言描述")
+    pattern: str = Field(
+        default="",
+        description="命中的具体模式标识（规则裁判按模式逐条累计时用于去重，LLM 判定为空）",
+    )
     step: int = Field(default=0, description="产生证据的步数")
 
 
@@ -51,6 +61,10 @@ class Hypothesis(BaseModel):
     reinterpret_count: int = Field(
         default=0,
         description="深度回溯重解释次数（防抖：超过上限后不再复活）",
+    )
+    status_reason: str = Field(
+        default="",
+        description="状态说明：为什么保留、待查或因何被排除（供候选排序与报告展示）",
     )
     evidence_log: list[Evidence] = Field(default_factory=list)
 
@@ -99,6 +113,10 @@ class HypothesisManager:
         active = self.get_active_hypotheses()
         sorted_h = sorted(active, key=lambda h: h.probability, reverse=True)
         return sorted_h[:k]
+
+    def rank_candidates(self, k: int = 3) -> list[dict]:
+        """按证据质量排序候选，保留低概率但无反证的假设。"""
+        return rank_candidates(self._hypotheses.values(), k=k)
 
     def update_beliefs(self, evidences: list[Evidence]) -> None:
         """应用证据更新所有相关假设的信念。
@@ -160,6 +178,7 @@ class HypothesisManager:
             # 判定 falsified：本批内存在矛盾证据、保护已耗尽且最终概率 < 0.05。
             # 统一在批次末基于最终概率判定，消除"矛盾先处理→当批即淘汰、
             # 后处理→残留"的顺序差异。
+            #
             if (
                 n_contradict > 0
                 and h.protection_rounds <= 0
@@ -167,8 +186,54 @@ class HypothesisManager:
             ):
                 h.status = "falsified"
                 h.falsified_step = max(ev.step for ev in evs)
+                h.status_reason = (
+                    f"保护耗尽后仍有 {n_contradict} 条反证，概率降至 "
+                    f"{h.probability:.0%}，判定排除"
+                )
 
         self._normalize_active()
+
+        # 归一化后统一补写“为什么还留着”。概率是互斥归一的结果，低概率不等于被
+        # 排除；这里把“低概率但无反证”的候选明确标成待查，避免报告只按概率把它
+        # 丢掉，也避免与 falsified 混为一谈。
+        for h in self.get_active_hypotheses():
+            evs = grouped.get(h.id, [])
+            if h.probability < 0.05:
+                h.status_reason = (
+                    f"概率仅 {h.probability:.0%}，但没有足够强的反证，"
+                    "保留为待查候选，不提前排除"
+                )
+            elif any(ev.relation == "support" and ev.strength > 0 for ev in evs):
+                h.status_reason = "本轮获得支持证据，保留参与排序"
+
+    def arbitrate_layer(self, hypothesis_id: str, target_probability: float) -> Optional[dict]:
+        """按"因果层 vs 症状层"裁定调整概率，并让其余 active 假设按比例让位。
+
+        证据只决定各假设有多少支持；**根因归到哪一层**是规则问题：变更记录与
+        症状同源时变更层是根因层，仅时间共现时变更层只是候选。该调整不改证据、
+        不改排序分，只改竞争归一后的概率分布，并保持 active 概率和为 1。
+        """
+        target = self._hypotheses.get(hypothesis_id)
+        if target is None or target.status == "falsified":
+            return None
+        target_p = self._clamp(target_probability)
+        active = self.get_active_hypotheses()
+        if len(active) <= 1:
+            old = target.probability
+            target.probability = target_p
+            return {"old": old, "new": target_p}
+        others = [h for h in active if h.id != hypothesis_id]
+        others_sum = sum(h.probability for h in others)
+        if others_sum <= 0:
+            return None
+        old = target.probability
+        if abs(old - target_p) < 1e-6:
+            return None
+        scale = (1.0 - target_p) / others_sum
+        for h in others:
+            h.probability = self._clamp(h.probability * scale)
+        target.probability = target_p
+        return {"old": old, "new": target_p}
 
     @staticmethod
     def _dedupe(evidences: list[Evidence]) -> list[Evidence]:
@@ -180,10 +245,15 @@ class HypothesisManager:
         丢弃——去重只折叠**同关系**的重复命中；跨关系的相反证据保留，由
         update_beliefs 按整批净 log-odds 综合（序无关）。键中不含输入顺序
         信息，去重结果不受证据排列顺序影响。
+
+        **按 pattern 区分键**（证据累计修复）：规则裁判会把同一步日志里的
+        多个独立症状按模式逐条产出（1010 的 p99/endpoint/circuit/fallback），
+        若仍按 (source, step, target, relation) 折叠，只剩强度最高的一条，
+        多症状等于只算一票。加入 pattern 后只折叠**同一个模式**的重复命中。
         """
-        best: dict[tuple[str, int, str, str], Evidence] = {}
+        best: dict[tuple[str, int, str, str, str], Evidence] = {}
         for ev in evidences:
-            key = (ev.source, ev.step, ev.target_hypothesis_id, ev.relation)
+            key = (ev.source, ev.step, ev.target_hypothesis_id, ev.relation, ev.pattern)
             cur = best.get(key)
             if cur is None or ev.strength > cur.strength:
                 best[key] = ev
@@ -240,6 +310,9 @@ class HypothesisManager:
         加法可交换，先累加全部增量再一次性换算概率，天然顺序无关。
         """
         if evidence.relation == "support":
+            # 特异性只用于报告层候选排序，不进入 log-odds：它不是诊断证据，
+            # 乘进信念会改变旧口径，而当前合成场景数据源尚未与 ground truth 打通，
+            # 无法干净归因。这里保持旧信念口径，避免排序改造反向污染诊断结论。
             return evidence.strength * self.support_strength
         if evidence.relation == "contradict":
             return -evidence.strength * self.contradiction_strength
@@ -249,6 +322,85 @@ class HypothesisManager:
     def _clamp(value: float, min_val: float = 0.01, max_val: float = 0.99) -> float:
         """将概率限制在 (min, max) 之间，避免饱和。"""
         return max(min_val, min(max_val, value))
+
+
+def rank_candidates(hypotheses, k: int = 3) -> list[dict]:
+    """按证据质量排序候选，而不是只看归一化概率。
+
+    背景：概率是互斥归一后的结果，多条真实原因同时成立时会被互相稀释；
+    只按概率取 top-1 会把"前几个可能是耦合原因"的候选提前丢掉。这里改按
+    "特异性支持质量 - 反证惩罚"排序，并保留低概率但无反证的候选。
+
+    接受 Hypothesis 对象或 snapshot dict，返回可直接写进报告/接口的行。
+    """
+    rows: list[dict] = []
+    for item in hypotheses:
+        data = item.model_dump() if isinstance(item, Hypothesis) else dict(item)
+        evidence_log = data.get("evidence_log") or []
+        support = [
+            ev for ev in evidence_log
+            if (ev.get("relation") if isinstance(ev, dict) else ev.relation) == "support"
+            and float((ev.get("strength") if isinstance(ev, dict) else ev.strength) or 0) > 0
+        ]
+        contradict = [
+            ev for ev in evidence_log
+            if (ev.get("relation") if isinstance(ev, dict) else ev.relation) == "contradict"
+            and float((ev.get("strength") if isinstance(ev, dict) else ev.strength) or 0) > 0
+        ]
+
+        def _field(ev, name, default):
+            value = ev.get(name, default) if isinstance(ev, dict) else getattr(ev, name, default)
+            return default if value is None else value
+
+        support_mass = sum(
+            float(_field(ev, "strength", 0.0)) * float(_field(ev, "specificity", 1.0))
+            for ev in support
+        )
+        contradict_mass = sum(float(_field(ev, "strength", 0.0)) for ev in contradict)
+        specific_support = sum(
+            1 for ev in support if float(_field(ev, "specificity", 1.0)) >= 0.8
+        )
+        probability = float(data.get("probability") or 0.0)
+        status = str(data.get("status") or "active")
+
+        if status == "falsified":
+            retention = "excluded"
+            reason = data.get("status_reason") or f"已有 {len(contradict)} 条反证，判定排除"
+        elif support and not contradict:
+            retention = "retained"
+            reason = f"有 {len(support)} 条支持、无反证"
+        elif support and contradict:
+            retention = "retained"
+            reason = f"支持 {len(support)} 条、反证 {len(contradict)} 条，尚未排除"
+        elif contradict:
+            retention = "unresolved"
+            reason = f"仅有 {len(contradict)} 条反证、无支持，保留待查"
+        else:
+            retention = "unresolved"
+            reason = "尚无鉴别证据，保留为待查候选"
+
+        rows.append({
+            "id": data.get("id"),
+            "name": data.get("name") or data.get("description") or data.get("id"),
+            "probability": round(probability, 4),
+            "status": status,
+            "retention": retention,
+            "retention_reason": reason,
+            "support_count": len(support),
+            "contradict_count": len(contradict),
+            "specific_support_count": specific_support,
+            "support_mass": round(support_mass, 3),
+            "contradict_mass": round(contradict_mass, 3),
+            # 排序分：特异性支持为主，反证扣分，概率只作为很小的同分裁决项。
+            "rank_score": round(support_mass - 0.5 * contradict_mass + 0.05 * probability, 4),
+        })
+
+    # 未排除的排前面；同状态下按证据质量，再按概率。
+    rows.sort(
+        key=lambda r: (r["status"] != "falsified", r["rank_score"], r["probability"]),
+        reverse=True,
+    )
+    return rows[:k]
 
 
 # 解决动态加载时 Pydantic v2 的前向引用问题

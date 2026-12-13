@@ -191,8 +191,8 @@ async def test_transient_model_failure_returns_incomplete_report_with_evidence(m
     current = state()
     result = await module.InvestigationStrategy().decide(current)
     assert result['response'].startswith('未定位根因')
-    assert '模型决策请求失败' in result['response']
-    assert 'ReadTimeout' in result['response']
+    assert '等待模型服务响应超时' in result['response']
+    assert result['investigation_failure']['error_type'] == 'ReadTimeout'
     assert '[e1.1]' in result['response']
     assert result['diagnosis']['kind'] == 'unlocated'
     assert result['plan'] == []

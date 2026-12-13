@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from src.agent.aiops.skills import SKILLS, render_skills_block, route_skills
 from src.agent.aiops import run_store
 from src.agent.aiops.state import PlanExecuteState
+from src.agent.aiops.quick_check import quick_request, TASK
 from src.agent.aiops.tools import load_agent_tools, investigation_tool_catalog, config_file_read_unavailable
 from src.agent.aiops.structured import ainvoke_structured
 from src.agent.aiops_llm import create_agent_llm
@@ -39,6 +40,40 @@ _EXPERIENCE_TOP_K = 2  # 少 tokens(2026-09-23): 3→2, 2 条相关经验足够�
 # 单次初始计划的展示与执行批次上限；不是自主调查总检查次数上限。
 _MAX_PLAN_STEPS = 6
 _EXPERIENCE_TIMEOUT = _TOOL_INVOKE_TIMEOUT
+# 变更层取证保底步骤（planner 漏排时确定性补上，见 _ensure_change_check_step）
+_CHANGE_CHECK_STEP = ("查一下该服务最近 1 小时有没有发布、配置变更、扩缩容或回滚记录，"
+                      "并把变更时间与故障出现时间对齐")
+
+def _ensure_change_check_step(steps: list[str], tools: list) -> list[str]:
+    """根因诊断必须做一次变更核查；planner 漏排时确定性补一步。
+
+    变更层是因果层：不查变更，就无法判断故障是否由发布/配置变更引入，
+    后续"变更层 vs 症状层"的裁定也无从谈起。真实后端实测同一故障两次
+    分别落在"变更/发布引入 98.8%"和"应用层异常 98.2%"，差别只在计划里
+    有没有这一步。因此这里不依赖模型遵守提示词：工具有变更查询能力时，
+    计划里没有就补上；已满 6 步时替换最后一步，保持计划的费用边界不变。
+    """
+    names = {str(getattr(tool, "name", "")) for tool in tools}
+    if "search_changes" not in names:
+        return steps
+    # 只认"真的去查变更"的表述：`汇总…变更记录…给出结论` 这类总结句不算，否则会
+    # 误判为已覆盖，导致变更核查被塞进总结步骤、证据层被当作自述丢弃。
+    markers = ("变更记录", "发布记录", "有没有发布", "配置变更", "回滚", "扩缩容")
+    summary_hints = ("汇总", "总结", "给出结论", "给出根因", "诊断结论", "综合判断", "出报告")
+
+    def _is_change_check(step: str) -> bool:
+        text = str(step)
+        if any(hint in text for hint in summary_hints):
+            return False
+        return any(marker in text for marker in markers)
+
+    if any(_is_change_check(step) for step in steps):
+        return steps
+    logger.info("[planner] 计划缺少变更核查 → 追加一步")
+    if len(steps) >= _MAX_PLAN_STEPS:
+        return [*steps[: _MAX_PLAN_STEPS - 1], _CHANGE_CHECK_STEP]
+    return [*steps, _CHANGE_CHECK_STEP]
+
 
 def _sanitize_plan_steps(steps: list[str], tools: list) -> list[str]:
     """有日志工具时换为相关日志核对，否则移除不能执行的文件读取。"""
@@ -288,6 +323,9 @@ planner_prompt = ChatPromptTemplate.from_messages(
                 当工具列表包含 Windows 主机 Probe 时，第一步先读取主机清单和最近基线，
                 再按服务目录与现场进程/端口/资源结果交叉核实；只有需要更精确的时间窗或日志时
                 才做按需查询。Probe 只提供只读事实，不能假设它能执行命令或修改服务。
+                Windows 安装或升级失败：确认已登记应用后，先按时间读取有范围的安装日志，
+                分开记录目录替换与解包等操作；只有相关身份仍需鉴别时再核对登记的进程或服务。
+                默认只做诊断，不规划重试安装、停止进程、改权限或清理文件作为取证。
 
                 主诊断路径(按征兆对应,选最契合的一套聚焦执行,不必全部覆盖工具):
                 {skills_block}
@@ -314,6 +352,9 @@ planner_prompt = ChatPromptTemplate.from_messages(
                 - 仅当确实需要参考知识库经验时,才加一步"检索知识库里的相关排查经验",
                   不需要就直接跳过;
                 - 步骤之间有清晰依赖;若有相关经验文档,参考其中的排查方法;
+                - 根因诊断必须包含**一步变更核查**(查该服务最近 1 小时有没有发布、配置变更、
+                  扩缩容或回滚,并把变更时间与故障时间对齐):变更层是因果层,缺了这一步
+                  就无法判断故障是否由变更引入;仅当工具列表完全没有变更查询能力时跳过;
                 - 步骤要具体可操作。同一类型故障尽量复用同类排查手段,避免堆砌无意义步骤;
                 - 若某一步需要同时采集多个**相互独立**的数据源(如监控指标与系统日志),
                   在该步描述前加 `[并行]` 前缀,执行器会并发采集这两类观测。
@@ -349,6 +390,9 @@ async def planner(state: PlanExecuteState) -> Dict[str, Any]:
     resolution, probe_raw, probe_events = {}, [], []
     tools, readiness = [], []
     terminal_enabled = bool(state.get("terminal_enabled"))
+    request = None if terminal_enabled else (state.get("quick_check") or quick_request(input_text))
+    if request:
+        return {'plan': [TASK], 'quick_check': request, 'autonomous_investigation': False}
 
     try:
         experience_context = ''
@@ -475,6 +519,7 @@ async def planner(state: PlanExecuteState) -> Dict[str, Any]:
         if len(steps) > _MAX_PLAN_STEPS:
             logger.warning(f"[planner] 计划 {len(steps)} 步超过上限 {_MAX_PLAN_STEPS},截断")
             steps = steps[:_MAX_PLAN_STEPS]
+        steps = _ensure_change_check_step(steps, tools)
         logger.info(f"[planner] 计划已生成,共 {len(steps)} 步")
         return {
             "plan": steps,

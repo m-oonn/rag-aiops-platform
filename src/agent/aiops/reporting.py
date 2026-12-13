@@ -283,6 +283,8 @@ def build_bundle(diagnosis, *, records=None, resolution=None, availability=None)
         'blocked_notes': [note for note in notes if note.startswith('检查受限')],
         'stop_reason': diagnosis.get('stop_reason', ''),
         'blocked_check_review': bool(diagnosis.get('mechanisms', {}).get('blocked_check_review')),
+        # 规则引擎定位随 bundle 落盘，报告页与详情页共用同一份，不各自重算。
+        'fault_localization': deepcopy(diagnosis.get('fault_localization') or {}),
         # Snapshot lives in the bundle so render_report stays reproducible from stored records.
         'evidence_source_availability': deepcopy(availability or [])}
 
@@ -329,6 +331,35 @@ def validate_layout(layout, bundle):
     return layout
 
 
+_FAULT_ROLE_LABELS = {'primary': '主定位', 'secondary': '并存',
+                      'symptom': '症状', 'candidate': '候选'}
+
+
+def _fault_localization_lines(localization):
+    """规则引擎定位：只渲染命中项；无命中时不改变报告原有结构。"""
+    if not isinstance(localization, dict):
+        return []
+    findings = localization.get('findings') or []
+    if not findings:
+        return []
+    lines = ['## 故障类型定位',
+             '规则引擎按台账判定表达式对同一批证据求值；D 级为直接事实，I 级仅作候选，不参与确认。']
+    for finding in findings[:8]:
+        suffix = ''
+        if finding.get('evidence_ids'):
+            suffix = '；证据 ' + '、'.join(f"[{item}]" for item in finding['evidence_ids'])
+        elif finding.get('sources'):
+            suffix = '；来源 ' + '、'.join(finding['sources']) + '（直采，未落盘为证据编号）'
+        lines.append(f"{finding.get('fault_type_id', '')} {finding.get('name', '')}"
+                     f"（{finding.get('level', '')} 级，"
+                     f"{_FAULT_ROLE_LABELS.get(finding.get('role'), finding.get('role', ''))}）"
+                     f"——{finding.get('conclusion', '')}{suffix}")
+    unknown = localization.get('unknown_count') or 0
+    if unknown:
+        lines.append(f'另有 {unknown} 类故障因缺少采集字段未判定，不按"不存在"处理。')
+    return lines
+
+
 def render_report(bundle, layout):
     validate_layout(layout, bundle)
     objects = bundle['objects']
@@ -361,6 +392,7 @@ def render_report(bundle, layout):
         lines.append(explanation['text'] + separator + citation)
     if not layout.explanation_ids:
         lines.append('已观察到异常；仅凭这些事实尚不能确定故障原因。')
+    lines.extend(_fault_localization_lines(bundle.get('fault_localization')))
     lines.append('人工处理建议（待人工核对，尚未执行；不作为根因证明）：')
     advice = [bundle['actions'][key]['recommendation'] for key in layout.action_order]
     common = {field: [text for text in advice[0].get(field, [])
@@ -436,6 +468,12 @@ async def finalize_report(state, update):
         from src.agent.aiops.strategies.investigation import evidence_index, execution_checks
         merged = {**state, **update}
         records = evidence_index(merged)
+        # 采集快照证据不在 raw_evidence 里，报告核验时必须一并并入
+        try:
+            from src.agent.aiops.fault_rules.integration import load_runtime_records
+            records = {**records, **load_runtime_records(merged)}
+        except Exception:
+            pass
         try:
             bundle = build_bundle(diagnosis, records=records, resolution=state.get('target_resolution'),
                 availability=state.get('evidence_source_availability'))

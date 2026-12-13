@@ -62,3 +62,28 @@ def test_new_sources_append_after_existing_keys():
     after = inv.investigation_context(state(raw + later),
                                       inv.evidence_index(state(raw + later)))
     assert list(after)[:len(before)] == list(before)
+
+
+def test_only_quotes_absent_from_the_excerpt_add_to_prompt_size():
+    raw = payloads([('ports', {'service': 'app', 'listening': [8080],
+                              'detail': 'x' * 2500 + 'tail observation'})])
+    current = state(raw)
+    records = inv.evidence_index(current)
+    key, = records
+    visible = '"listening": [8080]'
+    hidden = 'tail observation'
+    def projected(quote):
+        return inv.investigation_context(
+            state(raw, {'supporting_evidence': [{'evidence_id': key, 'quote': quote}]}), records)
+
+    original = inv.investigation_context(current, records)
+    assert visible in original[key]['excerpt']
+    assert projected(visible) == original
+    assert hidden not in original[key]['excerpt']
+    assert projected(hidden)[key]['verified_quote'] == hidden
+    later = raw + payloads([('ports', {'service': 'app', 'listening': [9090 + i]})
+                           for i in range(8)])
+    later_state = state(later, {'supporting_evidence': [{'evidence_id': key, 'quote': visible}]})
+    older = inv.investigation_context(later_state, inv.evidence_index(later_state))
+    assert 'excerpt' not in older[key]
+    assert older[key]['verified_quote'] == visible

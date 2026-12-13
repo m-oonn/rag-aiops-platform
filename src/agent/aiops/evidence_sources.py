@@ -19,14 +19,16 @@ EVIDENCE_SOURCES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("metrics", "指标(Prometheus)", ("query_cpu_metrics", "query_memory_metrics")),
     ("logs", "日志(Elasticsearch)",
      ("search_log", "search_topic_by_service_name")),
-    ("changes", "变更/发布事件", ("search_changes", "get_change_detail")),
+    ("changes", "变更/发布事件", ("search_changes", "search_batch_changes", "get_change_detail")),
     ("knowledge", "知识库/经验检索",
      ("search_knowledge_base", "list_knowledge_bases", "get_document_info", "retrieve_experience")),
     ("probe", "站点/端口/接口探测",
      ("check_website", "check_ports", "check_service_health", "check_api_endpoint")),
     ("host_probe", "Windows 主机 Probe",
-     ("probe_inventory", "probe_resource_snapshot", "probe_service_status", "probe_process_snapshot",
+     ("probe_inventory", "probe_network_snapshot", "probe_resource_snapshot", "probe_service_status", "probe_process_snapshot",
       "probe_port_snapshot", "probe_event_log", "probe_text_log", "probe_config_snapshot", "probe_dependency_probe", "probe_list_evidence")),
+    ("container", "容器运行时(Docker)",
+     ("docker_containers", "docker_container_logs", "docker_events")),
 )
 
 DIAGNOSTIC_SOURCE = (
@@ -72,6 +74,13 @@ def source_availability(tools: Iterable[Any] | None, checks: list | None = None)
                     continue
             except Exception:
                 pass
+        if key == "container" and not present:
+            try:
+                from src.settings import settings
+                if not settings.MCP_DOCKER_URL:
+                    continue
+            except Exception:
+                continue
         snapshot.append({
             "source": key,
             "label": label,
