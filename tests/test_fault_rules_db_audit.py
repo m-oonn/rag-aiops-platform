@@ -21,10 +21,12 @@ def test_binlog_deletions_counted(monkeypatch):
     monkeypatch.setattr(mysql, "_one",
                         lambda container, sql: "/var/lib/mysql/"
                         if "datadir" in sql else "2026-12-13 10:00:00")
-    monkeypatch.setattr(mysql, "exec_read", lambda container, args, timeout=0: "2500 1")
+    answers = iter(["2000 1", "500 1"])
+    monkeypatch.setattr(mysql, "exec_read",
+                        lambda container, args, timeout=0: next(answers))
 
     deleted, tables, notes = mysql._deletion_audit("db", 15)
-    assert (deleted, tables, notes) == (2500, 1, [])
+    assert (deleted, tables, notes) == (2500, 2, [])
 
 
 def test_no_binlog_is_unknown(monkeypatch):
@@ -40,8 +42,10 @@ def test_binlog_parse_failure_degrades(monkeypatch):
     monkeypatch.setattr(mysql, "_one",
                         lambda container, sql: "/var/lib/mysql/"
                         if "datadir" in sql else "2026-12-13 10:00:00")
-    monkeypatch.setattr(mysql, "exec_read",
-                        side_effect=DockerUnavailable("mysqlbinlog missing"))
+    def _boom(*args, **kwargs):
+        raise DockerUnavailable("mysqlbinlog missing")
+
+    monkeypatch.setattr(mysql, "exec_read", _boom)
     deleted, _, notes = mysql._deletion_audit("db", 15)
     assert deleted is None
     assert notes and "binlog 解析失败" in notes[0]
@@ -50,15 +54,15 @@ def test_binlog_parse_failure_degrades(monkeypatch):
 def _collect(monkeypatch, deleted=2500, tables=1, enabled=True):
     monkeypatch.setattr(settings, "DB_AUDIT_ENABLED", enabled)
     monkeypatch.setattr(settings, "DB_AUDIT_WINDOW_MINUTES", 15)
-    monkeypatch.setattr(mysql, "_scalars", return_value=_SCALARS)
-    monkeypatch.setattr(mysql, "_digests", return_value={})
-    monkeypatch.setattr(mysql, "_replica", return_value={})
-    monkeypatch.setattr(mysql, "_mdl_wait", return_value=None)
-    monkeypatch.setattr(mysql, "_blocking_pid", return_value=None)
-    monkeypatch.setattr(mysql, "_disk_used_ratio", return_value=None)
-    monkeypatch.setattr(mysql, "_history_list_len", return_value=None)
+    monkeypatch.setattr(mysql, "_scalars", lambda *a, **k: _SCALARS)
+    monkeypatch.setattr(mysql, "_digests", lambda *a, **k: {})
+    monkeypatch.setattr(mysql, "_replica", lambda *a, **k: {})
+    monkeypatch.setattr(mysql, "_mdl_wait", lambda *a, **k: None)
+    monkeypatch.setattr(mysql, "_blocking_pid", lambda *a, **k: None)
+    monkeypatch.setattr(mysql, "_disk_used_ratio", lambda *a, **k: None)
+    monkeypatch.setattr(mysql, "_history_list_len", lambda *a, **k: None)
     monkeypatch.setattr(mysql, "_deletion_audit", lambda *a, **k: (deleted, tables, []))
-    monkeypatch.setattr(mysql.time, "sleep", return_value=None)
+    monkeypatch.setattr(mysql.time, "sleep", lambda *a, **k: None)
     return mysql.collect_mysql("faultlab-mysql")
 
 
