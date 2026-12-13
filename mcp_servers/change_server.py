@@ -139,6 +139,52 @@ def search_changes(service_name: str, start_time: int = 0, end_time: int = 0,
 
 @mcp.tool()
 @log_tool_call
+def search_batch_changes(batch_id: str, limit: int = 100) -> Dict[str, Any]:
+    """查询同一发布批次内的全部变更(跨服务),用于核对发布顺序是否违反依赖。
+
+    排障用途: 若一次发布按批次推进,先发哪个服务、后发哪个服务可从批次记录读出;
+    当"下游先于上游发布"时,下游服务启动失败往往能由此解释。
+
+    Args:
+        batch_id: 发布批次号(来自 search_changes 返回的 release_batch_id)
+        limit: 返回条数上限(默认 100)
+
+    Returns:
+        含 batch_id、total(命中数)、changes(每条含 service/release_step/release_batch_id/
+        depends_on/rollout_strategy)、data_source("elasticsearch"真实 / "unavailable"不可用)。
+    """
+    base = {"batch_id": batch_id, "limit": limit}
+    if not str(batch_id or "").strip():
+        return {**base, "total": 0, "changes": [], "data_source": "unavailable",
+                "data_source_note": "[数据来源: 批次号为空, 无法查询批次变更]",
+                "message": "批次号为空"}
+    if not use_es_backend():
+        return _unavailable("CHANGE_ES_URL / CLS_ES_URL 未配置", **base)
+
+    client = _get_change_client()
+    if not client.available:
+        client.available = client._probe()
+    if not client.available:
+        logger.warning("ES 不可达(%s)", settings.RESOLVED_CHANGE_ES_URL)
+        return _unavailable(f"Elasticsearch({settings.RESOLVED_CHANGE_ES_URL}) 不可达", **base)
+
+    result = client.search_batch_changes(batch_id, limit)
+    if result.get("data_source") == "elasticsearch":
+        changes = result.get("changes", [])
+        if changes:
+            result["summary"] = ", ".join(
+                f"{item.get('service') or '?'}(step {item.get('release_step')})"
+                for item in changes[:10])
+            result["message"] = (f"批次 {batch_id} 共 {len(changes)} 条变更: "
+                                 f"{result['summary']}")
+        else:
+            result["message"] = ("批次内未查到变更记录；不能据此判断发布顺序，"
+                                 "请核对批次号字段与采集完整性")
+    return result
+
+
+@mcp.tool()
+@log_tool_call
 def get_change_detail(change_id: str) -> Dict[str, Any]:
     """按 change_id 获取单条变更的完整详情(用于确认变更内容与影响范围)。
 

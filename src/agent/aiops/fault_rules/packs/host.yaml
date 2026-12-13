@@ -1,0 +1,201 @@
+version: 1
+section: host
+rules:
+  - id: O01
+    name: CPU 饱和
+    level: I
+    conclusion: CPU 使用率连续 5 个采样点不低于 85%，且 1 分钟负载超过核数 1.5 倍
+    expression:
+      all:
+        - field: m.cpu.util
+          agg: consecutive
+          n: 5
+          op: ">="
+          value: "${TH.cpu_sat}"
+        - field: m.load.ratio
+          op: ">"
+          value: 1.5
+
+  - id: O02
+    name: 内存不足 / OOM Killer
+    level: D
+    conclusion: 可用内存低于 5%，或内核日志出现 OOM kill 记录
+    expression:
+      any:
+        - field: m.mem.avail_ratio
+          op: "<="
+          value: "${TH.mem_avail}"
+        - field: m.mem.oom_kill_delta
+          op: ">"
+          value: 0
+        - field: l.evidence.text
+          op: regex
+          value: "Out of memory|oom-kill|Killed process|OutOfMemoryError"
+
+  - id: O03
+    name: 磁盘写满
+    level: D
+    conclusion: 根分区使用率不低于 98%，或应用日志出现 No space left on device
+    expression:
+      any:
+        - field: "m.disk.fs_used_ratio{/}"
+          op: ">="
+          value: "${TH.disk_full}"
+        - field: l.evidence.text
+          op: contains
+          value: "No space left on device"
+
+  - id: O04
+    name: inode 耗尽
+    level: D
+    conclusion: inode 使用率不低于 98%，且日志报 No space left on device（区分于容量耗尽）
+    expression:
+      all:
+        - field: "m.disk.inode_used_ratio{/}"
+          op: ">="
+          value: "${TH.inode_full}"
+        - field: l.evidence.text
+          op: contains
+          value: "No space left on device"
+
+  - id: O05
+    name: 磁盘 IO 饱和
+    level: I
+    conclusion: 磁盘 await 超过 50ms 且利用率不低于 90%
+    expression:
+      all:
+        - field: "m.disk.io_await{/}"
+          op: ">"
+          value: "${TH.io_await}"
+        - field: "m.disk.util{/}"
+          op: ">="
+          value: 0.9
+
+  - id: O06
+    name: 文件句柄耗尽
+    level: D
+    conclusion: 文件描述符使用率不低于 95%，或日志报 too many open files
+    expression:
+      any:
+        - field: m.fd.used_ratio
+          op: ">="
+          value: "${TH.fd_used}"
+        - field: l.evidence.text
+          op: regex
+          value: "too many open files|EMFILE|ENFILE"
+
+  - id: O07
+    name: 服务停止 / 进程不可用
+    level: D
+    conclusion: 登记服务处于停止态，或配置进程不可枚举且伴随退出日志；本定位不说明退出原因与发起者
+    expression:
+      any:
+        - field: "h.service.state{default}"
+          op: in
+          value: [stopped, paused, stop_pending]
+        - all:
+            - field: "h.process.present{default}"
+              op: "=="
+              value: false
+            - field: l.evidence.text
+              op: regex
+              value: "exited|killed|graceful shutdown|进程已退出"
+
+  - id: O08
+    name: 系统负载过高
+    level: I
+    conclusion: 1 分钟负载连续 3 个采样点超过核数 1.5 倍
+    expression:
+      field: m.load.ratio
+      agg: consecutive
+      n: 3
+      op: ">"
+      value: 1.5
+
+  - id: O09
+    name: 内核 panic / Oops
+    level: D
+    conclusion: 内核日志出现 panic / Oops / BUG 记录
+    expression:
+      any:
+        - field: l.evidence.text
+          op: regex
+          value: "Kernel panic|Oops|BUG: soft lockup|general protection fault"
+        - field: m.kernel.panic_count
+          op: ">"
+          value: 0
+
+  - id: O10
+    name: 时钟漂移 / NTP 失效
+    level: D
+    conclusion: 时钟偏移超过 1000ms
+    expression:
+      field: m.ntp.offset_ms
+      agg: max
+      op: ">"
+      value: "${TH.clock_skew}"
+
+  - id: O11
+    name: 内核参数错误
+    level: D
+    conclusion: somaxconn 低于期望且监听队列出现溢出
+    expression:
+      all:
+        - field: h.kernel.somaxconn
+          op: "<"
+          value: 1024
+        - field: m.tcp.listen_overflow
+          op: ">"
+          value: 0
+
+  - id: O13
+    name: 主机名 / hosts 配置错误
+    level: D
+    conclusion: DNS 解析失败，且本机 hosts 配置与登记不符
+    expression:
+      all:
+        - field: p.dns.resolve_ok
+          op: "=="
+          value: false
+        - field: h.config.hosts_match
+          op: "=="
+          value: false
+
+  - id: O14
+    name: 系统日志暴涨占满磁盘
+    level: D
+    conclusion: 根分区接近写满，且日志文件增长速度异常
+    expression:
+      all:
+        - field: "m.disk.fs_used_ratio{/}"
+          op: ">="
+          value: "${TH.disk_full}"
+        - field: h.textlog.growth_bytes_per_min
+          op: ">"
+          value: 10485760
+
+  - id: O12
+    name: 系统补丁 / 内核升级不兼容
+    level: M
+    conclusion: 6 小时内安装过内核或补丁，之后出现内核错误或重启
+    expression:
+      all:
+        - field: c.deploy.kernel_patch
+          op: "=="
+          value: true
+        - field: l.evidence.text
+          op: regex
+          value: "kernel|oops|panic|module.*not found"
+
+  - id: O15
+    name: 终端安全软件误杀
+    level: M
+    conclusion: 安全软件日志出现隔离/拦截，且进程消失
+    expression:
+      all:
+        - field: l.evidence.text
+          op: regex
+          value: "quarantined|blocked by|threat detected"
+        - field: "h.process.present{default}"
+          op: "=="
+          value: false

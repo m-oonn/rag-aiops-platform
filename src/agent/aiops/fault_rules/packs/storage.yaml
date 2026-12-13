@@ -1,0 +1,98 @@
+version: 1
+section: storage
+rules:
+  - id: S01
+    name: 对象存储 5xx
+    level: D
+    conclusion: 对象存储接口返回 5xx，且多对象复测一致
+    expression:
+      all:
+        - field: p.http.status
+          op: ">="
+          value: 500
+        - field: p.http.target_kind
+          op: "=="
+          value: object_store
+
+  - id: S02
+    name: 块存储 IO 延迟
+    level: I
+    conclusion: 块设备 await 超过 50ms 且应用出现 IO 超时
+    expression:
+      all:
+        - field: "m.disk.io_await{/}"
+          op: ">"
+          value: 50
+        - field: l.evidence.text
+          op: regex
+          value: "io timeout|I/O error|blocked for more than"
+
+  - id: S03
+    name: NFS / CIFS 挂载失败
+    level: D
+    conclusion: 挂载状态异常，或内核报 stale file handle
+    expression:
+      any:
+        - field: h.mount.state
+          op: not_in
+          value: [mounted]
+        - field: l.evidence.text
+          op: regex
+          value: "Stale file handle|NFS.*not responding|mount.*failed"
+
+  - id: S04
+    name: 分布式存储节点故障
+    level: D
+    conclusion: 存储集群健康降级且副本不满足
+    expression:
+      all:
+        - field: x.storage.cluster_health
+          op: not_in
+          value: [healthy, ok]
+        - field: x.storage.replica_ok
+          op: "=="
+          value: false
+
+  - id: S05
+    name: 存储配额耗尽
+    level: D
+    conclusion: 配额用尽且写入被拒
+    expression:
+      all:
+        - field: x.storage.quota_used_ratio
+          op: ">="
+          value: 1
+        - field: l.evidence.text
+          op: regex
+          value: "quota exceeded|write error|no space"
+
+  - id: S06
+    name: 快照 / 备份失败
+    level: D
+    conclusion: 备份任务状态为失败
+    expression:
+      field: x.backup.status
+      op: "=="
+      value: failed
+
+  - id: S07
+    name: 数据损坏
+    level: D
+    conclusion: 校验和不一致，或副本哈希不一致
+    expression:
+      field: x.checksum.mismatch
+      op: ">"
+      value: 0
+
+  - id: S08
+    name: 冷热分层迁移失败
+    level: D
+    conclusion: 分层迁移任务失败且读取报错
+    expression:
+      all:
+        - field: x.tier.migrate_status
+          op: "=="
+          value: failed
+        - field: l.evidence.text
+          op: regex
+          value: "read error|object not found|tier.*failed"

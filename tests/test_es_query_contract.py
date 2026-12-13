@@ -108,17 +108,45 @@ def test_literal_dotted_fields_keep_precedence(es_tools):
     assert logs._to_log({'log.level': 'WARN', 'log': {'level': 'ERROR'}})['level'] == 'WARN'
 
 
-@pytest.mark.parametrize('mismatch', ['service', 'detail', 'duplicate_detail'])
+@pytest.mark.parametrize('mismatch', ['service', 'detail'])
 def test_change_identity_cannot_be_selected_by_partial_phrase(es_tools, mismatch):
     response, _, calls = es_tools
     sources = [{'_id': 'doc-1', '_source': {'change_id': 'change-10', 'service': 'app-worker'}}]
-    if mismatch == 'duplicate_detail':
-        sources = [{'_id': str(i), '_source': {'change_id': 'change-1', 'service': 'app'}} for i in range(2)]
     response.json.return_value = {'hits': {'total': len(sources), 'hits': sources}}
     result = calls['changes' if mismatch == 'service' else 'detail']()
     assert result['data_source'] == 'unavailable'
     assert result.get('error')
     assert not result.get('found') and not result.get('changes')
+
+
+def test_conflicting_duplicate_detail_returns_latest_with_note(es_tools):
+    """同一 change_id 的多份记录内容不一致时取最新一条并显式提示，不整条判不可用。"""
+    response, _, calls = es_tools
+    sources = [
+        {'_id': 'new', '_source': {'change_id': 'change-1', 'service': 'app',
+                                   'description': 'changed timeout'}},
+        {'_id': 'old', '_source': {'change_id': 'change-1', 'service': 'app',
+                                   'description': 'changed replica count'}},
+    ]
+    response.json.return_value = {'hits': {'total': len(sources), 'hits': sources}}
+    result = calls['detail']()
+    assert result['data_source'] == 'elasticsearch' and result['found'] is True
+    assert result['change']['description'] == 'changed timeout'
+    assert 'conflict_note' in result
+
+
+def test_identical_duplicate_change_documents_are_not_ambiguous(es_tools):
+    """按天滚动索引重复写入同一条变更（重灌/回放）时，取最新一份而不是报错。"""
+    response, _, calls = es_tools
+    source = {'@timestamp': '2026-11-18T12:00:00Z', 'change_id': 'change-1',
+              'service': 'app', 'change_type': 'config', 'description': 'changed timeout'}
+    response.json.return_value = {'hits': {'total': 2, 'hits': [
+        {'_id': 'new-doc', '_source': source},
+        {'_id': 'old-doc', '_source': source},
+    ]}}
+    result = calls['detail']()
+    assert result['data_source'] == 'elasticsearch' and result['found'] is True
+    assert result['change']['change_id'] == 'change-1'
 
 
 @pytest.mark.parametrize('pattern,index,expected', [

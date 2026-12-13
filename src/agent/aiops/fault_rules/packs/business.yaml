@@ -1,0 +1,121 @@
+version: 1
+section: business
+rules:
+  - id: BIZ01
+    name: 业务规则结果错误
+    level: D
+    conclusion: 业务规则计算结果与期望不一致
+    expression:
+      field: x.biz.rule_result_ok
+      op: "=="
+      value: false
+
+  - id: BIZ02
+    name: 金额计算错误
+    level: D
+    conclusion: 实际金额与期望金额偏差超过容差
+    expression:
+      field: x.biz.amount_diff_yuan
+      op: ">"
+      value: 0.01
+
+  - id: BIZ03
+    name: 库存超卖
+    level: D
+    conclusion: 库存为负，或超卖数量大于零
+    expression:
+      any:
+        - field: x.biz.stock
+          op: "<"
+          value: 0
+        - field: x.biz.oversell_count
+          op: ">"
+          value: 0
+
+  - id: BIZ04
+    name: 订单状态卡死
+    level: D
+    conclusion: 订单状态在阈值时间内不推进
+    expression:
+      all:
+        - field: x.biz.order_state_changed
+          op: "=="
+          value: false
+        - field: x.biz.order_age_min
+          op: ">"
+          value: 30
+
+  - id: BIZ05
+    name: 对账差异
+    level: D
+    conclusion: 对账差异不为零
+    expression:
+      field: x.biz.reconcile_diff
+      op: "!="
+      value: 0
+
+  - id: BIZ06
+    name: 风控误判
+    level: D
+    conclusion: 命中风控规则，但用户为正常用户
+    expression:
+      all:
+        - field: x.risk.rule_hit
+          op: ">"
+          value: 0
+        - field: x.biz.user_legit
+          op: "=="
+          value: true
+
+  - id: BIZ07
+    name: 转化率异常
+    level: I
+    conclusion: CTR 相对基线下降超过阈值
+    expression:
+      field: x.biz.ctr_drop_ratio
+      op: ">"
+      value: 0.3
+
+  - id: BIZ08
+    name: 报表口径错误
+    level: D
+    conclusion: 报表值与重算值差异超过阈值
+    expression:
+      field: x.report.caliber_diff_ratio
+      op: ">"
+      value: 0.01
+
+  - id: BIZ09
+    name: 模型效果下降
+    level: I
+    conclusion: 模型核心指标持续低于基线
+    expression:
+      field: x.model.metric_drop_ratio
+      op: ">"
+      value: 0.1
+
+  - id: BIZ10
+    name: 特征异常 / 漂移
+    level: I
+    conclusion: 特征空值率上升或漂移超过阈值
+    expression:
+      any:
+        - field: x.feature.null_ratio
+          op: ">"
+          value: 0.05
+        - field: x.feature.drift_score
+          op: ">"
+          value: 0.2
+
+  - id: BIZ11
+    name: 推理显存不足
+    level: D
+    conclusion: GPU 显存接近打满且推理日志报显存 OOM
+    expression:
+      all:
+        - field: m.gpu.mem_used_ratio
+          op: ">="
+          value: 0.95
+        - field: l.evidence.text
+          op: regex
+          value: "CUDA out of memory|OutOfMemoryError.*CUDA|HIP out of memory"

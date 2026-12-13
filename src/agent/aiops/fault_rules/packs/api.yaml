@@ -1,0 +1,172 @@
+version: 1
+section: api
+rules:
+  - id: P01
+    name: 接口 5xx
+    level: D
+    conclusion: 接口返回 5xx
+    expression:
+      field: p.http.status
+      op: ">="
+      value: 500
+
+  - id: P02
+    name: 接口 4xx
+    level: D
+    conclusion: 接口返回 4xx（鉴权或参数类拒绝）
+    expression:
+      all:
+        - field: p.http.status
+          op: ">="
+          value: 400
+        - field: p.http.status
+          op: "<"
+          value: 500
+
+  - id: P03
+    name: 接口超时
+    level: D
+    conclusion: 请求耗时超过应用记录的超时阈值
+    expression:
+      field: p.http.timeout_exceeded
+      op: "=="
+      value: true
+
+  - id: P04
+    name: 错误率飙升
+    level: I
+    conclusion: 接口错误率超过 5%
+    expression:
+      field: m.http.error_rate
+      op: ">"
+      value: 0.05
+
+  - id: P05
+    name: P99 超 SLO
+    level: I
+    conclusion: P99 耗时超过 SLO
+    expression:
+      field: p.http.p99_over_slo
+      op: "=="
+      value: true
+
+  - id: P06
+    name: 熔断
+    level: D
+    conclusion: 熔断器处于打开状态，或日志出现 circuit open
+    expression:
+      any:
+        - field: m.circuit.state
+          op: "=="
+          value: OPEN
+        - field: l.evidence.text
+          op: regex
+          value: "circuit open|CircuitBreaker.*OPEN|熔断已打开"
+
+  - id: P07
+    name: 限流
+    level: D
+    conclusion: 网关对正常流量触发限流
+    expression:
+      field: m.gw.rate_limited
+      op: ">"
+      value: 0
+
+  - id: P08
+    name: 降级
+    level: D
+    conclusion: 降级逻辑生效（fallback 被触发）
+    expression:
+      field: m.fallback.active
+      op: "=="
+      value: true
+
+  - id: P09
+    name: 灰度流量切分错误
+    level: D
+    conclusion: 实际灰度比例与计划不一致
+    expression:
+      all:
+        - field: x.canary.actual_ratio
+          op: exists
+        - field: x.canary.plan_ratio
+          op: exists
+        - field: x.canary.ratio_match
+          op: "=="
+          value: false
+
+  - id: P10
+    name: 流量突增
+    level: I
+    conclusion: QPS 超过基线 3 倍
+    expression:
+      field: m.qps_spike_ratio
+      agg: max
+      op: ">"
+      value: 3
+
+  - id: P11
+    name: 重定向循环
+    level: D
+    conclusion: 重定向跳数超过 5 次
+    expression:
+      field: p.http.redirect_hops
+      op: ">"
+      value: 5
+
+  - id: P12
+    name: CORS 配置错误
+    level: D
+    conclusion: 预检请求返回非 2xx，且允许来源与实际来源不匹配
+    expression:
+      all:
+        - field: p.http.preflight_ok
+          op: "=="
+          value: false
+        - field: p.http.origin_allowed
+          op: "=="
+          value: false
+
+  - id: P13
+    name: 网关路由错误
+    level: D
+    conclusion: 网关路由未命中，且接口返回 404/502
+    expression:
+      all:
+        - field: x.gw.route_matched
+          op: "=="
+          value: false
+        - field: p.http.status
+          op: in
+          value: [404, 502]
+
+  - id: P14
+    name: 接口版本不兼容
+    level: D
+    conclusion: 请求/响应契约版本不兼容
+    expression:
+      field: p.http.schema_compatible
+      op: "=="
+      value: false
+
+  - id: P15
+    name: 请求体过大
+    level: D
+    conclusion: 请求体超过网关限制（413）
+    expression:
+      any:
+        - field: p.http.status
+          op: "=="
+          value: 413
+        - field: p.http.req_body_over_limit
+          op: "=="
+          value: true
+
+  - id: P16
+    name: 长连接耗尽
+    level: D
+    conclusion: 连接池活跃数触顶
+    expression:
+      field: m.conn.used_ratio
+      op: ">="
+      value: 0.95

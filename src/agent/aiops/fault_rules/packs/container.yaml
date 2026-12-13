@@ -1,0 +1,302 @@
+version: 1
+section: container
+rules:
+  - id: K01
+    name: 镜像拉取失败
+    level: D
+    conclusion: 容器事件或日志报告镜像拉取失败
+    expression:
+      any:
+        - field: k.pod.event.message
+          op: regex
+          value: "Failed to pull image|ErrImagePull|ImagePullBackOff"
+        - field: l.evidence.text
+          op: regex
+          value: "manifest unknown|pull access denied|no such image"
+
+  - id: K03
+    name: Pod 调度失败
+    level: D
+    conclusion: 调度器报告 Insufficient/taint/亲和性不满足
+    expression:
+      any:
+        - field: k.pod.event.reason
+          op: "=="
+          value: FailedScheduling
+        - field: k.pod.event.message
+          op: regex
+          value: "Insufficient cpu|Insufficient memory|didn't match|had taint|Unschedulable"
+
+  - id: K04
+    name: OOMKilled
+    level: D
+    conclusion: 容器因超过内存 limit 被内核杀死
+    expression:
+      any:
+        - field: k.container.oom_killed.any
+          op: "=="
+          value: true
+        - field: k.container.terminated_reason
+          op: "=="
+          value: OOMKilled
+
+  - id: K05
+    name: Pod 被驱逐
+    level: D
+    conclusion: 节点资源压力导致 Pod 被驱逐
+    expression:
+      any:
+        - field: k.pod.reason
+          op: "=="
+          value: Evicted
+        - field: k.pod.event.message
+          op: regex
+          value: "low on resource|The node was low on resource"
+
+  - id: K06
+    name: CrashLoopBackOff
+    level: D
+    conclusion: 10 分钟内重启次数达到 3 次且上次退出非正常
+    expression:
+      any:
+        - field: k.pod.waiting_reason
+          op: "=="
+          value: CrashLoopBackOff
+        - all:
+            - field: k.container.restart_delta_10m
+              agg: max
+              op: ">="
+              value: 3
+            - field: k.container.last_exit_reason
+              op: in
+              value: [Error, OOMKilled, ContainerCannotRun]
+
+  - id: K07
+    name: 探针失败
+    level: D
+    conclusion: liveness/readiness/startup 探针失败
+    expression:
+      any:
+        - field: k.container.health
+          op: "=="
+          value: unhealthy
+        - field: k.pod.event.message
+          op: regex
+          value: "Liveness probe failed|Readiness probe failed|Startup probe failed"
+
+  - id: K08
+    name: 节点 NotReady
+    level: D
+    conclusion: 节点 Ready 条件为 False
+    expression:
+      field: k.node.ready
+      op: "=="
+      value: false
+
+  - id: K10
+    name: PVC 挂载失败
+    level: D
+    conclusion: 存储卷挂载/附加失败，或 PVC 丢失
+    expression:
+      any:
+        - field: k.pod.event.reason
+          op: in
+          value: [FailedMount, FailedAttachVolume]
+        - field: k.pod.event.message
+          op: regex
+          value: "MountVolume|FailedMount|FailedAttachVolume|failed to mount"
+        - field: k.pvc.status
+          op: "=="
+          value: Lost
+
+  - id: K11
+    name: ConfigMap / Secret 缺失
+    level: D
+    conclusion: 容器因引用对象不存在而无法启动
+    expression:
+      any:
+        - field: k.pod.event.reason
+          op: "=="
+          value: CreateContainerConfigError
+        - field: k.pod.event.message
+          op: regex
+          value: "configmap .* not found|secret .* not found"
+
+  - id: K12
+    name: Service / Endpoints 错误
+    level: D
+    conclusion: Endpoints 为空且选择器与 Pod 标签不匹配
+    expression:
+      all:
+        - field: k.endpoints.count
+          op: "=="
+          value: 0
+        - field: k.service.selector_mismatch
+          op: "=="
+          value: true
+
+  - id: K16
+    name: CoreDNS 故障
+    level: D
+    conclusion: CoreDNS 实例不 Ready，或集群内解析失败
+    expression:
+      any:
+        - field: k.coredns.ready
+          op: "=="
+          value: false
+        - field: p.dns.resolve_ok
+          op: "=="
+          value: false
+
+  - id: K18
+    name: 控制面组件故障
+    level: D
+    conclusion: apiserver/scheduler/controller-manager 健康检查失败
+    expression:
+      field: k.controlplane.healthy
+      op: "=="
+      value: false
+
+  - id: K19
+    name: 容器运行时故障
+    level: D
+    conclusion: 运行时不可用，或容器创建/启动失败
+    expression:
+      any:
+        - field: k.runtime.healthy
+          op: "=="
+          value: false
+        - field: k.container.state.any
+          op: in
+          value: [created, dead]
+
+  - id: K02
+    name: 仓库认证失败
+    level: D
+    conclusion: 镜像拉取返回 401/403 或鉴权失败
+    expression:
+      field: k.pod.event.message
+      op: regex
+      value: "401|403|unauthorized|authentication required|denied"
+
+  - id: K09
+    name: 节点资源压力
+    level: D
+    conclusion: 节点出现 MemoryPressure / DiskPressure / PIDPressure
+    expression:
+      any:
+        - field: k.node.memory_pressure
+          op: "=="
+          value: true
+        - field: k.node.disk_pressure
+          op: "=="
+          value: true
+        - field: k.node.pid_pressure
+          op: "=="
+          value: true
+
+  - id: K13
+    name: Ingress 路由错误
+    level: D
+    conclusion: 入口返回 404/502，且 Ingress 规则未命中或后端 Service 异常
+    expression:
+      all:
+        - field: p.http.status
+          op: in
+          value: [404, 502]
+        - any:
+            - field: k.ingress.route_matched
+              op: "=="
+              value: false
+            - field: k.ingress.backend_ok
+              op: "=="
+              value: false
+
+  - id: K14
+    name: HPA 扩缩容失效
+    level: I
+    conclusion: CPU 超阈值但副本数不变，且 HPA 报取数失败
+    expression:
+      all:
+        - field: m.cpu.util
+          agg: max
+          op: ">="
+          value: 85
+        - field: k.hpa.status_ok
+          op: "=="
+          value: false
+
+  - id: K15
+    name: CNI 网络插件故障
+    level: D
+    conclusion: Pod 网络未就绪，或 CNI 日志报告分配失败
+    expression:
+      any:
+        - field: k.pod.network_ready
+          op: "=="
+          value: false
+        - field: k.cni.log
+          op: regex
+          value: "failed to allocate|CNI|sandbox"
+
+  - id: K17
+    name: etcd 性能 / 脑裂
+    level: I
+    conclusion: etcd leader 变更或 fsync 耗时超阈值
+    expression:
+      any:
+        - field: k.etcd.leader_changes
+          agg: delta
+          op: ">"
+          value: 0
+        - field: k.etcd.fsync_ms
+          op: ">"
+          value: 100
+
+  - id: K20
+    name: 镜像漏洞 / 供应链投毒
+    level: D
+    conclusion: 运行镜像存在高危漏洞，或镜像摘要与登记不符
+    expression:
+      any:
+        - field: x.image_scan.critical
+          op: ">"
+          value: 0
+        - field: k.image.digest_mismatch
+          op: "=="
+          value: true
+
+  - id: K21
+    name: ResourceQuota / LimitRange 拒绝
+    level: D
+    conclusion: 创建被配额或 LimitRange 拒绝
+    expression:
+      field: k.pod.event.message
+      op: regex
+      value: "exceeded quota|LimitRange"
+
+  - id: K22
+    name: Sidecar 注入失败
+    level: D
+    conclusion: Sidecar 注入后状态异常，或注入器报告失败
+    expression:
+      any:
+        - field: k.injector.log
+          op: regex
+          value: "injection failed|failed to inject"
+        - field: k.pod.sidecar_ready
+          op: "=="
+          value: false
+
+  - id: K23
+    name: 服务网格配置错误
+    level: I
+    conclusion: 网格路由/熔断配置与期望不符，且流量表现异常
+    expression:
+      all:
+        - field: x.mesh.config_mismatch
+          op: "=="
+          value: true
+        - field: m.http.error_rate
+          op: ">"
+          value: 0.05

@@ -1,0 +1,171 @@
+version: 1
+section: change
+rules:
+  - id: CH01
+    name: 发布引入缺陷
+    level: I
+    conclusion: 故障窗口前 6 小时内有变更，且错误率在变更后跃升
+    expression:
+      all:
+        - field: c.change.recent
+          op: "=="
+          value: true
+        - field: m.http.error_rate
+          op: ">"
+          value: 0.05
+
+  - id: CH02
+    name: 配置变更错误
+    level: D
+    conclusion: 窗口内存在配置变更，且运行态与变更值一致并已引发失败
+    expression:
+      all:
+        - field: c.change.kind
+          op: "=="
+          value: config
+        - field: h.config.mismatch
+          op: "=="
+          value: true
+
+  - id: CH03
+    name: 配置漂移
+    level: D
+    conclusion: 运行态配置与期望配置不一致（非变更窗口内亦可发生）
+    expression:
+      field: h.config.drift
+      op: "=="
+      value: true
+
+  - id: CH05
+    name: 回滚不完整
+    level: I
+    conclusion: 已有回滚记录，但回滚后仍持续报错（存在残留）
+    expression:
+      all:
+        - field: c.rollback.done
+          op: "=="
+          value: true
+        - field: m.http.error_rate
+          op: ">"
+          value: 0.05
+
+  - id: CH06
+    name: 版本回退兼容性问题
+    level: D
+    conclusion: 版本回退后日志出现不兼容错误
+    expression:
+      all:
+        - field: c.deploy.rolled_back
+          op: "=="
+          value: true
+        - field: l.evidence.text
+          op: regex
+          value: "incompatible|unsupported version|schema mismatch"
+
+  - id: CH04
+    name: 灰度范围错误
+    level: D
+    conclusion: 灰度放量范围与计划不符（全量或错量）
+    expression:
+      all:
+        - field: c.change.canary
+          op: "=="
+          value: true
+        - field: x.canary.settled
+          op: "=="
+          value: true
+        - field: x.canary.ratio_match
+          op: "=="
+          value: false
+
+  - id: CH07
+    name: 数据库迁移失败
+    level: D
+    conclusion: 迁移任务失败或迁移错误非空
+    expression:
+      any:
+        - field: x.migrate.status
+          op: "=="
+          value: failed
+        - field: x.migrate.errors
+          op: ">"
+          value: 0
+
+  - id: CH08
+    name: 证书 / 密钥更新失败
+    level: D
+    conclusion: 证书更新失败，或更新后握手校验失败
+    expression:
+      all:
+        - field: x.cert.update_ok
+          op: "=="
+          value: false
+        - field: p.tls.verify_ok
+          op: "=="
+          value: false
+
+  - id: CH09
+    name: 依赖升级不兼容
+    level: D
+    conclusion: 依赖升级后窗口内出现不兼容错误
+    expression:
+      all:
+        - field: c.deploy.dep_changed
+          op: "=="
+          value: true
+        - field: l.evidence.text
+          op: regex
+          value: "incompatible|NoSuchMethod|UnsupportedClassVersion|breaking change"
+
+  - id: CH10
+    name: 资源规格变更不足
+    level: I
+    conclusion: 规格变更后资源使用率仍不低于阈值
+    expression:
+      all:
+        - field: c.change.spec_changed
+          op: "=="
+          value: true
+        - field: m.cpu.util
+          agg: max
+          op: ">="
+          value: 85
+
+  - id: CH11
+    name: 发布顺序错误
+    level: D
+    conclusion: 发布顺序违反依赖关系，且服务启动失败
+    expression:
+      all:
+        - field: c.deploy.order_violated
+          op: "=="
+          value: true
+        - field: l.evidence.text
+          op: regex
+          value: "failed to start|startup failed|启动失败"
+
+  - id: CH12
+    name: 蓝绿切换失败
+    level: D
+    conclusion: 切换失败，或切换后错误率升高
+    expression:
+      any:
+        - field: x.bg.switch_ok
+          op: "=="
+          value: false
+        - all:
+            - field: c.change.bg_switch
+              op: "=="
+              value: true
+            - field: m.http.error_rate
+              op: ">"
+              value: 0.05
+
+  - id: CH13
+    name: 特性开关配置错误
+    level: D
+    conclusion: 开关实际状态与期望不一致
+    expression:
+      field: x.flag.mismatch
+      op: "=="
+      value: true

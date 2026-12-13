@@ -1,0 +1,81 @@
+version: 1
+section: observability
+rules:
+  - id: OB01
+    name: 监控 Agent 故障
+    level: D
+    conclusion: 抓取目标出现不可用，或抓取中断叠加采集 Agent 心跳缺失
+    expression:
+      any:
+        - field: m.scrape.down_count
+          op: ">"
+          value: 0
+        - all:
+            - field: m.scrape.up
+              op: "=="
+              value: 0
+            - field: x.agent.heartbeat_ok
+              op: "=="
+              value: false
+
+  - id: OB02
+    name: 指标失真 / 误报
+    level: M
+    conclusion: 指标值与独立真值偏差超过阈值
+    expression:
+      field: x.metric.truth_deviation
+      op: ">"
+      value: 0.2
+
+  - id: OB03
+    name: 日志采集中断
+    level: D
+    conclusion: 日志摄取速率骤降为零
+    expression:
+      field: x.log.ingest_rate
+      op: "<="
+      value: 0
+
+  - id: OB04
+    name: 链路追踪采样异常
+    level: I
+    conclusion: 采样率突变，或链路完整度低于阈值
+    expression:
+      any:
+        - field: x.trace.sample_rate_shift
+          op: "=="
+          value: true
+        - field: x.trace.completeness
+          op: "<"
+          value: 0.9
+
+  - id: OB05
+    name: 告警风暴 / 告警疲劳
+    level: I
+    conclusion: 5 分钟内告警条数超阈值
+    expression:
+      field: x.alert.count_5m
+      op: ">"
+      value: 50
+
+  - id: OB06
+    name: 仪表盘数据延迟
+    level: I
+    conclusion: 看板数据延迟超过阈值
+    expression:
+      field: x.dashboard.lag_sec
+      op: ">"
+      value: 300
+
+  - id: OB07
+    name: 监控存储写满
+    level: D
+    conclusion: 监控存储接近写满且写入报错
+    expression:
+      all:
+        - field: x.monitor.storage_used_ratio
+          op: ">="
+          value: 0.98
+        - field: x.monitor.write_error
+          op: ">"
+          value: 0

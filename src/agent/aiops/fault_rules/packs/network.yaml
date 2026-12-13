@@ -1,0 +1,295 @@
+version: 1
+section: network
+rules:
+  - id: N01
+    name: 网络延迟 / 抖动
+    level: I
+    conclusion: 链路 RTT 的 P95 超过基线 2 倍
+    expression:
+      field: m.net.rtt_ratio
+      agg: max
+      op: ">"
+      value: 2
+
+  - id: N02
+    name: 丢包
+    level: I
+    conclusion: 丢包率超过 1%，且 TCP 重传率同步超过 1%
+    expression:
+      all:
+        - field: m.net.drop_ratio
+          op: ">"
+          value: 0.01
+        - field: m.tcp.retrans_ratio
+          op: ">"
+          value: 0.01
+
+  - id: N07
+    name: 连接拒绝
+    level: D
+    conclusion: 探测返回 ConnectionRefused，且目标端口未监听
+    expression:
+      any:
+        - field: p.tcp.error
+          op: contains
+          value: "Refused"
+        - all:
+            - field: "h.port.listening{probe}"
+              op: "=="
+              value: false
+            - field: p.tcp.connected
+              op: "=="
+              value: false
+
+  - id: N08
+    name: 连接超时
+    level: I
+    conclusion: 连接建立超时，且 ICMP 不可达（主机层面不通）
+    expression:
+      all:
+        - field: p.tcp.error
+          op: regex
+          value: "timed out|Timeout|ETIMEDOUT"
+        - field: p.icmp.ok
+          op: "=="
+          value: false
+
+  - id: N09
+    name: 连接重置（RST）
+    level: D
+    conclusion: 日志出现 connection reset by peer
+    expression:
+      field: l.evidence.text
+      op: regex
+      value: "connection reset by peer|ConnectionResetError|RST_STREAM"
+
+  - id: N10
+    name: DNS 解析失败
+    level: D
+    conclusion: DNS 解析返回 NXDOMAIN 或 SERVFAIL
+    expression:
+      all:
+        - field: p.dns.resolve_ok
+          op: "=="
+          value: false
+        - field: p.dns.err
+          op: regex
+          value: "NXDOMAIN|SERVFAIL|getaddrinfo|no such host"
+
+  - id: N17
+    name: 防火墙 / 安全组拦截
+    level: I
+    conclusion: 主机 ICMP 可达但目标端口连接超时（定向丢弃特征）
+    expression:
+      all:
+        - field: p.icmp.ok
+          op: "=="
+          value: true
+        - field: p.tcp.error
+          op: regex
+          value: "timed out|Timeout|ETIMEDOUT|No route"
+
+  - id: N23
+    name: TLS 握手失败 / 证书异常
+    level: D
+    conclusion: TLS 校验失败（过期、自签或链不完整），或证书已到期
+    expression:
+      any:
+        - field: p.tls.err
+          op: regex
+          value: "expired|CERTIFICATE_VERIFY_FAILED|self-signed|unable to get local issuer|unknown ca|handshake"
+        - field: p.tls.days_to_expiry
+          op: "<="
+          value: 0
+
+  - id: N03
+    name: 乱序
+    level: I
+    conclusion: 乱序包比例超过阈值
+    expression:
+      field: m.net.reorder_ratio
+      op: ">"
+      value: 0.001
+
+  - id: N04
+    name: 重复包
+    level: I
+    conclusion: 重复包比例超过阈值
+    expression:
+      field: m.net.dup_ratio
+      op: ">"
+      value: 0.001
+
+  - id: N05
+    name: 包损坏
+    level: I
+    conclusion: 网卡 CRC/校验错误增长
+    expression:
+      field: m.net.crc_err
+      agg: rate
+      op: ">"
+      value: 0
+
+  - id: N06
+    name: 带宽打满
+    level: I
+    conclusion: 网卡带宽利用率不低于 90%
+    expression:
+      field: m.net.bw_util
+      agg: max
+      op: ">="
+      value: 0.9
+
+  - id: N11
+    name: DNS 污染 / 劫持
+    level: D
+    conclusion: 权威解析与本地解析结果不一致（多次复测一致）
+    expression:
+      all:
+        - field: p.dns.public_ip
+          op: exists
+        - field: p.dns.authoritative_ip
+          op: exists
+        - field: p.dns.consistent
+          op: "=="
+          value: false
+
+  - id: N12
+    name: BGP 路由抖动 / 劫持
+    level: D
+    conclusion: 路由前缀撤销数增长且路由快照发生变化
+    expression:
+      all:
+        - field: o.bgp.withdrawn
+          agg: delta
+          op: ">"
+          value: 0
+        - field: x.route.changed
+          op: "=="
+          value: true
+
+  - id: N13
+    name: MTU 黑洞 / 分片问题
+    level: D
+    conclusion: 小报文可达而大报文不可达（换 MTU 复测一致）
+    expression:
+      all:
+        - field: p.http.small_body_ok
+          op: "=="
+          value: true
+        - field: p.http.large_body_ok
+          op: "=="
+          value: false
+
+  - id: N14
+    name: NAT 端口耗尽
+    level: D
+    conclusion: conntrack 使用率触顶或端口分配失败
+    expression:
+      any:
+        - field: m.nat.conntrack_used_ratio
+          op: ">="
+          value: 0.95
+        - field: m.nat.alloc_fail
+          agg: rate
+          op: ">"
+          value: 0
+
+  - id: N15
+    name: 半连接队列溢出
+    level: D
+    conclusion: 监听队列溢出计数增长
+    expression:
+      field: m.tcp.listen_overflow
+      agg: delta
+      op: ">"
+      value: 0
+
+  - id: N16
+    name: TIME_WAIT 堆积
+    level: D
+    conclusion: TIME_WAIT 数超阈值且临时端口接近耗尽
+    expression:
+      all:
+        - field: m.tcp.timewait_count
+          op: ">"
+          value: 20000
+        - field: m.port.ephemeral_used_ratio
+          op: ">="
+          value: 0.9
+
+  - id: N18
+    name: ACL 规则错误
+    level: D
+    conclusion: ACL 规则发生变化，且定向探测从特定网段超时
+    expression:
+      all:
+        - field: x.acl.changed
+          op: "=="
+          value: true
+        - field: p.tcp.error
+          op: regex
+          value: "timed out|Timeout|No route"
+
+  - id: N19
+    name: 负载均衡健康检查失败
+    level: D
+    conclusion: LB 判定后端不健康，但后端直连探测正常（误摘除）
+    expression:
+      all:
+        - field: x.lb.backend_healthy
+          op: "=="
+          value: false
+        - field: p.http.status
+          op: ">="
+          value: 200
+        - field: p.http.status
+          op: "<"
+          value: 300
+
+  - id: N20
+    name: 跨可用区 / 跨地域延迟
+    level: I
+    conclusion: 跨区调用 P95 时延超过同区基线 2 倍
+    expression:
+      field: m.net.cross_zone_rtt_ratio
+      agg: max
+      op: ">"
+      value: 2
+
+  - id: N21
+    name: 专线 / VPN 中断
+    level: D
+    conclusion: 隧道状态为 down 且跨网段探测超时
+    expression:
+      all:
+        - field: x.tunnel.state
+          op: "=="
+          value: down
+        - field: p.tcp.error
+          op: regex
+          value: "timed out|Timeout|No route"
+
+  - id: N22
+    name: TCP 重传率高
+    level: I
+    conclusion: TCP 重传率超过 1% 并持续
+    expression:
+      field: m.tcp.retrans_ratio
+      agg: consecutive
+      n: 3
+      op: ">"
+      value: 0.01
+
+  - id: N24
+    name: 证书链不完整
+    level: D
+    conclusion: 证书链校验失败，且仅部分客户端握手失败
+    expression:
+      all:
+        - field: p.tls.chain_ok
+          op: "=="
+          value: false
+        - field: p.tls.partial_clients_failed
+          op: "=="
+          value: true

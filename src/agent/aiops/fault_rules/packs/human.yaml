@@ -1,0 +1,73 @@
+version: 1
+section: human
+rules:
+  - id: HUM01
+    name: 误操作（审计可定位）
+    level: M
+    conclusion: 审计记录落在故障窗口内，且操作对象与故障对象一致
+    expression:
+      all:
+        - field: x.audit.recent_operation
+          op: "=="
+          value: true
+        - field: x.audit.target_matches_fault
+          op: "=="
+          value: true
+
+  - id: HUM02
+    name: 权限过大 / 越权操作
+    level: M
+    conclusion: 操作超出该角色常规权限范围
+    expression:
+      field: x.iam.operation_beyond_role
+      op: "=="
+      value: true
+
+  - id: HUM03
+    name: 高峰时段变更
+    level: I
+    conclusion: 变更发生在业务高峰时段
+    expression:
+      all:
+        - field: c.change.recent
+          op: "=="
+          value: true
+        - field: m.traffic.peak
+          op: "=="
+          value: true
+
+  - id: HUM04
+    name: 关键服务文档缺失
+    level: M
+    conclusion: 关键服务缺少运行手册或拓扑文档
+    expression:
+      field: x.doc.coverage
+      op: "<"
+      value: 0.8
+
+  - id: HUM05
+    name: 告警响应超时
+    level: I
+    conclusion: 告警到确认的耗时超过阈值
+    expression:
+      field: x.alert.to_ack_sec
+      op: ">"
+      value: 900
+
+  - id: HUM06
+    name: 无演练记录
+    level: M
+    conclusion: 关键故障场景缺少演练记录
+    expression:
+      field: x.drill.covered
+      op: "=="
+      value: false
+
+  - id: HUM07
+    name: 容量评估偏差
+    level: M
+    conclusion: 容量评估与实际水位偏差超过阈值
+    expression:
+      field: x.capacity.assess_error_ratio
+      op: ">"
+      value: 0.3

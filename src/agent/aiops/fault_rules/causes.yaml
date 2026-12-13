@@ -1,0 +1,165 @@
+version: 1
+# 规则原因合同：把"已经定位到的故障类型"升级为"可确认的直接原因"。
+#
+# 确认条件（缺一不可）：
+#   1) 对应规则命中且为 D 级（直接事实）；
+#   2) 命中引用的证据编号能在本轮落盘证据里找到；
+#   3) 至少一条证据原文能逐字定位到 witness_tokens 里的某个词。
+# 引用的是证据原文（日志行或采集快照摘要），不是规则自己的结论。
+causes:
+  # —— 日志直接事实 ——
+  - code: out_of_memory_killed
+    fault_type: O02
+    subject: 目标主机
+    witness_tokens: ["OutOfMemoryError", "oom-kill", "Killed process", "Out of memory"]
+    action: 保留现场日志与 dmesg；核对进程内存上限与 peak，按实测峰值上调限制后重启，并观察是否复发。
+    conclusion: 目标主机内存不足：进程被 OOM Killer 终止或抛出内存溢出错误（有日志原文与规则命中双重依据）。
+
+  - code: disk_space_exhausted
+    fault_type: O03
+    subject: 目标主机
+    witness_tokens: ["No space left on device", "ENOSPC", "quota exceeded"]
+    action: 清理或扩容对应分区，先确认日志/临时文件是否异常增长，再恢复写入并复测。
+    conclusion: 目标主机磁盘空间耗尽：写入被拒绝（日志记录了 No space left on device）。
+
+  - code: file_descriptor_exhausted
+    fault_type: O06
+    subject: 目标主机
+    witness_tokens: ["too many open files", "EMFILE", "ENFILE"]
+    action: 核对进程句柄上限与连接泄漏，修正后重启；保留 ulimit 配置副本以便回退。
+    conclusion: 目标主机文件句柄耗尽：进程无法再打开新文件或连接（日志记录了 too many open files）。
+
+  - code: unhandled_exception
+    fault_type: A02
+    subject: 目标服务
+    witness_tokens: ["NullPointerException", "Traceback (most recent call last)", "Unhandled exception", "panic:"]
+    action: 按日志堆栈定位抛错代码路径，修复后灰度发布并复测同一接口。
+    conclusion: 目标服务出现未捕获异常导致请求失败（日志含异常堆栈原文）。
+
+  - code: deadlock_detected
+    fault_type: A05
+    subject: 目标服务
+    witness_tokens: ["Deadlock", "deadlock detected", "Java-level deadlock", "Blocked by"]
+    action: 导出线程转储确认等待环，修正加锁顺序或超时设置，重启后复测。
+    conclusion: 目标服务出现死锁：线程相互等待、无法推进（日志含死锁原文）。
+
+  - code: serialization_error
+    fault_type: A13
+    subject: 目标服务
+    witness_tokens: ["JsonParseException", "SerializationException", "JSONDecodeError", "Unmarshal", "Deserialize"]
+    action: 对比请求/响应报文与契约版本，修正序列化配置或字段定义后复测。
+    conclusion: 目标服务报文序列化/反序列化失败（日志含解析异常原文）。
+
+  - code: class_loading_conflict
+    fault_type: A26
+    subject: 目标服务
+    witness_tokens: ["NoSuchMethodError", "ClassNotFoundException", "NoClassDefFoundError", "LinkageError"]
+    action: 核对依赖树与运行包版本，排除冲突 jar 后重新构建发布。
+    conclusion: 目标服务存在类加载冲突或依赖缺失（日志含类加载错误原文）。
+
+  - code: connection_reset_observed
+    fault_type: N09
+    subject: 目标服务
+    witness_tokens: ["connection reset by peer", "ConnectionResetError", "RST_STREAM"]
+    action: 核对对端服务健康与连接空闲超时设置，必要时缩短客户端复用时间并复测。
+    conclusion: 连接被对端重置：请求在传输中中断（日志记录了 connection reset by peer）。
+
+  - code: dns_resolution_failed
+    fault_type: N10
+    subject: 目标服务
+    witness_tokens: ["NXDOMAIN", "SERVFAIL", "getaddrinfo", "no such host", "name or service not known"]
+    action: 核对 DNS 配置与解析结果，修正记录后复测同一域名。
+    conclusion: 域名解析失败：无法把服务名解析为地址（日志或探测原文含解析错误）。
+
+  - code: db_lock_contention
+    fault_type: M03
+    subject: 目标数据库
+    witness_tokens: ["Deadlock found", "Lock wait timeout", "死锁"]
+    action: 导出锁等待与阻塞源，缩短事务或补充索引，处理阻塞会话后复测。
+    conclusion: 数据库出现锁等待或死锁：事务被阻塞或回滚（日志含锁等待原文）。
+
+  # —— 采集快照直接事实（证据为 runtime_collector 快照摘要）——
+  - code: container_oom_killed
+    fault_type: K04
+    subject: 目标容器
+    witness_tokens: ["oom_killed=true"]
+    action: 保留容器退出记录，核对内存 limit 与实际峰值，上调限制或修复内存泄漏后重建。
+    conclusion: 容器因超过内存 limit 被 OOM 杀死（容器快照记录了 oom_killed=true）。
+
+  - code: container_crash_loop
+    fault_type: K06
+    subject: 目标容器
+    witness_tokens: ["restart_count="]
+    action: 查看最近退出码与启动日志，修正启动参数/依赖后重建，观察重启计数是否停止增长。
+    conclusion: 容器处于反复重启状态（快照记录了重启计数与非正常退出）。
+
+  - code: container_unhealthy
+    fault_type: K07
+    subject: 目标容器
+    witness_tokens: ["health=unhealthy"]
+    action: 检查健康检查命令与端口，修复探针或应用启动问题后复测健康状态。
+    conclusion: 容器健康检查判定为 unhealthy（快照记录了 health=unhealthy）。
+
+  - code: db_read_only
+    fault_type: M08
+    subject: 目标数据库
+    witness_tokens: ["read_only=true"]
+    action: 核对磁盘余量与只读开关来源，恢复可写前先确认复制与备份状态。
+    conclusion: 数据库实例处于只读状态（快照记录了 read_only=true）。
+
+  - code: db_lock_wait_exceeded
+    fault_type: M03
+    subject: 目标数据库
+    witness_tokens: ["lock_wait_sec="]
+    action: 定位长事务与阻塞源，终止或优化后复测。
+    conclusion: 数据库存在超过阈值的事务锁等待（快照记录了 lock_wait_sec）。
+
+  - code: mq_backlog_exceeded
+    fault_type: M24
+    subject: 消息队列
+    witness_tokens: ["consumer_lag="]
+    action: 核对消费者健康与消费速率，恢复消费者或扩容后观察积压是否下降。
+    conclusion: 消息队列积压超过阈值（管理接口快照记录了 consumer_lag）。
+
+  - code: cache_connection_exhausted
+    fault_type: M23
+    subject: 缓存实例
+    witness_tokens: ["conn_used_ratio="]
+    action: 核对客户端连接池与缓存 maxclients，修正释放逻辑后复测连接比。
+    conclusion: 缓存连接数逼近上限（INFO 快照记录了 conn_used_ratio）。
+
+  - code: disk_io_saturated
+    fault_type: O05
+    subject: 目标主机
+    witness_tokens: ["m.disk.io_await"]
+    action: 定位高 IO 进程与设备队列，必要时迁移负载或更换盘型后复测 await。
+    conclusion: 磁盘 IO 饱和：await 与利用率同时超过阈值（指标快照可核对）。
+
+  - code: clock_skew_exceeded
+    fault_type: O10
+    subject: 目标主机
+    witness_tokens: ["m.ntp.offset_ms"]
+    action: 核对 NTP 服务与上游源，恢复同步后复测偏移量。
+    conclusion: 主机时钟偏移超过阈值（指标快照记录了 offset）。
+
+  - code: inode_exhausted
+    fault_type: O04
+    subject: 目标主机
+    witness_tokens: ["m.disk.inode_used_ratio"]
+    action: 定位小文件堆积目录并清理，必要时调整 inode 配额后复测。
+    conclusion: 主机 inode 接近耗尽（指标快照记录了 inode 使用率）。
+
+  # —— 变更 / 发布（证据为变更工具返回原文与启动失败日志）——
+  - code: canary_ratio_mismatch
+    fault_type: CH04
+    subject: 目标服务
+    witness_tokens: ["actual_ratio"]
+    action: 暂停放量，按平台记录把流量比例回退到计划值；核对流量来源（网关/服务网格）与实例权重后重新放量，并复测比例是否回到计划。
+    conclusion: 灰度实际放量比例与计划不符（变更证据记录了 actual_ratio，规则按容差判定超差）。
+
+  - code: release_order_violated
+    fault_type: CH11
+    subject: 发布批次
+    witness_tokens: ["failed to start", "startup failed", "启动失败"]
+    action: 停止本批次后续发布；按依赖顺序重排，先恢复被依赖服务，再重放当前步骤并复测启动与健康检查。
+    conclusion: 发布顺序违反服务依赖，且当前服务启动失败（批次证据与启动日志原文可核对）。

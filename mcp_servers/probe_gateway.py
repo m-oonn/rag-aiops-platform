@@ -196,6 +196,12 @@ async def probe_inventory() -> dict[str, Any]:
 
 
 @mcp.tool()
+async def probe_network_snapshot() -> dict[str, Any]:
+    """Read only network configuration of the registered Windows target; no active probes."""
+    return await _tool("network")
+
+
+@mcp.tool()
 async def probe_resource_snapshot() -> dict[str, Any]:
     """Read CPU, memory, disk and network counters from the target."""
     return await _tool("resources")

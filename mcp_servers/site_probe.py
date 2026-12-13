@@ -74,9 +74,11 @@ def classify_network_error(e: Exception) -> Tuple[str, str, str]:
     """
     if isinstance(e, urlerror.URLError):
         inner = getattr(e, "reason", None)
-        detail = str(inner) if inner else str(e)
     else:
-        detail = str(e)
+        inner = e
+    detail = str(inner) if inner else str(e)
+    if isinstance(inner, socket.gaierror):
+        return "DNS 解析失败", "域名不存在或解析服务不可达", "dns"
     dl = detail.lower()
     if "certificate" in dl or "ssl" in dl:
         return "TLS 证书校验失败", "HTTPS 证书无效或过期", "tls"
@@ -126,7 +128,9 @@ def _read_response_text(response: Any, limit: int) -> Tuple[str, dict]:
     raw = raw[:limit]
     charset = response.headers.get_content_charset() or "utf-8"
     try:
-        return raw.decode(charset, errors="replace"), scope
+        return raw.decode(charset), scope
+    except UnicodeDecodeError:
+        return raw.decode(charset, errors="replace"), {**scope, "body_warning": "正文解码不完整"}
     except LookupError:
         return raw.decode("utf-8", errors="replace"), {**scope, "body_warning": "未知字符集，已按UTF-8读取正文"}
 

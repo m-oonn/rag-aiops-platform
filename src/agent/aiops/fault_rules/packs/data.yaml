@@ -1,0 +1,130 @@
+version: 1
+section: data
+rules:
+  - id: D01
+    name: 多副本 / 主从数据不一致
+    level: D
+    conclusion: 副本哈希不一致且存在复制延迟
+    expression:
+      all:
+        - field: x.replica.hash_mismatch
+          op: "=="
+          value: true
+        - field: x.replica.lag_sec
+          op: ">"
+          value: 0
+
+  - id: D02
+    name: 数据丢失
+    level: D
+    conclusion: 表行数骤减且审计含删除操作
+    expression:
+      all:
+        - field: x.db.rows_delta
+          op: "<"
+          value: -1000
+        - field: x.audit.delete_ops
+          op: ">"
+          value: 0
+
+  - id: D03
+    name: 数据重复
+    level: D
+    conclusion: 业务唯一键出现重复记录
+    expression:
+      field: x.biz.dup_key_count
+      op: ">"
+      value: 0
+
+  - id: D04
+    name: 数据乱序
+    level: D
+    conclusion: 业务序号出现连续性断点
+    expression:
+      field: x.biz.seq_gap
+      op: ">"
+      value: 0
+
+  - id: D05
+    name: 数据倾斜
+    level: I
+    conclusion: 分片数据量最大与最小比值超过阈值
+    expression:
+      field: x.db.partition_skew_ratio
+      op: ">"
+      value: 10
+
+  - id: D06
+    name: 缓存脏读
+    level: D
+    conclusion: 同一键的缓存值与源数据不一致
+    expression:
+      field: x.cache.db_mismatch_count
+      op: ">"
+      value: 0
+
+  - id: D07
+    name: 数据损坏
+    level: D
+    conclusion: 数据校验和与登记值不一致
+    expression:
+      field: x.checksum.mismatch
+      op: ">"
+      value: 0
+
+  - id: D08
+    name: 事务悬挂
+    level: D
+    conclusion: 存在长时间停在 prepared 状态的事务
+    expression:
+      all:
+        - field: x.db.prepared_txn_count
+          op: ">"
+          value: 0
+        - field: x.db.prepared_age_min
+          op: ">"
+          value: 30
+
+  - id: D09
+    name: 分布式事务失败
+    level: D
+    conclusion: 分支事务部分提交、部分回滚
+    expression:
+      field: x.dtx.partial_commit
+      op: "=="
+      value: true
+
+  - id: D10
+    name: 数据迁移错误
+    level: D
+    conclusion: 迁移前后行数或哈希不一致
+    expression:
+      any:
+        - field: x.migrate.rows_mismatch
+          op: "=="
+          value: true
+        - field: x.migrate.hash_mismatch
+          op: "=="
+          value: true
+
+  - id: D11
+    name: Schema 变更不兼容
+    level: D
+    conclusion: Schema 版本与期望不符且读写报错
+    expression:
+      all:
+        - field: x.schema.version_match
+          op: "=="
+          value: false
+        - field: l.evidence.text
+          op: regex
+          value: "Unknown column|schema mismatch|column.*not found|incompatible"
+
+  - id: D12
+    name: 数据回填错误
+    level: D
+    conclusion: 回填抽样比对不一致率超过阈值
+    expression:
+      field: x.backfill.sample_mismatch_ratio
+      op: ">"
+      value: 0.01

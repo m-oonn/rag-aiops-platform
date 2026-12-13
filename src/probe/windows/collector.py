@@ -119,6 +119,36 @@ class WindowsCollector:
                 for name, cfg in self.config.dependencies.items()},
         })
 
+    def network(self) -> dict[str, Any]:
+        # Fixed command; no path, host, or script text comes from requests.
+        command = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$rows = @(Get-NetIPConfiguration | ForEach-Object {
+    [pscustomobject]@{
+        adapter = $_.InterfaceAlias
+        addresses = @((@($_.IPv4Address) + @($_.IPv6Address)) | ForEach-Object { $_.IPAddress } | Where-Object { $_ })
+        gateways = @((@($_.IPv4DefaultGateway) + @($_.IPv6DefaultGateway)) | ForEach-Object { $_.NextHop } | Where-Object { $_ })
+        dns_servers = @($_.DNSServer | ForEach-Object { $_.ServerAddresses } | Where-Object { $_ })
+    }
+})
+$proxy = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue
+[pscustomobject]@{
+    interfaces = $rows
+    proxy_enabled = $(if ($null -ne $proxy.ProxyEnable) { [bool]$proxy.ProxyEnable } else { $null })
+} | ConvertTo-Json -Depth 5 -Compress
+"""
+        try:
+            output = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', command],
+                                    capture_output=True, encoding='utf-8', errors='strict', timeout=8,
+                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0), check=True)
+            payload = json.loads(output.stdout)
+            if not isinstance(payload, dict) or not isinstance(payload.get('interfaces'), list):
+                raise ValueError('unexpected network snapshot')
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return self._evidence('network', {'error': 'network_configuration_unavailable'})
+        return self._evidence('network', {'hostname': socket.gethostname(), **payload})
+
     def resources(self) -> dict[str, Any]:
         vm = psutil.virtual_memory()
         disks = []
@@ -519,6 +549,10 @@ class WindowsCollector:
                 raise ProbeConfigError('configuration accepts only a configured service name')
             return self.configuration(params['service'])
         if operation == "inventory": return self.inventory()
+        if operation == "network":
+            if params:
+                raise ProbeConfigError('network accepts no parameters')
+            return self.network()
         if operation == "resources": return self.resources()
         if operation == "services": return self.services(str(params.get("service")))
         if operation == "processes": return self.processes(params.get("service"), sort_by=params.get('sort_by', 'memory'))

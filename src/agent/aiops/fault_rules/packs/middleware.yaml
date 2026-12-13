@@ -1,0 +1,490 @@
+version: 1
+section: middleware
+rules:
+  - id: M01
+    name: 连接池耗尽
+    level: D
+    conclusion: 连接池使用率触顶，或日志报取不到池化连接
+    expression:
+      any:
+        - field: m.db.pool_used_ratio
+          op: ">="
+          value: "${TH.pool_used}"
+        - field: l.evidence.text
+          op: regex
+          value: "Could not get a resource from the pool|Connection pool exhausted|等待获取连接超时"
+
+  - id: M02
+    name: 慢查询
+    level: I
+    conclusion: 查询窗口平均耗时超过 1 秒（P95 需外部 APM 分位）
+    expression:
+      any:
+        - field: m.db.query_p95_ms
+          agg: max
+          op: ">"
+          value: 1000
+        - field: x.db.query_avg_ms
+          op: ">"
+          value: 1000
+
+  - id: M03
+    name: 锁等待 / 死锁
+    level: D
+    conclusion: 锁等待超过 5 秒，或日志出现死锁
+    expression:
+      any:
+        - field: x.db.lock_wait_sec
+          op: ">"
+          value: "${TH.lock_wait}"
+        - field: l.evidence.text
+          op: regex
+          value: "Deadlock found|Lock wait timeout|死锁"
+
+  - id: M05
+    name: 主从延迟
+    level: D
+    conclusion: 复制延迟超过 10 秒
+    expression:
+      field: x.db.repl_lag_sec
+      op: ">"
+      value: 10
+
+  - id: M15
+    name: 参数配置错误
+    level: D
+    conclusion: 运行态参数与期望不一致，且报错指向该参数
+    expression:
+      all:
+        - field: h.config.mismatch
+          op: "=="
+          value: true
+        - field: l.evidence.text
+          op: regex
+          value: "invalid|out of range|unknown variable|参数.*非法"
+
+  - id: M24
+    name: 消息堆积 / lag
+    level: D
+    conclusion: 队列积压超过 1000 条且在持续增长，或积压超过 5000 条
+    expression:
+      any:
+        - all:
+            - field: x.mq.consumer_lag
+              op: ">"
+              value: "${TH.mq_lag}"
+            - field: x.mq.lag_growth_rate
+              op: ">"
+              value: 0
+        - field: x.mq.consumer_lag
+          op: ">"
+          value: "${TH.mq_lag_static}"
+
+  - id: M29
+    name: Broker 宕机
+    level: D
+    conclusion: 消息中间件实例不可达（需 Broker 自身状态，不能由任意依赖失败推断）
+    expression:
+      any:
+        - field: x.mq.broker_up
+          op: "=="
+          value: false
+        - field: l.evidence.text
+          op: regex
+          value: "kafka.*(down|unavailable|refused)|rabbitmq.*(down|refused)|Broker .*(not available|down)"
+
+  - id: M33
+    name: 索引不可用 / 分片未分配
+    level: D
+    conclusion: 搜索集群状态为 red，或主分片未分配（副本未分配属单节点常态，不算故障）
+    expression:
+      any:
+        - field: m.search.cluster_state
+          op: "=="
+          value: red
+        - field: m.search.unassigned_primary
+          op: ">"
+          value: 0
+
+  - id: M36
+    name: 配置中心不可用
+    level: D
+    conclusion: 配置中心健康检查失败，且日志报配置拉取失败
+    expression:
+      all:
+        - field: x.config_center.healthy
+          op: "=="
+          value: false
+        - field: l.evidence.text
+          op: regex
+          value: "config fetch failed|拉取配置失败|ConfigService.*error"
+
+  - id: M04
+    name: 长事务
+    level: I
+    conclusion: 事务时长超阈且 undo 持续增长，或 undo 历史链过长
+    expression:
+      any:
+        - all:
+            - field: x.db.long_txn_sec
+              op: ">"
+              value: 60
+            - field: x.db.undo_bytes
+              agg: rate
+              op: ">"
+              value: 0
+        - all:
+            - field: x.db.long_txn_sec
+              op: ">"
+              value: 60
+            - field: x.db.history_list_len
+              op: ">"
+              value: 10000
+
+  - id: M06
+    name: 主从切换失败 / 脑裂
+    level: D
+    conclusion: 出现多个主库角色，或复制关系断裂
+    expression:
+      any:
+        - field: x.db.master_count
+          op: ">"
+          value: 1
+        - field: x.db.repl_broken
+          op: "=="
+          value: true
+
+  - id: M07
+    name: 连接数打满
+    level: D
+    conclusion: 数据库连接数触及 max_connections
+    expression:
+      field: x.db.conn_used_ratio
+      op: ">="
+      value: "${TH.pool_used}"
+
+  - id: M08
+    name: 磁盘满转只读
+    level: D
+    conclusion: 数据库实例处于只读状态，或磁盘接近写满并报只读错误
+    expression:
+      any:
+        - field: x.db.read_only
+          op: "=="
+          value: true
+        - all:
+            - field: x.db.fs_used_ratio
+              op: ">="
+              value: 0.98
+            - field: l.evidence.text
+              op: regex
+              value: "read-only|read only|ER_OPTION_PREVENTS_STATEMENT"
+
+  - id: M09
+    name: 索引失效 / 执行计划突变
+    level: D
+    conclusion: 同一语句耗时较自身历史均值突增 3 倍，且该窗口出现无索引扫描
+    expression:
+      all:
+        - field: x.db.plan_changed
+          op: "=="
+          value: true
+        - field: x.db.same_digest_slowup_ratio
+          op: ">"
+          value: 3
+
+  - id: M10
+    name: 元数据锁 / 表锁
+    level: D
+    conclusion: 存在元数据锁等待与阻塞源
+    expression:
+      all:
+        - field: x.db.mdl_wait
+          op: ">"
+          value: 0
+        - field: x.db.blocking_pid
+          op: exists
+
+  - id: M11
+    name: 复制中断
+    level: D
+    conclusion: 复制 IO 或 SQL 线程停止
+    expression:
+      any:
+        - field: x.db.repl_io_stopped
+          op: "=="
+          value: true
+        - field: x.db.repl_sql_stopped
+          op: "=="
+          value: true
+
+  - id: M12
+    name: 备份失败
+    level: D
+    conclusion: 备份任务状态为失败
+    expression:
+      field: x.backup.status
+      op: "=="
+      value: failed
+
+  - id: M13
+    name: 数据误删
+    level: D
+    conclusion: 表行数骤减且审计记录含删除/清空操作
+    expression:
+      all:
+        - field: x.db.rows_delta
+          op: "<"
+          value: -1000
+        - field: x.audit.delete_ops
+          op: ">"
+          value: 0
+
+  - id: M14
+    name: 版本升级不兼容
+    level: I
+    conclusion: 版本升级窗口内出现不兼容 SQL 错误
+    expression:
+      all:
+        - field: c.deploy.db_version_changed
+          op: "=="
+          value: true
+        - field: l.evidence.text
+          op: regex
+          value: "incompatible|Unknown column|SQLException|syntax error"
+
+  - id: M16
+    name: 缓存穿透
+    level: I
+    conclusion: 命中率下降、DB QPS 突增且大量查询不存在键
+    expression:
+      all:
+        - field: x.cache.hit_ratio
+          op: "<"
+          value: 0.5
+        - field: x.db.qps_spike_ratio
+          op: ">"
+          value: 2
+
+  - id: M17
+    name: 缓存击穿
+    level: I
+    conclusion: 热点键过期瞬间 DB QPS 突增
+    expression:
+      all:
+        - field: x.cache.hotkey_expired
+          op: "=="
+          value: true
+        - field: x.db.qps_spike_ratio
+          op: ">"
+          value: 2
+
+  - id: M18
+    name: 缓存雪崩
+    level: I
+    conclusion: 大批键同时过期，淘汰率与 DB QPS 同步突增
+    expression:
+      all:
+        - field: x.cache.evicted_delta
+          op: ">"
+          value: 1000
+        - field: x.db.qps_spike_ratio
+          op: ">"
+          value: 2
+
+  - id: M19
+    name: 热 key / 大 key
+    level: I
+    conclusion: 单键 QPS 超阈或值体积超过 10MB
+    expression:
+      any:
+        - field: x.cache.single_key_qps
+          op: ">"
+          value: 5000
+        - field: x.cache.value_bytes
+          op: ">"
+          value: 10485760
+
+  - id: M20
+    name: 内存淘汰
+    level: D
+    conclusion: 淘汰计数增长且命中率下降
+    expression:
+      all:
+        - field: x.cache.evicted_delta
+          op: ">"
+          value: 0
+        - field: x.cache.hit_drop
+          op: ">"
+          value: 0.1
+
+  - id: M21
+    name: 缓存主从同步延迟
+    level: D
+    conclusion: 缓存复制延迟超过 10 秒
+    expression:
+      field: x.cache.repl_lag_sec
+      agg: max
+      op: ">"
+      value: 10
+
+  - id: M22
+    name: 集群槽位迁移失败
+    level: D
+    conclusion: 槽位迁移中且应用出现 MOVED/ASK 错误
+    expression:
+      all:
+        - field: x.cache.migrating
+          op: "=="
+          value: true
+        - field: l.evidence.text
+          op: regex
+          value: "MOVED|ASK|CLUSTERDOWN"
+
+  - id: M23
+    name: 缓存连接数打满
+    level: D
+    conclusion: 缓存连接数触顶
+    expression:
+      field: x.cache.conn_used_ratio
+      op: ">="
+      value: 0.95
+
+  - id: M25
+    name: 消费失败 / 死信
+    level: D
+    conclusion: 死信队列计数增长
+    expression:
+      any:
+        - field: x.mq.dlq_depth
+          op: ">"
+          value: 0
+        - field: x.mq.dlq_delta
+          agg: delta
+          op: ">"
+          value: 0
+
+  - id: M26
+    name: 消息重复
+    level: D
+    conclusion: 消费计数超过生产计数（重复消费）
+    expression:
+      field: x.mq.consume_minus_produce
+      op: ">"
+      value: 0
+
+  - id: M27
+    name: 消息丢失
+    level: I
+    conclusion: 生产计数持续高于消费计数
+    expression:
+      field: x.mq.produce_minus_consume
+      agg: last
+      op: ">"
+      value: 100
+
+  - id: M28
+    name: 消息乱序
+    level: D
+    conclusion: 分区内 offset 顺序与业务序号反转
+    expression:
+      field: x.mq.order_violation
+      op: ">"
+      value: 0
+
+  - id: M30
+    name: 分区 Leader 切换
+    level: I
+    conclusion: 分区 leader 变更次数增长
+    expression:
+      field: m.mq.leader_changes
+      agg: delta
+      op: ">"
+      value: 0
+
+  - id: M31
+    name: Broker 磁盘满拒绝写入
+    level: D
+    conclusion: Broker 磁盘接近写满且生产者报磁盘满
+    expression:
+      all:
+        - any:
+            - field: x.mq.disk_used_ratio
+              op: ">="
+              value: 0.95
+            - field: x.mq.disk_alarm
+              op: "=="
+              value: true
+        - field: l.evidence.text
+          op: regex
+          value: "disk full|no space|NOT_ENOUGH_REPLICAS"
+
+  - id: M32
+    name: 消费组 rebalance 风暴
+    level: I
+    conclusion: 5 分钟内 rebalance 次数超阈值
+    expression:
+      field: x.mq.rebalance_delta_5m
+      op: ">"
+      value: 3
+
+  - id: M34
+    name: 搜索集群脑裂
+    level: D
+    conclusion: 搜索集群出现多个 master
+    expression:
+      field: x.search.master_count
+      op: ">"
+      value: 1
+
+  - id: M35
+    name: 搜索慢查询
+    level: I
+    conclusion: 搜索查询窗口平均耗时超过 1 秒（P95 需外部 APM 分位）
+    expression:
+      any:
+        - field: x.search.query_p95_ms
+          op: ">"
+          value: 1000
+        - field: x.search.query_avg_ms
+          op: ">"
+          value: 1000
+
+  - id: M37
+    name: 注册中心不可用
+    level: D
+    conclusion: 注册中心健康检查失败，或实例列表为空
+    expression:
+      any:
+        - field: x.registry.healthy
+          op: "=="
+          value: false
+        - field: x.registry.instance_count
+          op: "=="
+          value: 0
+
+  - id: M38
+    name: 网关限流 / 熔断错误
+    level: D
+    conclusion: 正常流量被限流，或熔断器误开
+    expression:
+      any:
+        - field: x.gw.legit_rate_limited
+          op: ">"
+          value: 0
+        - field: x.gw.circuit_misfire
+          op: "=="
+          value: true
+
+  - id: M39
+    name: 分布式锁失效
+    level: D
+    conclusion: 获取锁失败且出现并发写冲突
+    expression:
+      all:
+        - field: x.lock.acquire_fail
+          op: ">"
+          value: 0
+        - field: x.biz.dup_key_count
+          op: ">"
+          value: 0

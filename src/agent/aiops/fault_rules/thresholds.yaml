@@ -1,0 +1,58 @@
+version: 1
+# 阈值配置：规则里的 ${TH.xxx} 占位符在这里解析。
+#
+# 重要说明：当前数值是"工程初值 + 本轮注入实测参考点"，**不是**基于标注故障集的
+# 统计标定。reference 字段如实记录观测来源，便于后续替换为标定结果。
+thresholds:
+  cpu_sat:
+    value: 85
+    unit: "%"
+    reference: 工程初值；未见需调整的实测
+  mem_avail:
+    value: 0.05
+    unit: "ratio"
+    reference: 工程初值
+  disk_full:
+    value: 0.98
+    unit: "ratio"
+    reference: 工程初值
+  inode_full:
+    value: 0.98
+    unit: "ratio"
+    reference: 工程初值
+  fd_used:
+    value: 0.95
+    unit: "ratio"
+    reference: 工程初值
+  io_await:
+    value: 50
+    unit: "ms"
+    reference: 工程初值；本机动态库 await 长期 <1ms，未触发
+  lock_wait:
+    value: 5
+    unit: "s"
+    reference: 注入实测：行锁等待 7s 命中，未注入时 0s
+  pool_used:
+    value: 0.95
+    unit: "ratio"
+    reference: 注入实测：MySQL max_connections=20，19 连接时 0.95 命中
+  clock_skew:
+    value: 1000
+    unit: "ms"
+    reference: 工程初值；本机 timex 偏移 0ms
+  mq_lag:
+    value: 1000
+    unit: "条"
+    reference: 注入实测：积压 1200 条未达静态阈值、5200 条命中
+  mq_lag_static:
+    value: 5000
+    unit: "条"
+    reference: 注入实测：5200 条静态积压命中
+  canary_ratio_tolerance:
+    value: 0.1
+    unit: "ratio"
+    reference: 工程初值；灰度计划与实际比例的允许偏差，未做统计标定
+  canary_settle_minutes:
+    value: 10
+    unit: "min"
+    reference: 工程初值；变更后至少观察该时长才采信实测比例，避免刚发布就误判

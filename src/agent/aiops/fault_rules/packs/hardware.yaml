@@ -1,0 +1,131 @@
+version: 1
+section: hardware
+rules:
+  - id: H01
+    name: 服务器宕机 / 断电
+    level: D
+    conclusion: BMC 电源状态异常或带外不可达，且节点指标中断
+    expression:
+      any:
+        - field: o.ipmi.power_state
+          op: not_in
+          value: [on]
+        - all:
+            - field: o.bmc.reachable
+              op: "=="
+              value: false
+            - field: m.node.up
+              op: "=="
+              value: 0
+
+  - id: H02
+    name: 硬盘坏道 / 坏盘 / RAID 降级
+    level: D
+    conclusion: SMART 或阵列状态降级，且出现磁盘读错误
+    expression:
+      any:
+        - field: o.smart.health
+          op: in
+          value: [failed, warning]
+        - field: o.raid.state
+          op: in
+          value: [degraded, failed]
+        - field: m.disk.read_err
+          agg: rate
+          op: ">"
+          value: 0
+
+  - id: H03
+    name: 内存条故障
+    level: D
+    conclusion: ECC 不可纠正错误增长，或内核报 machine check
+    expression:
+      any:
+        - field: o.ecc.ue_count
+          agg: delta
+          op: ">"
+          value: 0
+        - field: l.evidence.text
+          op: regex
+          value: "Machine Check|MCE|EDAC.*error"
+
+  - id: H04
+    name: CPU 降频 / 过热保护
+    level: I
+    conclusion: CPU 温度超过 90℃ 且频率降到额定 80% 以下
+    expression:
+      all:
+        - field: o.cpu.temp
+          op: ">="
+          value: 90
+        - field: o.cpu.freq_ratio
+          op: "<"
+          value: 0.8
+
+  - id: H05
+    name: 网卡 / 光模块故障
+    level: D
+    conclusion: 网卡链路 down、CRC 错误增长或光功率越界
+    expression:
+      any:
+        - field: o.nic.link
+          op: "=="
+          value: down
+        - field: o.nic.crc_err
+          agg: rate
+          op: ">"
+          value: 0
+        - field: o.optics.power_ok
+          op: "=="
+          value: false
+
+  - id: H06
+    name: 交换机 / 路由器硬件故障
+    level: D
+    conclusion: 交换机端口 down 且目标探测超时，影响面覆盖目标
+    expression:
+      all:
+        - field: o.switch.port_state
+          op: "=="
+          value: down
+        - field: p.tcp.error
+          op: regex
+          value: "timed out|Timeout|No route"
+
+  - id: H07
+    name: 电源 / 风扇故障
+    level: D
+    conclusion: 电源失效或风扇转速低于阈值
+    expression:
+      any:
+        - field: o.psu.state
+          op: in
+          value: [failed, absent]
+        - field: o.fan.rpm
+          op: "<"
+          value: 1000
+
+  - id: H08
+    name: 机房环境故障
+    level: D
+    conclusion: 机房漏水、温度或湿度越界
+    expression:
+      any:
+        - field: o.env.water
+          op: "=="
+          value: 1
+        - field: o.env.temp
+          op: ">"
+          value: 35
+        - field: o.env.humidity
+          op: ">"
+          value: 80
+
+  - id: H09
+    name: 机架 / 链路单点
+    level: I
+    conclusion: 同一机架内全部设备同时失联
+    expression:
+      field: o.rack.all_down
+      op: "=="
+      value: true

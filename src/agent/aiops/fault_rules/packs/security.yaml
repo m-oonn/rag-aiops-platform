@@ -1,0 +1,169 @@
+version: 1
+section: security
+rules:
+  - id: SEC01
+    name: DDoS / CC 攻击
+    level: I
+    conclusion: QPS 超基线 3 倍且来源 IP 高度集中
+    expression:
+      all:
+        - field: m.qps_spike_ratio
+          agg: max
+          op: ">"
+          value: 3
+        - field: x.waf.src_ip_concentration
+          op: ">"
+          value: 0.5
+
+  - id: SEC02
+    name: 暴力破解 / 账号锁定
+    level: D
+    conclusion: 单源 5 分钟内认证失败次数超阈且涉及多个账号
+    expression:
+      all:
+        - field: x.auth.fail_count_5m
+          op: ">="
+          value: 50
+        - field: x.auth.distinct_user
+          op: ">="
+          value: 10
+
+  - id: SEC03
+    name: 凭据 / 密钥泄露
+    level: M
+    conclusion: 凭据正常但出现新地域或异常时段访问
+    expression:
+      all:
+        - field: x.access.new_geo
+          op: "=="
+          value: true
+        - field: x.access.abnormal_hour
+          op: "=="
+          value: true
+
+  - id: SEC04
+    name: 越权访问
+    level: D
+    conclusion: 出现被拒绝的越权访问且目标非归属资源
+    expression:
+      all:
+        - field: x.authz.denied
+          op: ">"
+          value: 0
+        - field: x.authz.non_owned_resource
+          op: "=="
+          value: true
+
+  - id: SEC05
+    name: SQL 注入 / XSS / SSRF
+    level: D
+    conclusion: 请求载荷命中注入特征并被 WAF 记录
+    expression:
+      all:
+        - field: x.waf.rule_hit
+          op: ">"
+          value: 0
+        - field: x.request.payload_suspicious
+          op: "=="
+          value: true
+
+  - id: SEC06
+    name: WAF 误拦截
+    level: D
+    conclusion: 合法业务请求被 WAF 拦截
+    expression:
+      all:
+        - field: x.waf.blocked
+          op: ">"
+          value: 0
+        - field: x.request.is_legit
+          op: "=="
+          value: true
+
+  - id: SEC07
+    name: 证书吊销
+    level: D
+    conclusion: 证书状态为已吊销（OCSP/CRL 确认）
+    expression:
+      field: x.ocsp.status
+      op: "=="
+      value: revoked
+
+  - id: SEC08
+    name: 供应链攻击 / 依赖投毒
+    level: M
+    conclusion: 依赖清单发生未登记变更且行为异常
+    expression:
+      all:
+        - field: x.dep.manifest_changed
+          op: "=="
+          value: true
+        - field: x.dep.behavior_anomaly
+          op: "=="
+          value: true
+
+  - id: SEC09
+    name: 镜像漏洞
+    level: D
+    conclusion: 运行镜像存在已知高危 CVE
+    expression:
+      field: x.image_scan.critical
+      op: ">"
+      value: 0
+
+  - id: SEC10
+    name: 勒索软件 / 挖矿木马
+    level: M
+    conclusion: CPU 异常且出现未知进程或文件熵异常
+    expression:
+      all:
+        - field: h.process.unknown_count
+          op: ">"
+          value: 0
+        - field: x.file.entropy_anomaly
+          op: "=="
+          value: true
+
+  - id: SEC11
+    name: 配置暴露
+    level: D
+    conclusion: 存储桶公开，或服务可匿名访问
+    expression:
+      any:
+        - field: x.bucket.public
+          op: "=="
+          value: true
+        - field: p.http.anonymous_accessible
+          op: "=="
+          value: true
+
+  - id: SEC12
+    name: 日志泄露敏感信息
+    level: D
+    conclusion: 日志中出现明文凭据或证件号（已脱敏的占位值不算泄露）
+    expression:
+      field: l.evidence.text
+      op: regex
+      value: "AKIA[0-9A-Z]{16}|(password|passwd|pwd)=(\"?)(?!\\[REDACTED\\]|\\*{3}|null|\\$\\{)[^\\s\"',]{6,}|身份证号[:：]\\s*\\d"
+
+  - id: SEC13
+    name: 密钥轮换失败
+    level: D
+    conclusion: 密钥轮换任务失败
+    expression:
+      field: x.kms.rotate_status
+      op: "=="
+      value: failed
+
+  - id: SEC14
+    name: 审计日志缺失
+    level: D
+    conclusion: 审计未开启或覆盖率低于阈值
+    expression:
+      any:
+        - field: x.audit.enabled
+          op: "=="
+          value: false
+        - field: x.audit.coverage
+          op: "<"
+          value: 0.9

@@ -1,0 +1,133 @@
+version: 1
+section: cloud
+rules:
+  - id: C01
+    name: 宿主机故障
+    level: D
+    conclusion: 宿主健康异常，且同宿主全部虚拟机同时失联
+    expression:
+      all:
+        - field: x.hypervisor.state
+          op: not_in
+          value: [healthy, ok]
+        - field: x.hypervisor.vms_all_down
+          op: "=="
+          value: true
+
+  - id: C02
+    name: 虚拟机迁移失败
+    level: D
+    conclusion: 迁移任务失败或长时间卡住
+    expression:
+      any:
+        - field: x.vm.migrate_status
+          op: "=="
+          value: failed
+        - field: x.vm.migrate_stuck_min
+          op: ">"
+          value: 30
+
+  - id: C03
+    name: 云盘挂载 / 卸载失败
+    level: D
+    conclusion: 云盘挂载失败且本机挂载状态异常
+    expression:
+      all:
+        - field: x.volume.attach_ok
+          op: "=="
+          value: false
+        - field: h.mount.state
+          op: not_in
+          value: [mounted]
+
+  - id: C04
+    name: 云资源配额不足
+    level: D
+    conclusion: 配额余量不足且 API 返回配额超限
+    expression:
+      any:
+        - field: x.quota.exceeded
+          op: "=="
+          value: true
+        - all:
+            # 光有 "quota exceeded" 文本不足以归因到云：对象存储/自建系统也会报同一句话
+            - field: x.cloud_api.status
+              op: ">="
+              value: 400
+            - field: l.evidence.text
+              op: regex
+              value: "QuotaExceeded|quota exceeded|limit exceeded"
+
+  - id: C05
+    name: 可用区故障
+    level: D
+    conclusion: 可用区状态中断，且同区节点批量失联
+    expression:
+      all:
+        - field: x.az.status
+          op: "=="
+          value: outage
+        - field: m.node.up
+          op: "=="
+          value: 0
+
+  - id: C06
+    name: 抢占式实例被回收
+    level: D
+    conclusion: 实例收到回收通知并已中断
+    expression:
+      all:
+        - field: x.instance.spot_reclaimed
+          op: "=="
+          value: true
+        - field: m.node.up
+          op: "=="
+          value: 0
+
+  - id: C07
+    name: 云 API 限流
+    level: D
+    conclusion: 云 API 返回 429 或 Throttling
+    expression:
+      any:
+        - field: x.cloud_api.status
+          op: "=="
+          value: 429
+        - field: l.evidence.text
+          op: regex
+          value: "Throttling|RequestLimitExceeded|TooManyRequests"
+
+  - id: C08
+    name: IAM 权限变更
+    level: D
+    conclusion: 6 小时内权限变更，且调用集中返回 403
+    expression:
+      all:
+        - field: x.iam.policy_changed
+          op: "=="
+          value: true
+        - field: x.cloud_api.forbidden_count
+          op: ">="
+          value: 2
+
+  - id: C09
+    name: KMS / 密钥服务不可用
+    level: D
+    conclusion: KMS 调用失败且应用出现加解密错误
+    expression:
+      all:
+        - field: x.kms.call_ok
+          op: "=="
+          value: false
+        - field: l.evidence.text
+          op: regex
+          value: "KMS|kms.*error|decrypt.*failed|AccessDenied.*kms"
+
+  - id: C10
+    name: 云厂商区域故障
+    level: D
+    conclusion: 区域状态为中断
+    expression:
+      field: x.region.status
+      op: "=="
+      value: outage

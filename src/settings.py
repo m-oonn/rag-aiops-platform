@@ -229,7 +229,10 @@ class Settings(BaseSettings):
     MCP_MONITOR_URL: str = "http://127.0.0.1:8104/mcp"  # 指标服务: query_cpu_metrics / query_memory_metrics
     MCP_CLS_URL: str = "http://127.0.0.1:8103/mcp"      # 日志服务: search_topic_by_service_name / search_log
     MCP_RAG_URL: str = "http://127.0.0.1:8105/mcp"  # 知识库检索: search_knowledge_base / list_knowledge_bases
-    MCP_CHANGE_URL: str = "http://127.0.0.1:8106/mcp"  # 变更/发布事件: search_changes / get_change_detail
+    MCP_CHANGE_URL: str = "http://127.0.0.1:8106/mcp"  # 变更/发布事件: search_changes / search_batch_changes / get_change_detail
+    # 容器运行时证据(只读): docker_containers / docker_container_logs / docker_events。
+    # 留空 = 不注册该 MCP 服务;本机容器采集由 CONTAINER_EVIDENCE_ENABLED 单独控制。
+    MCP_DOCKER_URL: str = ""
     # 受限现场诊断 MCP。服务必须部署在目标诊断环境内，并由容器/账户提供真实隔离。
     MCP_DIAGNOSTIC_URL: str = "http://127.0.0.1:8107/mcp"
     DIAGNOSTIC_ENABLED: bool = False
@@ -249,6 +252,7 @@ class Settings(BaseSettings):
     PROBE_TLS_VERIFY: bool = True
     MCP_PROBE_URL: str = "http://127.0.0.1:18767/mcp"
     PROBE_EVIDENCE_DIR: str = "data/aiops-evidence"
+    PROBE_NETWORK_BASELINE_DEPENDENCY: str = ""
 
     # —— Monitor MCP 生产化后端(Mock→Prometheus 双轨,见 docs/MCP生产化改造方案.md)——
     # MONITOR_BACKEND: "mock"(默认,演示剧本) 或 "prometheus"(真实监控查询)
@@ -280,6 +284,56 @@ class Settings(BaseSettings):
     PROMETHEUS_PASSWORD: str = ""
     PROMETHEUS_BEARER_TOKEN: str = ""  # 设置后优先于 Basic Auth(如前置网关/Thanos 场景)
     PROMETHEUS_VERIFY_SSL: bool = True  # 自签证书的内网环境可置 False
+
+    # —— 故障类型规则引擎的确定性采集（不依赖模型是否调用工具）——
+    # 指标: PROMETHEUS_URL 非空且开关开启时,诊断收尾按白名单表达式补采主机字段。
+    METRICS_EVIDENCE_ENABLED: bool = True
+    # 容器: 打开后用本机 docker CLI 只读采集容器状态(默认关闭,避免在无 Docker 环境多一次调用)。
+    CONTAINER_EVIDENCE_ENABLED: bool = False
+    # Kubernetes: 打开后用 kubectl 只读采集 Pod/事件/节点/Endpoints/PVC/CoreDNS/控制面/HPA。
+    # 只执行 get 与 get --raw /readyz；无 kubectl 或无集群权限时按缺失处理，不伪造字段。
+    K8S_EVIDENCE_ENABLED: bool = False
+    K8S_KUBECTL: str = "kubectl"   # kubectl 可执行文件名或绝对路径
+    K8S_NAMESPACE: str = ""        # 留空 = 全部命名空间；填写则只看该命名空间
+    K8S_TIMEOUT_SECONDS: float = 15.0
+    # 读取 CNI / 服务网格注入器的 Pod 日志（只读 kubectl logs）；默认关闭。
+    K8S_COMPONENT_LOGS_ENABLED: bool = False
+    # etcd 指标端点（如 https://127.0.0.1:2381/metrics）；留空不采集。
+    # 自签证书环境需显式允许跳过校验，生产应改用受信 CA。
+    K8S_ETCD_METRICS_URL: str = ""
+    K8S_ETCD_TOKEN: str = ""
+    K8S_ETCD_VERIFY_TLS: bool = False
+    # 期望镜像摘要：{"镜像仓库前缀": "sha256:..."}；配置后才比对运行镜像摘要。
+    K8S_EXPECTED_IMAGE_DIGESTS: str = "{}"
+    # —— 云 API（只读）——
+    # 默认关闭。开启后按厂商只读接口采集云盘/配额/审计/KMS 事实；无凭据时字段保持 unknown。
+    CLOUD_EVIDENCE_ENABLED: bool = False
+    CLOUD_PROVIDER: str = "aliyun"
+    CLOUD_REGION: str = ""
+    CLOUD_ACCESS_KEY_ID: str = ""
+    CLOUD_ACCESS_KEY_SECRET: str = ""
+    CLOUD_API_TIMEOUT_SECONDS: float = 8.0
+    CLOUD_INSTANCE_IDS: str = ""       # 逗号分隔的 ECS 实例 ID（用于云盘状态）
+    CLOUD_KMS_KEY_IDS: str = ""        # 逗号分隔的 KMS KeyId（只读 DescribeKey 探测）
+    CLOUD_QUOTA_PRODUCT_CODES: str = ""  # 逗号分隔的产品代码，如 ecs,vpc
+    # 中间件: 打开后只读采集 Redis INFO 与 RabbitMQ 管理 API 的队列积压。
+    # 两者都依赖本机可达的实例; 采集失败按缺失处理, 不伪造内部指标。
+    MIDDLEWARE_EVIDENCE_ENABLED: bool = False
+    # RabbitMQ 管理 API(15672); 留空 = 不采集消息队列内部指标。
+    RABBITMQ_MGMT_URL: str = ""
+    # 数据库: 打开后对运行中的 MySQL 容器执行只读状态查询(连接数、锁等待、只读、复制)。
+    DB_EVIDENCE_ENABLED: bool = False
+    # TLS: 只对显式配置的目标做握手与证书校验，避免扫描未授权地址。
+    TLS_EVIDENCE_ENABLED: bool = False
+    TLS_EVIDENCE_TARGETS: str = ""  # 形如 "example.com:443,10.0.0.5:8443"
+    # JVM: 对显式配置（或镜像名含 java/jdk 的）运行中容器抓线程转储，用于死锁/阻塞判定。
+    JVM_EVIDENCE_ENABLED: bool = False
+    JVM_EVIDENCE_TARGETS: str = ""  # 容器名，逗号分隔；留空按镜像名自动发现
+    # 灰度实测流量比例：需要网关/服务网格按版本打标。默认关闭；没有数据源时字段保持
+    # unknown，不允许用计划比例顶替实测值。
+    CANARY_TRAFFIC_ENABLED: bool = False
+    # PromQL 模板，{service} 会被替换为变更记录里的服务名；查询结果应为 0–1 的比例。
+    CANARY_TRAFFIC_METRIC: str = ""
 
     # Continuous service health monitoring is opt-in. Targets are explicit
     # service names resolved through SERVICE_ALIASES; no mock samples are used.
@@ -320,6 +374,45 @@ class Settings(BaseSettings):
     CLS_LOG_LEVEL_FIELD: str = "level"
     CLS_LOG_MESSAGE_FIELD: str = "message"
     CLS_TIMEOUT_SECONDS: float = 5.0
+    # 日志采集中断检测（OB03）：对指定索引统计前后两个窗口的文档数。
+    # 只有"上一窗口有日志、当前窗口为 0"时才产出 ingest_rate=0，避免空闲期误报。
+    LOG_INGEST_ENABLED: bool = False
+    LOG_INGEST_INDEX_PATTERN: str = ""   # 如 *-logs-*；留空不采集
+    LOG_INGEST_TIME_FIELD: str = "@timestamp"
+    LOG_INGEST_WINDOW_MINUTES: int = 5
+    # 告警风暴（OB05）：优先 Alertmanager v2；未配置时回退 Prometheus /api/v1/alerts。
+    ALERT_EVIDENCE_ENABLED: bool = False
+    ALERTMANAGER_URL: str = ""
+    ALERTMANAGER_TOKEN: str = ""
+    ALERT_WINDOW_MINUTES: int = 5
+    # 对象存储（MinIO/S3 兼容）健康核对：只读健康端点，不访问桶数据。
+    OBJECT_STORAGE_HEALTH_ENABLED: bool = False
+    OBJECT_STORAGE_HEALTH_URL: str = ""   # 如 http://127.0.0.1:9000
+    # 探测目标类型登记（JSON：{"host:port": "object_store"}），S01 判 5xx 时用来确认目标性质
+    PROBE_TARGET_KINDS: str = "{}"
+    # 对象存储只读校验（S07）：抽样下载小对象比对 MD5 与 ETag；分片上传的 ETag 跳过
+    OBJECT_STORAGE_CHECKSUM_ENABLED: bool = False
+    OBJECT_STORAGE_CHECKSUM_SAMPLE: int = 3
+    OBJECT_STORAGE_CHECKSUM_MAX_BYTES: int = 8388608
+    # 存储配额（S05）：MinIO 管理接口读桶配额，已用字节用 ListObjects 累加
+    STORAGE_QUOTA_ENABLED: bool = False
+    STORAGE_QUOTA_BUCKETS: str = ""  # 逗号分隔；留空用 MINIO_BUCKET_NAME
+    STORAGE_QUOTA_MAX_OBJECTS: int = 5000
+    # 数据库删除审计（M13）：解析 binlog 里近 N 分钟的删除行数与涉及表数
+    DB_AUDIT_ENABLED: bool = False
+    DB_AUDIT_WINDOW_MINUTES: int = 15
+    # 配置中心健康端点（M36）：Nacos/Apollo/etcd 的 readiness 均可，200 且非 DOWN 视为健康
+    CONFIG_CENTER_HEALTH_URL: str = ""
+    CONFIG_CENTER_TOKEN: str = ""
+    # 注册中心只读核对（M37）：kind=consul|nacos；配置 service 时读实例数
+    REGISTRY_EVIDENCE_ENABLED: bool = False
+    REGISTRY_URL: str = ""
+    REGISTRY_KIND: str = "consul"
+    REGISTRY_SERVICE: str = ""
+    REGISTRY_TOKEN: str = ""
+    REGISTRY_TIMEOUT_SECONDS: float = 5.0
+    # Redis 大 key 采样：单次 docker exec 内 SCAN 后逐个 MEMORY USAGE，0=关闭。
+    REDIS_BIGKEY_SAMPLE: int = 50
     # ES 鉴权 / TLS(留空 = 匿名直连;真实集群通常至少需要其一)
     CLS_ES_USERNAME: str = ""
     CLS_ES_PASSWORD: str = ""
@@ -341,6 +434,12 @@ class Settings(BaseSettings):
     CHANGE_VERSION_FIELD: str = "version"
     CHANGE_DESCRIPTION_FIELD: str = "description"
     CHANGE_STATUS_FIELD: str = "status"
+    # 发布批次 / 灰度字段（阶段 1：透传与解析；比例判定与顺序判定在后续阶段）
+    CHANGE_BATCH_FIELD: str = "release_batch_id"   # 同一批发布的批次号
+    CHANGE_STEP_FIELD: str = "release_step"        # 批次内发布步骤序号，越小越先发
+    CHANGE_DEPENDS_ON_FIELD: str = "depends_on"    # 该服务依赖的服务列表（应先发布）
+    CHANGE_CANARY_FIELD: str = "canary"            # 对象：plan_ratio / actual_ratio / stage
+    CHANGE_STRATEGY_FIELD: str = "rollout_strategy"  # canary / blue-green / full
     CHANGE_TIMEOUT_SECONDS: float = 5.0
 
     # —— 服务名别名表(生产关键: 口头名↔监控前缀↔日志索引前缀,见 docs/MCP生产化改造方案.md §3)——
@@ -368,6 +467,8 @@ class Settings(BaseSettings):
             if self.MCP_PROBE_URL.lower().startswith("https://"):
                 probe["tls_verify"] = self.PROBE_TLS_VERIFY
             servers["probe"] = probe
+        if self.MCP_DOCKER_URL:
+            servers["docker"] = {"transport": "streamable_http", "url": self.MCP_DOCKER_URL}
         return servers
 
     @property

@@ -19,7 +19,10 @@
 独立进程运行: python mcp_servers/monitor_server.py  (默认 127.0.0.1:8104)
 """
 
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import functools
+import inspect
 import json
 import logging
 import os
@@ -40,6 +43,7 @@ from mcp_servers.prometheus_client import (
     _summarize,
     use_prometheus_backend,
 )
+from mcp_servers.scenario_fixture import match_service, metric_result, scenario_active
 from mcp_servers.site_probe import (
     DEFAULT_HEALTH_PATHS,
     deep_check,
@@ -76,6 +80,16 @@ def _get_prom_client() -> PrometheusClient:
 
 def log_tool_call(func):
     """装饰器:统一打印工具被调用时的方法名/参数/成败,方便观察 Agent 调了什么。"""
+    if inspect.iscoroutinefunction(func):
+        @functools.wraps(func)
+        async def async_wrapper(*args, **kwargs):
+            logger.info("调用工具: %s 参数: %s", func.__name__, redact(kwargs))
+            try:
+                return await func(*args, **kwargs)
+            except Exception as exc:
+                logger.error("返回: ERROR - %s", redact(str(exc)))
+                raise
+        return async_wrapper
     @functools.wraps(func)
     def wrapper(*args, **kwargs):
         logger.info("=" * 60)
@@ -131,7 +145,7 @@ def _unavailable_metric(service_name: str, metric_name: str, interval: str,
     return {"service_name": service_name, "metric_name": metric_name,
             "scenario": "unavailable", "interval": interval,
             "data_source": "unavailable", "data_source_note": note,
-            "data_points": [], **_summarize([], threshold)}
+            "data_points": [], **_summarize([], threshold, metric_name)}
 
 
 def _real_metric(service_name: str, metric: str, start: datetime, end: datetime,
@@ -141,7 +155,14 @@ def _real_metric(service_name: str, metric: str, start: datetime, end: datetime,
 
     已移除运行时 Mock 回退: 未启用真实后端或后端不可达时, 一律返回"不可用"声明,
     绝不生成编造指标。
+
+    例外：消融/盲测夹具。仅当服务名与 `ablation_scenario.json` 声明的服务名完全
+    一致时才走夹具分支，避免评测数据污染真实服务。
     """
+    fixture = match_service(service_name)
+    if fixture:
+        return metric_result(fixture, service_name, metric, start, end, interval_min,
+                             metric_name, interval, threshold)
     if settings.MONITOR_BACKEND.strip().lower() != "prometheus":
         return _unavailable_metric(service_name, metric_name, interval,
                                    "MONITOR_BACKEND 未设为 prometheus", threshold)
@@ -202,6 +223,12 @@ def query_memory_metrics(service_name: str, start_time: Optional[str] = None,
 # ── 真实探测工具(实现见 mcp_servers/site_probe.py,这里只做 MCP 协议封装) ──
 
 
+_SCENARIO_PROBE_NOTE = (
+    "[数据来源: 本地消融场景夹具未对端口/HTTP 探测层建模，"
+    "本条结果不参与根因判断]"
+)
+
+
 @mcp.tool()
 @log_tool_call
 def check_website(url: str, timeout_s: float = 10.0, deep: bool = False) -> Dict[str, Any]:
@@ -231,10 +258,21 @@ def check_website(url: str, timeout_s: float = 10.0, deep: bool = False) -> Dict
         server(服务器标识);不可达时含 error_type/error_hint;
         deep=True 时另有 sub_checks(逐资源结果)与 issues(问题清单)。
     """
+    if scenario_active():
+        return {
+            "url": url, "timeout_s": timeout_s, "deep": deep,
+            "reachable": None, "http_status": None,
+            "data_source": "unavailable",
+            "data_source_note": _SCENARIO_PROBE_NOTE,
+            "error_type": "scenario_probe_not_modeled",
+            "error_hint": "消融夹具未对页面层建模",
+            "summary": "消融夹具未对页面层建模，本条不参与根因判断",
+        }
     result = probe_website(url, timeout_s)
     summary = summarize_probe(url, result)
 
     payload: Dict[str, Any] = {"url": url, "timeout_s": timeout_s, "deep": deep,
+                               "data_source": "probe_target",
                                "summary": summary, **result}
 
     if deep and result.get("reachable") and result.get("http_status") == 200 and not result.get("body_error"):
@@ -249,9 +287,15 @@ def check_website(url: str, timeout_s: float = 10.0, deep: bool = False) -> Dict
     return payload
 
 
+_PORT_WORKERS = 4
+_PORT_CONNECT_TIMEOUT = 4.0
+_PORT_BATCH_TIMEOUT = 9.0
+_port_pool = ThreadPoolExecutor(max_workers=_PORT_WORKERS, thread_name_prefix='monitor-tcp')
+
+
 @mcp.tool()
 @log_tool_call
-def check_ports(host: str, ports: str = "80,443,8000,8080,3000,5000") -> Dict[str, Any]:
+async def check_ports(host: str, ports: str = "80,443,8000,8080,3000,5000") -> Dict[str, Any]:
     """探测某台主机上若干端口是否有服务在监听(真实 TCP 连接探测)。
 
     用途: 判断"服务到底起没起"。**同机/同网段**下:
@@ -271,8 +315,35 @@ def check_ports(host: str, ports: str = "80,443,8000,8080,3000,5000") -> Dict[st
     except ValueError as exc:
         return {"host": host, "ports": [], "results": [], "open_ports": [],
                 "data_source": "unavailable", "error": str(exc), "summary": str(exc)}
+    if scenario_active():
+        return {"host": host, "ports": port_list, "results": [], "open_ports": [],
+                "errors": [], "batch_complete": False,
+                "data_source": "unavailable", "data_source_note": _SCENARIO_PROBE_NOTE,
+                "error": "scenario_probe_not_modeled",
+                "summary": "消融夹具未对端口层建模，本条不参与根因判断"}
     # 超时 4s: 部分 Windows 环境对本地关闭端口的"拒绝"回包延迟约 2s, 留足余量避免误判为超时
-    results = [tcp_connect(host, p, 4.0) for p in port_list]
+    loop = asyncio.get_running_loop()
+    pending = iter(port_list)
+    observed = {}
+
+    async def worker():
+        for port in pending:
+            try:
+                observed[port] = await loop.run_in_executor(_port_pool, tcp_connect, host, port, _PORT_CONNECT_TIMEOUT)
+            except Exception:
+                observed[port] = {'port': port, 'open': False, 'status': 'error',
+                                  'latency_ms': None, 'hint': '端口采集失败'}
+
+    try:
+        async with asyncio.timeout(_PORT_BATCH_TIMEOUT):
+            async with asyncio.TaskGroup() as batch:
+                for _ in range(min(_PORT_WORKERS, len(port_list))):
+                    batch.create_task(worker())
+    except TimeoutError:
+        pass
+    # Cancel queued work; a blocking DNS lookup already started in a worker may finish later.
+    results = [observed.get(p, {'port': p, 'open': False, 'status': 'not_completed',
+                                'latency_ms': None, 'hint': '批次截止前未取得测量'}) for p in port_list]
     open_ports = [r["port"] for r in results if r["open"]]
     refused = [r["port"] for r in results if r["status"] == "refused"]
     timeouts = [r["port"] for r in results if r["status"] == "timeout"]
@@ -290,7 +361,8 @@ def check_ports(host: str, ports: str = "80,443,8000,8080,3000,5000") -> Dict[st
         summary += f" {len(errors)}个端口检查未完成，请核对主机名和网络后重试：" + "; ".join(
             f"{r['port']}: {r.get('hint', r['status'])}" for r in errors)
     return {"host": host, "ports": port_list, "results": results,
-            "open_ports": open_ports, "errors": errors, "summary": summary}
+            "open_ports": open_ports, "errors": errors, "data_source": "probe_target",
+            "batch_complete": all(r["status"] != "not_completed" for r in results), "summary": summary}
 
 
 @mcp.tool()
@@ -312,6 +384,12 @@ def check_service_health(base_url: str, health_path: Optional[str] = None,
         checked(逐端点结果)、healthy、health_state(healthy/unhealthy/unknown)、summary。
         HTTP 2xx还需有明确健康声明；HTML兜底页及无健康字段的业务JSON不能证明健康。
     """
+    if scenario_active():
+        return {"base_url": base_url, "checked": [], "healthy": False,
+                "health_state": "unknown", "data_source": "unavailable",
+                "data_source_note": _SCENARIO_PROBE_NOTE,
+                "error": "scenario_probe_not_modeled",
+                "summary": "消融夹具未对健康检查层建模，本条不参与根因判断"}
     base = base_url.rstrip("/")
     paths = [health_path] if health_path else list(DEFAULT_HEALTH_PATHS)
     checked = []
@@ -335,7 +413,7 @@ def check_service_health(base_url: str, health_path: Optional[str] = None,
         summary = (f"健康检查未通过({detail})，请核对失败端点和业务接口后重试。" if unhealthy else
                    f"尚不能确认服务健康({detail})。请核对实际健康路径；HTTP可达或HTML页面不代表服务健康。")
     return {"base_url": base_url, "checked": checked, "healthy": state == "healthy",
-            "health_state": state, "summary": summary}
+            "health_state": state, "data_source": "probe_target", "summary": summary}
 
 
 @mcp.tool()
@@ -361,6 +439,11 @@ def check_api_endpoint(url: str, method: str = "GET", payload: Optional[str] = N
         reachable、http_status、response_ms、body_snippet(响应体摘要)、
         failure_layer; 不可达时含 error_type/error_hint。
     """
+    if scenario_active():
+        return {"url": url, "method": str(method).upper(), "reachable": None,
+                "data_source": "unavailable", "data_source_note": _SCENARIO_PROBE_NOTE,
+                "error": "scenario_probe_not_modeled",
+                "summary": "消融夹具未对业务接口层建模，本条不参与根因判断"}
     try:
         extra = parse_probe_headers(headers)
     except ValueError as exc:
@@ -384,7 +467,57 @@ def check_api_endpoint(url: str, method: str = "GET", payload: Optional[str] = N
         r["summary"] = f"业务接口返回重定向: HTTP {code}，目标 {r.get('redirect_location') or '未提供'}；请核对接口地址及认证后重试。"
     else:
         r["summary"] = f"业务接口返回 HTTP {code}。"
-    return {"url": url, "method": str(method).upper(), **r}
+    return {"url": url, "method": str(method).upper(), "data_source": "probe_target", **r}
+
+
+@mcp.tool()
+@log_tool_call
+def query_metric(metric: str, window_minutes: int = 5, step: int = 15) -> Dict[str, Any]:
+    """按台账字段名查询主机指标（白名单表达式，不接受任意 PromQL）。
+
+    字段名与 docs/fault-taxonomy-fields-20261211.md 一致，例如
+    "m.cpu.util"、"m.mem.avail_ratio"、"m.fd.used_ratio"、"m.load.ratio"、
+    "m.disk.io_await{/}"、"m.disk.fs_used_ratio{/}"、"m.disk.inode_used_ratio{/}"、
+    "m.ntp.offset_ms"、"m.mem.oom_kill_delta"。
+
+    Args:
+        metric: 白名单字段名（必填）
+        window_minutes: 回看窗口分钟数（可选，默认 5）
+        step: 采样步长秒数（可选，默认 15）
+
+    Returns:
+        含 samples(逐点序列)、statistics(last/max/min/mean)、data_source
+        ("prometheus"真实 / "unavailable"不可用) 与 allowed_fields(白名单)。
+    """
+    from src.agent.aiops.collectors.metrics import (
+        HOST_METRIC_QUERIES, LOAD_RATIO_QUERY, query_series,
+    )
+
+    allowed = {**HOST_METRIC_QUERIES, "m.load.ratio": LOAD_RATIO_QUERY}
+    expression = allowed.get(metric)
+    if expression is None:
+        return {"data_source": "unavailable", "metric": metric,
+                "error": f"字段不在白名单: {metric}", "allowed_fields": sorted(allowed)}
+    if not use_prometheus_backend():
+        return {"data_source": "unavailable", "metric": metric,
+                "error": "PROMETHEUS_URL 未配置", "allowed_fields": sorted(allowed)}
+    try:
+        samples = query_series(settings.PROMETHEUS_URL, expression,
+                               window_minutes=max(1, min(int(window_minutes), 180)),
+                               step=max(5, min(int(step), 300)))
+    except Exception as exc:
+        return {"data_source": "unavailable", "metric": metric,
+                "error": f"Prometheus 查询失败: {exc}", "allowed_fields": sorted(allowed)}
+    values = [value for _, value in samples]
+    statistics = {
+        "count": len(values),
+        "last": values[-1] if values else None,
+        "max": max(values) if values else None,
+        "min": min(values) if values else None,
+        "mean": (sum(values) / len(values)) if values else None,
+    }
+    return {"data_source": "prometheus", "metric": metric, "samples": samples,
+            "statistics": statistics, "allowed_fields": sorted(allowed)}
 
 
 if __name__ == "__main__":

@@ -1,0 +1,151 @@
+version: 1
+section: architecture
+rules:
+  - id: AR01
+    name: 单点组件故障
+    level: I
+    conclusion: 单个组件不可用，且所有依赖它的服务同时异常
+    expression:
+      all:
+        - field: m.node.up
+          op: "=="
+          value: 0
+        - field: x.topology.dependents_down
+          op: "=="
+          value: true
+
+  - id: AR02
+    name: 级联故障
+    level: D
+    conclusion: 下游故障时间早于上游错误率上升（因果方向成立）
+    expression:
+      all:
+        - field: x.trace.downstream_failed_first
+          op: "=="
+          value: true
+        - field: m.http.error_rate
+          op: ">"
+          value: 0.05
+
+  - id: AR03
+    name: 故障沿拓扑扩散
+    level: I
+    conclusion: 局部故障后错误率沿拓扑逐级扩散
+    expression:
+      field: x.topology.error_spread
+      op: "=="
+      value: true
+
+  - id: AR04
+    name: 重连 / 抢锁风暴
+    level: I
+    conclusion: 大量实例同时重连或抢锁，峰值远超基线
+    expression:
+      field: m.conn.reconnect_spike_ratio
+      agg: max
+      op: ">"
+      value: 3
+
+  - id: AR05
+    name: 双主 / 多主
+    level: D
+    conclusion: 出现双主或多主角色
+    expression:
+      field: x.db.master_count
+      op: ">"
+      value: 1
+
+  - id: AR06
+    name: 重试放大
+    level: I
+    conclusion: 重试率超过请求率 3 倍并逐级放大
+    expression:
+      field: m.retry.ratio
+      op: ">"
+      value: 3
+
+  - id: AR07
+    name: 超时放大
+    level: I
+    conclusion: 超时率沿调用链逐级放大
+    expression:
+      field: x.trace.timeout_amplification
+      op: "=="
+      value: true
+
+  - id: AR08
+    name: 单实例热点
+    level: I
+    conclusion: 单实例 P99 显著高于其他实例
+    expression:
+      field: m.http.p99_instance_ratio
+      agg: max
+      op: ">"
+      value: 3
+
+  - id: AR09
+    name: 资源超卖
+    level: D
+    conclusion: 已分配量超过容量
+    expression:
+      field: x.alloc.over_capacity
+      op: "=="
+      value: true
+
+  - id: AR10
+    name: 容量水位
+    level: I
+    conclusion: 容量水位超过 85% 且仍在增长
+    expression:
+      all:
+        - field: m.capacity.watermark
+          op: ">="
+          value: 0.85
+        - field: m.capacity.trend
+          agg: rate
+          op: ">"
+          value: 0
+
+  - id: AR11
+    name: 拓扑环
+    level: D
+    conclusion: 依赖拓扑中存在环
+    expression:
+      field: x.topology.has_cycle
+      op: "=="
+      value: true
+
+  - id: AR12
+    name: 分布式锁服务异常
+    level: D
+    conclusion: 锁服务异常且出现并发写冲突
+    expression:
+      all:
+        - field: x.lock.service_healthy
+          op: "=="
+          value: false
+        - field: x.biz.dup_key_count
+          op: ">"
+          value: 0
+
+  - id: AR13
+    name: 副本不一致
+    level: D
+    conclusion: 副本间不一致且延迟落在窗口内
+    expression:
+      all:
+        - field: x.replica.hash_mismatch
+          op: "=="
+          value: true
+        - field: x.replica.lag_sec
+          op: ">"
+          value: 0
+
+  - id: AR14
+    name: 多故障并发
+    level: D
+    conclusion: 至少两个独立维度同时具备直接证据，且不可归因于同一根因
+    expression:
+      field: x.fault.independent_dims
+      op: ">="
+      value: 2

@@ -50,6 +50,40 @@ def test_config_allow_list_and_text_log_tail(tmp_path):
     assert result["truncated"] is True
 
 
+@pytest.mark.parametrize('claim', ['occupancy', 'recovered'])
+def test_installer_log_stages_do_not_prove_occupancy_or_recovery(tmp_path, monkeypatch, claim):
+    import json
+    from src.probe.protocol import evidence
+    from src.settings import settings
+    from src.agent.aiops.strategies import investigation as inv
+    from tests.test_concrete_investigation_checks import state, decision, decide
+
+    cfg, log = _config(tmp_path)
+    monkeypatch.setattr(settings, 'PROBE_TARGET_ID', cfg.target_id)
+    # Same error number, different components and different installation attempts.
+    replace_failure = '10:01 attempt=1 op=replace_directory win32=5 access denied'
+    extract_failure = '10:06 attempt=2 op=extract archive_status=5 extraction aborted'
+    log.write_text(f'{replace_failure}\n{extract_failure}\n', encoding='utf-8')
+    observed = WindowsCollector(cfg).text_logs('orders', str(log), lines=10)
+    assert observed['payload']['lines'] == [replace_failure, extract_failure]
+    process = evidence(target_id=cfg.target_id, operation='processes', payload={
+        'service': 'orders', 'processes': [{'name': 'orders.exe', 'pid': 123}], 'matched_count': 1})
+    current = state()
+    current.update(input='安装目录替换失败，随后解包也失败', raw_evidence=[
+        ('installer log', json.dumps(observed)), ('process list', json.dumps(process))],
+        target_resolution={'status': 'resolved', 'allowed_services': ['orders'], 'allowed_dependencies': []})
+    refs = [inv.Citation(evidence_id='e1.1', quote=replace_failure),
+            inv.Citation(evidence_id='e1.1', quote=extract_failure),
+            inv.Citation(evidence_id='e2.1', quote='"pid": 123')]
+    proposal = decision(next_check='', next_tools=[], next_arguments=None, supporting_evidence=refs,
+                        scope='本次安装尝试', **(
+        {'outcome': 'root_cause', 'conclusion_level': 'confirmed_cause', 'root_cause': '同名进程占用目录'}
+        if claim == 'occupancy' else {'outcome': 'healthy', 'conclusion_level': 'healthy_within_scope'}))
+    result = decide(current, proposal)
+    assert result['diagnosis']['kind'] not in {'healthy_within_scope', 'confirmed_cause'}
+    assert '根因：同名进程占用目录' not in result['response']
+
+
 def test_process_application_does_not_query_windows_service_manager(tmp_path, monkeypatch):
     cfg, _ = _config(tmp_path)
     path = tmp_path / 'probe.toml'
@@ -741,3 +775,26 @@ def test_missing_http_probe_auth_stays_unknown_until_local_config_recovers(tmp_p
     observation = poll_probe_check(probe, 'database', check)
     assert classify_up_samples(observation, datetime.now(timezone.utc), 120)[0] == 'healthy'
     assert http.call_count == 1
+
+
+@pytest.mark.parametrize('outcome', ['snapshot', 'unavailable'])
+def test_network_snapshot_is_fixed_readonly_and_keeps_unknown_proxy(tmp_path, monkeypatch, outcome):
+    cfg, _ = _config(tmp_path)
+    output = subprocess.CompletedProcess([], 0, '{"interfaces":[{"adapter":"无线网卡","addresses":["192.0.2.4"]}],"proxy_enabled":null}')
+    run = Mock(return_value=output) if outcome == 'snapshot' else Mock(side_effect=subprocess.TimeoutExpired('powershell.exe', 8))
+    monkeypatch.setattr(subprocess, 'run', run)
+    collector = WindowsCollector(cfg)
+    with pytest.raises(ProbeConfigError, match='no parameters'):
+        collector.collect('network', {'host': 'unregistered-host'})
+    run.assert_not_called()
+    record = collector.collect('network', {})
+    assert record['target_id'] == cfg.target_id and record['operation'] == 'network'
+    command = run.call_args.args[0]
+    assert command[0] == 'powershell.exe' and 'Get-NetIPConfiguration' in command[-1]
+    assert 'ProxyServer' not in command[-1] and 'unregistered-host' not in command[-1]
+    assert run.call_args.kwargs['timeout'] == 8 and run.call_args.kwargs['encoding'] == 'utf-8'
+    if outcome == 'snapshot':
+        assert record['payload']['interfaces'][0]['adapter'] == '无线网卡'
+        assert record['payload']['proxy_enabled'] is None
+    else:
+        assert record['payload'] == {'error': 'network_configuration_unavailable'}

@@ -372,23 +372,25 @@ def test_readiness_failure_is_not_hidden_by_liveness_success(monkeypatch):
 
 
 @pytest.mark.parametrize('ports', ['0', '65536', '80,nope', '', '80,8080/tcp', '²'])
-def test_invalid_port_list_is_recoverable_and_does_not_probe(monkeypatch, ports):
+@pytest.mark.asyncio
+async def test_invalid_port_list_is_recoverable_and_does_not_probe(monkeypatch, ports):
     from unittest.mock import Mock
     from mcp_servers import monitor_server
     probe = Mock(return_value={'port': 80, 'open': True, 'status': 'open'})
     monkeypatch.setattr(monitor_server, 'tcp_connect', probe)
-    result = monitor_server.check_ports.fn('localhost', ports)
+    result = await monitor_server.check_ports.fn('localhost', ports)
     assert result.get('data_source') == 'unavailable'
     assert result.get('error') and result.get('summary')
     probe.assert_not_called()
 
 
-def test_port_list_repeated_entry_is_probed_once(monkeypatch):
+@pytest.mark.asyncio
+async def test_port_list_repeated_entry_is_probed_once(monkeypatch):
     from unittest.mock import Mock
     from mcp_servers import monitor_server
     probe = Mock(side_effect=lambda host, port, timeout: {'port': port, 'open': True, 'status': 'open'})
     monkeypatch.setattr(monitor_server, 'tcp_connect', probe)
-    result = monitor_server.check_ports.fn('localhost', '80, 80, 443')
+    result = await monitor_server.check_ports.fn('localhost', '80, 80, 443')
     assert result['ports'] == [80, 443]
     assert probe.call_count == 2
 
@@ -449,15 +451,16 @@ def test_invalid_headers_do_not_send_changed_request(monkeypatch, headers):
 
 
 @pytest.mark.parametrize('statuses', [('error',), ('refused', 'error')])
-def test_port_summary_does_not_hide_failed_measurements(monkeypatch, statuses):
+@pytest.mark.asyncio
+async def test_port_summary_does_not_hide_failed_measurements(monkeypatch, statuses):
     from mcp_servers import monitor_server
     from scripts.probes import probe_site
     results = [{'port': 80 + i, 'open': False, 'status': status, 'hint': 'DNS failure'}
                for i, status in enumerate(statuses)]
     ports = ','.join(str(result['port']) for result in results)
     for module in (monitor_server, probe_site):
-        monkeypatch.setattr(module, 'tcp_connect', Mock(side_effect=results))
-    result = monitor_server.check_ports.fn('bad-host', ports)
+        monkeypatch.setattr(module, 'tcp_connect', Mock(side_effect=lambda host, port, timeout: next(r for r in results if r["port"] == port)))
+    result = await monitor_server.check_ports.fn('bad-host', ports)
     assert result.get('errors') and '均无监听' not in result['summary']
     cli_result, problem = probe_site._probe_ports('bad-host', ports, 1, True)
     assert problem and cli_result.get('errors')
@@ -487,3 +490,31 @@ def test_website_latency_includes_response_body(monkeypatch):
     result = probe_website('http://app.test/')
     assert result['response_ms'] == 4000
     assert '偏慢' in summarize_probe('http://app.test/', result)
+
+
+@pytest.mark.asyncio
+async def test_port_batch_keeps_completed_results_and_does_not_block_event_loop(monkeypatch):
+    import asyncio
+    import threading
+    from mcp_servers import monitor_server
+
+    started = threading.Event()
+    release = threading.Event()
+    monkeypatch.setattr(monitor_server, '_PORT_BATCH_TIMEOUT', 0.15)
+
+    def probe(host, port, timeout):
+        assert timeout == 4.0
+        if port == 81:
+            started.set()
+            release.wait(2)
+        return {'port': port, 'open': True, 'status': 'open'}
+
+    monkeypatch.setattr(monitor_server, 'tcp_connect', probe)
+    try:
+        result = await monitor_server.check_ports.fn('localhost', '81,80')
+        assert started.is_set() and not release.is_set()
+        assert result['batch_complete'] is False
+        assert result['open_ports'] == [80]
+        assert [r['status'] for r in result['results']] == ['not_completed', 'open']
+    finally:
+        release.set()

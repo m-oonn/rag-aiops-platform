@@ -1,0 +1,319 @@
+version: 1
+section: app
+rules:
+  - id: A01
+    name: 应用崩溃 / 进程退出
+    level: D
+    conclusion: 配置进程不在运行，且日志记录了退出或被杀
+    expression:
+      all:
+        - field: "h.process.present{default}"
+          op: "=="
+          value: false
+        - field: l.evidence.text
+          op: regex
+          value: "exited|killed|terminated|Application shutdown"
+
+  - id: A02
+    name: 未捕获异常
+    level: D
+    conclusion: 日志出现未捕获异常堆栈
+    expression:
+      field: l.evidence.text
+      op: regex
+      value: "Unhandled exception|NullPointerException|Traceback \\(most recent call last\\)|panic:"
+
+  - id: A03
+    name: 内存泄漏
+    level: I
+    conclusion: 进程常驻内存单调抬升且 GC 后堆不回落
+    expression:
+      all:
+        - field: m.mem.rss_growth_ratio
+          op: ">"
+          value: 0.2
+        - field: m.jvm.heap_after_gc_growth
+          op: ">"
+          value: 0
+
+  - id: A05
+    name: 死锁 / 活锁
+    level: D
+    conclusion: 日志出现死锁或线程阻塞环
+    expression:
+      field: l.evidence.text
+      op: regex
+      value: "Deadlock|deadlock detected|Found one Java-level deadlock|BLOCKED.*waiting to lock"
+
+  - id: A06
+    name: 线程池耗尽
+    level: D
+    conclusion: 线程池活跃数触顶，或出现 RejectedExecution
+    expression:
+      any:
+        - field: m.jvm.pool_used_ratio
+          op: ">="
+          value: 0.95
+        - field: l.evidence.text
+          op: regex
+          value: "RejectedExecutionException|Task rejected|pool is exhausted"
+
+  - id: A08
+    name: GC 停顿
+    level: I
+    conclusion: GC 停顿 P99 超过 500ms，或 30 分钟内出现 Full GC
+    expression:
+      any:
+        - field: m.jvm.gc_pause_p99_ms
+          op: ">"
+          value: 500
+        - field: m.jvm.full_gc_delta
+          op: ">"
+          value: 0
+
+  - id: A09
+    name: CPU 死循环
+    level: I
+    conclusion: 单线程占满 CPU 且日志静默
+    expression:
+      all:
+        - field: m.cpu.util
+          agg: consecutive
+          n: 3
+          op: ">="
+          value: 95
+        - field: h.process.top_thread_cpu
+          op: ">="
+          value: 90
+
+  - id: A11
+    name: 配置错误（配置值被拒绝）
+    level: D
+    conclusion: 运行态配置与期望不一致，且日志明确指出该值被拒绝
+    expression:
+      all:
+        - field: h.config.mismatch
+          op: "=="
+          value: true
+        - field: l.evidence.text
+          op: regex
+          value: "invalid value|value rejected|not allowed|must be|expected .* but|配置.*不合法"
+
+  - id: A13
+    name: 序列化 / 反序列化错误
+    level: D
+    conclusion: 日志出现序列化或报文解析异常
+    expression:
+      field: l.evidence.text
+      op: regex
+      value: "SerializationException|JsonParseException|Deserialize|Unmarshal|JSONDecodeError|pickle.UnpicklingError"
+
+  - id: A17
+    name: 重试风暴
+    level: I
+    conclusion: 重试请求占比超过 3 倍放大
+    expression:
+      field: m.retry.ratio
+      op: ">"
+      value: 3
+
+  - id: A24
+    name: 启动失败（依赖未就绪）
+    level: D
+    conclusion: 启动失败，且登记依赖的 TCP 探测不通
+    expression:
+      all:
+        - field: l.evidence.text
+          op: regex
+          value: "failed to start|startup failed|Application run failed|启动失败"
+        - field: p.dep.any_tcp_failed
+          op: "=="
+          value: true
+
+  - id: A26
+    name: 类加载冲突（jar hell）
+    level: D
+    conclusion: 日志出现 NoSuchMethodError / ClassNotFoundException
+    expression:
+      field: l.evidence.text
+      op: regex
+      value: "NoSuchMethodError|ClassNotFoundException|NoClassDefFoundError|LinkageError"
+
+  - id: A04
+    name: 线程泄漏
+    level: I
+    conclusion: 线程数在 30 分钟内单调增长
+    expression:
+      field: m.jvm.thread_count
+      agg: rate
+      op: ">"
+      value: 0
+
+  - id: A07
+    name: 队列积压
+    level: I
+    conclusion: 应用内部队列持续增长
+    expression:
+      all:
+        - field: m.queue.size
+          agg: delta
+          op: ">"
+          value: 0
+        - field: m.queue.size
+          agg: last
+          op: ">"
+          value: 1000
+
+  - id: A10
+    name: 连接未关闭 / 泄漏
+    level: I
+    conclusion: 文件句柄或连接数在 1 小时内单调增长
+    expression:
+      field: m.fd.used
+      agg: rate
+      op: ">"
+      value: 0
+
+  - id: A12
+    name: 依赖版本不兼容
+    level: D
+    conclusion: 依赖版本变化后窗口内出现不兼容错误
+    expression:
+      all:
+        - field: c.deploy.dep_changed
+          op: "=="
+          value: true
+        - field: l.evidence.text
+          op: regex
+          value: "NoSuchMethod|incompatible|binary incompatib|UnsupportedClassVersion"
+
+  - id: A14
+    name: 编码问题（乱码）
+    level: D
+    conclusion: 响应体乱码比例大于 0，且字符集与期望不符
+    expression:
+      all:
+        - field: p.http.mojibake_ratio
+          op: ">"
+          value: 0
+        - field: p.http.charset_ok
+          op: "=="
+          value: false
+
+  - id: A15
+    name: 时区问题
+    level: D
+    conclusion: 时区配置与期望不符，且业务时间偏移
+    expression:
+      all:
+        - field: h.clock.timezone_ok
+          op: "=="
+          value: false
+        - field: h.clock.biz_time_shift_min
+          op: ">"
+          value: 1
+
+  - id: A16
+    name: 幂等性缺失
+    level: D
+    conclusion: 同一业务唯一键在窗口内出现重复记录
+    expression:
+      field: x.biz.dup_key_count
+      op: ">"
+      value: 0
+
+  - id: A18
+    name: 熔断器误触发
+    level: D
+    conclusion: 熔断打开，但当前错误率低于阈值（误熔断）
+    expression:
+      all:
+        - field: m.circuit.state
+          op: "=="
+          value: OPEN
+        - field: m.http.error_rate
+          op: "<"
+          value: 0.05
+
+  - id: A19
+    name: 降级逻辑缺陷
+    level: D
+    conclusion: 降级生效且降级结果被业务断言判定为错误
+    expression:
+      all:
+        - field: m.fallback.active
+          op: "=="
+          value: true
+        - field: x.biz.result_error
+          op: "=="
+          value: true
+
+  - id: A20
+    name: 缓存与 DB 不一致
+    level: D
+    conclusion: 同一键的缓存值与数据库值不一致
+    expression:
+      field: x.cache.db_mismatch_count
+      op: ">"
+      value: 0
+
+  - id: A21
+    name: 业务逻辑错误
+    level: D
+    conclusion: 业务断言失败，但服务可用且无异常
+    expression:
+      all:
+        - field: x.biz.assert_failed
+          op: "=="
+          value: true
+        - field: p.http.status
+          op: ">="
+          value: 200
+        - field: p.http.status
+          op: "<"
+          value: 300
+
+  - id: A22
+    name: 状态机卡死
+    level: D
+    conclusion: 业务状态在窗口内不推进且停留时长超阈值
+    expression:
+      all:
+        - field: x.biz.state_stuck
+          op: "=="
+          value: true
+        - field: x.biz.state_age_min
+          op: ">"
+          value: 30
+
+  - id: A23
+    name: 会话丢失
+    level: D
+    conclusion: 会话未命中数在窗口内增长
+    expression:
+      field: x.session.miss_delta
+      agg: delta
+      op: ">"
+      value: 0
+
+  - id: A25
+    name: 优雅停机失败
+    level: D
+    conclusion: 停机过程中出现请求丢失
+    expression:
+      field: p.http.dropped_during_shutdown
+      op: ">"
+      value: 0
+
+  - id: A27
+    name: 许可证过期
+    level: D
+    conclusion: 许可证过期，或启动日志报告 license expired
+    expression:
+      any:
+        - field: x.license.expired
+          op: "=="
+          value: true
+        - field: l.evidence.text
+          op: regex
+          value: "license expired|LicenseExpired|licence has expired"

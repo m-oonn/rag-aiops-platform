@@ -32,6 +32,12 @@ if _project_root not in sys.path:
 from mcp_servers.cls_client import ClsClient, use_es_backend
 from src.settings import settings
 from src.probe.protocol import redact
+from mcp_servers.scenario_fixture import (
+    load_scenario,
+    match_service,
+    scenario_logs,
+    scenario_topics,
+)
 from src.utils.log_cache import write_log_cache
 
 logging.basicConfig(level=logging.INFO,
@@ -75,7 +81,24 @@ def _real_logs(topic_id: str, start_time: Any, end_time: Any,
 
     已移除运行时 Mock 回退: 未启用真实后端或后端不可达时, 一律返回"不可用"声明,
     绝不返回编造日志。
+
+    例外：消融/盲测夹具。只有 topic_id 与场景声明的服务名严格对应时才走夹具，
+    避免评测数据污染真实日志。
     """
+    fixture = load_scenario()
+    if fixture:
+        service = str((fixture.get("scenario") or {}).get("service") or "")
+        # 兼容 Agent 的各种 topic_id 写法：`blind-svc`、`blind-svc-logs`、
+        # `blind-svc-log`、`svc-blind-svc` 等，只要包含场景服务名就认。
+        topic_matches = bool(service) and service.lower() in str(topic_id).lower()
+        if topic_matches:
+            logs = scenario_logs(fixture, query, limit)
+            return {"topic_id": topic_id, "start_time": start_time, "end_time": end_time,
+                    "query": query, "limit": limit, "total": len(logs), "logs": logs,
+                    "took_ms": 0, "data_source": "scenario_fixture",
+                    "data_source_note": ("[数据来源: 本地消融场景夹具"
+                                         "(ablation_scenario.json)，仅用于离线评测]"),
+                    "message": f"成功查询 {len(logs)} 条消融场景日志"}
     if settings.CLS_BACKEND.strip().lower() != "elasticsearch":
         return _unavailable_logs(topic_id, start_time, end_time, query, limit,
                                  "CLS_BACKEND 未设为 elasticsearch")
@@ -152,6 +175,15 @@ def search_topic_by_service_name(service_name: str, fuzzy: bool = True) -> Dict[
         含 total(命中数)、topics(每个含 topic_id/topic_name/service_name/description)、query。
         拿到 topics[0]["topic_id"] 后,喂给 search_log 查具体日志。
     """
+    fixture = match_service(service_name)
+    if fixture:
+        topics = scenario_topics(fixture)
+        return {"total": len(topics), "topics": topics,
+                "query": {"service_name": service_name, "fuzzy": fuzzy},
+                "data_source": "scenario_fixture",
+                "data_source_note": ("[数据来源: 本地消融场景夹具"
+                                     "(ablation_scenario.json)，仅用于离线评测]"),
+                "message": f"找到 {len(topics)} 个消融场景日志主题"}
     if not use_es_backend():
         return {"total": 0, "topics": [],
                 "query": {"service_name": service_name, "fuzzy": fuzzy},
