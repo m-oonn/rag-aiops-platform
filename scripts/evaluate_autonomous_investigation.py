@@ -20,13 +20,19 @@ FLASH_PRICING = {
     'source': 'https://api-docs.deepseek.com/zh-cn/quick_start/pricing',
     'basis': 'Flash peak, cache miss; official legacy v4-flash alias billed as Flash',
 }
-ALIYUN_FLASH_MODEL = 'deepseek-v4.1-flash-1017'
 ALIYUN_FLASH_BASE = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
+ALIYUN_PRICING_SOURCE = 'https://help.aliyun.com/zh/model-studio/model-pricing'
 ALIYUN_FLASH_PRICING = {
-    'input_cny_per_million': 2, 'output_cny_per_million': 8,
-    'verified_on': '2026-11-03',
-    'source': 'https://help.aliyun.com/zh/model-studio/model-pricing',
-    'basis': 'DashScope Beijing, peak, cache miss; deepseek-v4.1-flash-1017',
+    'deepseek-v4.1-flash-1017': {
+        'input_cny_per_million': 2, 'output_cny_per_million': 8,
+        'verified_on': '2026-11-03', 'source': ALIYUN_PRICING_SOURCE,
+        'basis': 'DashScope Beijing, peak, cache miss; deepseek-v4.1-flash-1017',
+    },
+    'deepseek-v4.1-flash-1214': {
+        'input_cny_per_million': 2, 'output_cny_per_million': 8,
+        'verified_on': '2026-12-17', 'source': ALIYUN_PRICING_SOURCE,
+        'basis': 'DashScope Beijing, peak, cache miss; deepseek-v4.1-flash-1214',
+    },
 }
 
 
@@ -49,7 +55,6 @@ class PaidRequestBudget:
                  allow_unpriced_models=False, max_requests=None, run_max_requests=None, api_base=None,
                  fallback_api_base=None, fallback_model=None):
         self.api_base = (api_base or 'https://api.deepseek.com').rstrip('/')
-        self.pricing = ALIYUN_FLASH_PRICING if self.api_base == ALIYUN_FLASH_BASE else FLASH_PRICING
         candidate_fallback = (fallback_api_base or '').rstrip('/')
         self.fallback_api_base = (candidate_fallback if candidate_fallback == 'https://api.deepseek.com'
                                   and fallback_model in {'deepseek-v4-flash', 'deepseek-flash'} else None)
@@ -108,13 +113,14 @@ class PaidRequestBudget:
                              and endpoint is not None)
         official_primary = (endpoint == self.api_base
                             and endpoint in {'https://api.deepseek.com', 'https://api.deepseek.com/v1'})
-        if primary_aliyun and model != ALIYUN_FLASH_MODEL:
-            self.reject(body, 'model_not_allowed', 'Aliyun evaluation is locked to the selected model')
-        priced_model = ((primary_aliyun and model == ALIYUN_FLASH_MODEL)
-            or (official_fallback)
-            or (official_primary
-                and model in {'deepseek-v4-flash', 'deepseek-flash'}))
-        if not priced_model and not self.allow_unpriced_models:
+        rates = None
+        if primary_aliyun:
+            rates = ALIYUN_FLASH_PRICING.get(model)
+            if rates is None:
+                self.reject(body, 'model_not_allowed', 'Aliyun evaluation requires an approved model')
+        elif official_fallback or (official_primary and model in {'deepseek-v4-flash', 'deepseek-flash'}):
+            rates = FLASH_PRICING
+        if rates is None and not self.allow_unpriced_models:
             self.reject(body, 'unpriced_model', 'Pricing not verified for configured model')
         if self.max_requests is not None and len(self.ledger) >= self.max_requests:
             self.reject(body, 'max_requests', 'Model request cap reached')
@@ -125,9 +131,8 @@ class PaidRequestBudget:
         body.pop('max_completion_tokens', None)
         body['max_tokens'] = output_upper
         body['stream'] = False
-        rates = ALIYUN_FLASH_PRICING if primary_aliyun else FLASH_PRICING
         reserve = (input_upper * rates['input_cny_per_million']
-                   + output_upper * rates['output_cny_per_million']) / 1_000_000 if priced_model else 0.0
+                   + output_upper * rates['output_cny_per_million']) / 1_000_000 if rates is not None else 0.0
         if (self.run_limit_cny is not None
                 and self.reserved - self.inherited_reserved + reserve > self.run_limit_cny):
             self.reject(body, 'per_run_cost_limit', 'Per-run reservation limit reached')
@@ -137,8 +142,8 @@ class PaidRequestBudget:
         self.reserved += reserve
         row = {'number':len(self.ledger)+1,'model':model,'api_base':endpoint,'input_token_upper':input_upper,
                'output_token_upper':output_upper,'reserved_cny':reserve,'status':'reserved',
-               'pricing_verified': priced_model}
-        if priced_model:
+               'pricing_verified': rates is not None}
+        if rates is not None:
             row.update(pricing=dict(rates), reservation_upper_cny=reserve)
         self.ledger.append(row)
         self.save()
@@ -164,7 +169,7 @@ class PaidRequestBudget:
             'blocked_requests': self.blocked_requests,
             'request_limits': self.request_limits(),
             'rate_basis':'New priced rows use per-row CNY peak rates; historical rates and unknown costs remain unchanged',
-            'pricing_source': self.pricing['source'],
+            'pricing_source': ALIYUN_PRICING_SOURCE if self.api_base == ALIYUN_FLASH_BASE else FLASH_PRICING['source'],
         },ensure_ascii=False,indent=2),encoding='utf-8')
 
     def cost_summary(self, start_index=0):

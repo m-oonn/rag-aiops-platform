@@ -66,8 +66,8 @@ class Settings(BaseSettings):
     LLM_MODEL: str = "deepseek-v4.1-flash-1017"  # RAG默认模型；可用性以所选供应商实测为准
     # Agent使用OpenAI兼容工厂；默认值不代表供应商当前提供该模型或存在免费额度。
     # 普通问答与Agent默认统一阿里云 DeepSeek；实验profile仍可独立覆盖。
-    AGENT_MODEL: str = "deepseek-v4.1-flash-1017"  # Agent主推理；实际兼容性需按供应商验证
-    AGENT_MODEL_SIMPLE: str = "deepseek-v4.1-flash-1017"  # 简单意图、分类与路由
+    AGENT_MODEL: str = "deepseek-v4.1-flash-1214"  # Agent主推理；实际兼容性需按供应商验证
+    AGENT_MODEL_SIMPLE: str = "deepseek-v4.1-flash-1214"  # 简单意图、分类与路由
 
     # —— Agent 是否关闭模型 thinking 模式(2026-10-10 新增)——
     # 背景: DeepSeek thinking 模型拒绝"强制 tool_choice",导致 with_structured_output
@@ -81,7 +81,7 @@ class Settings(BaseSettings):
     # 可理解同义词、否定句与隐含证据（修复对抗测试 synonym_blind / negation_trap）。
     # 默认关闭：保证单测确定性；开启后 LLM 不可用/失败会自动降级到规则关键词。
     ENABLE_LLM_EVIDENCE_JUDGE: bool = False
-    EVIDENCE_LLM_MODEL: str = "deepseek-v4.1-flash-1017"  # 仅裁判开关启用时使用
+    EVIDENCE_LLM_MODEL: str = "deepseek-v4.1-flash-1214"  # 仅裁判开关启用时使用
 
     # 前端RAG模型白名单与显示名逐项对应；不表示当前供应商可用性或免费额度。
     AVAILABLE_MODELS: str = (

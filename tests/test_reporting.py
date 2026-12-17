@@ -565,7 +565,7 @@ async def test_report_http_is_in_evaluation_budget_and_degradation_is_preserved(
     monkeypatch.setattr(settings, 'LLM_FALLBACK_API_KEY', 'offline-test-key')
     monkeypatch.setattr(settings, 'LLM_FALLBACK_API_BASE', 'https://api.deepseek.com')
     monkeypatch.setattr(settings, 'LLM_FALLBACK_ENABLED', True)
-    monkeypatch.setenv('AGENT_MODEL', 'deepseek-v4.1-flash-1017')
+    monkeypatch.setenv('AGENT_MODEL', 'deepseek-v4.1-flash-1214')
     for module in [planner, executor]:
         monkeypatch.setattr(module, 'load_agent_tools', module.load_agent_tools)
     monkeypatch.setattr(executor, '_tools_cache', {})
@@ -576,7 +576,7 @@ async def test_report_http_is_in_evaluation_budget_and_degradation_is_preserved(
         body = json.loads(request.content)
         network.append(body)
         assert body['max_tokens'] == 1024 and body['stream'] is False
-        assert body['model'] == 'deepseek-v4.1-flash-1017'
+        assert body['model'] == 'deepseek-v4.1-flash-1214'
         if mode == 'primary_transient':
             return httpx.Response(503, json={'error': {'message': 'offline unavailable'}})
         projection = json.loads(body['messages'][-1]['content'])

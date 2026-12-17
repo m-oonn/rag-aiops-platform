@@ -97,6 +97,7 @@ def test_full_example_has_no_missing_unknown_or_duplicate_fields():
     cfg = Settings(_env_file=root / '.env.example')
     assert cfg.INVESTIGATION_PROTECTION_STEPS == 2
     assert values['LLM_API_KEY'] == 'sk-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
+    assert values['AGENT_MODEL'] == values['AGENT_MODEL_SIMPLE'] == values['EVIDENCE_LLM_MODEL'] == 'deepseek-v4.1-flash-1214'
 
 
 def test_static_scan_includes_dynamic_settings_and_direct_environment(tmp_path):
@@ -115,8 +116,8 @@ def test_aliyun_defaults_are_consistent_without_private_env(monkeypatch):
         monkeypatch.delenv(key, raising=False)
     cfg = Settings(_env_file=None)
     assert cfg.LLM_API_BASE == 'https://dashscope.aliyuncs.com/compatible-mode/v1'
-    assert cfg.LLM_MODEL == cfg.AGENT_MODEL == cfg.AGENT_MODEL_SIMPLE == cfg.EVIDENCE_LLM_MODEL == 'deepseek-v4.1-flash-1017'
-    assert cfg.AVAILABLE_MODELS == 'deepseek-v4.1-flash-1017'
+    assert cfg.AGENT_MODEL == cfg.AGENT_MODEL_SIMPLE == cfg.EVIDENCE_LLM_MODEL == 'deepseek-v4.1-flash-1214'
+    assert cfg.LLM_MODEL == cfg.AVAILABLE_MODELS == 'deepseek-v4.1-flash-1017'
     assert cfg.AGENT_DISABLE_THINKING
 
 
@@ -124,7 +125,7 @@ def test_rag_and_agent_factories_share_aliyun_provider_without_network(monkeypat
     from src.settings import settings
     from src.llm import llm_client as rag
     from src.agent import aiops_llm as agent
-    for name, value in {'LLM_MODEL': 'deepseek-v4.1-flash-1017', 'AGENT_MODEL': 'deepseek-v4.1-flash-1017',
+    for name, value in {'LLM_MODEL': 'deepseek-v4.1-flash-1017', 'AGENT_MODEL': 'deepseek-v4.1-flash-1214',
                         'LLM_API_BASE': 'https://dashscope.aliyuncs.com/compatible-mode/v1', 'LLM_API_KEY': 'synthetic-test-key',
                         'AGENT_DISABLE_THINKING': False, 'AVAILABLE_MODELS': 'deepseek-v4.1-flash-1017',
                         'LLM_FALLBACK_ENABLED': False}.items():
@@ -138,8 +139,10 @@ def test_rag_and_agent_factories_share_aliyun_provider_without_network(monkeypat
     assert client._get_llm('deepseek-v4-flash', temperature=0) is factory.return_value
     agent.create_agent_llm()
     assert factory.call_count == 3
+    assert [call.kwargs['model'] for call in factory.call_args_list] == [
+        'deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1214',
+    ]
     for call in factory.call_args_list:
-        assert call.kwargs['model'] == 'deepseek-v4.1-flash-1017'
         assert call.kwargs['base_url'] == 'https://dashscope.aliyuncs.com/compatible-mode/v1'
         assert call.kwargs['api_key'] == 'synthetic-test-key'
         assert call.kwargs['extra_body'] is None

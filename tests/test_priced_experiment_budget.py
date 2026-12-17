@@ -21,7 +21,8 @@ def test_pricing_is_bound_to_provider_and_selected_model(tmp_path, base, model, 
     assert not budget.ledger and budget.blocked_requests[-1]['sent'] is False
 
 
-def test_aliyun_inherits_history_and_enforces_currency_limits(tmp_path):
+@pytest.mark.parametrize('model', ['deepseek-v4.1-flash-1017', 'deepseek-v4.1-flash-1214'])
+def test_aliyun_inherits_history_and_enforces_currency_limits(tmp_path, model):
     budget = PaidRequestBudget(tmp_path, api_base='https://dashscope.aliyuncs.com/compatible-mode/v1',
         limit_cny=24.453038, run_limit_cny=0.001)
     old = {'number': 1, 'model': 'deepseek-v4-flash', 'reserved_cny': 14.453038, 'pricing_verified': False}
@@ -29,15 +30,16 @@ def test_aliyun_inherits_history_and_enforces_currency_limits(tmp_path):
     budget.inherited_requests = 1
     budget.inherited_reserved = budget.reserved = old['reserved_cny']
     with pytest.raises(EvaluationBudgetExceeded) as error:
-        budget.reserve({'model': 'deepseek-v4.1-flash-1017'})
+        budget.reserve({'model': model})
     assert error.value.reason_code == 'per_run_cost_limit'
     assert budget.ledger == [old]
     budget.run_limit_cny = 5
-    row = budget.reserve({'model': 'deepseek-v4.1-flash-1017'})
+    row = budget.reserve({'model': model})
     row.update(http_status=200, usage={'prompt_tokens': 100, 'completion_tokens': 10})
     budget.save()
     assert row['reserved_cny'] == pytest.approx(0.00028)
     assert 'help.aliyun.com' in row['pricing']['source']
+    assert model in row['pricing']['basis']
     assert budget.ledger[0] == old
     assert budget.max_requests is budget.run_max_requests is None
 

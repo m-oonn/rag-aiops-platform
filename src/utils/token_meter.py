@@ -20,6 +20,7 @@
 单价表（人民币/百万 token，2026-10-09 查证 DeepSeek 官方定价页并折算）：
     deepseek-v4-flash: 输入 ¥1.0 / 输出 ¥2.8      （$0.14 / $0.39，按 1USD≈7.1CNY）
     deepseek-v4-pro  : 输入 ¥3.1 / 输出 ¥6.2      （$0.435 / $0.87）
+    deepseek-v4.1-flash-1214（阿里云北京忙时）: 输入 ¥2 / 输出 ¥8
     deepseek-chat/reasoner（旧别名，已下线，仅兜底）: 同 flash
     未知模型 → 按 flash 单价估算（并在汇总里标注"估算"）
 """
@@ -32,6 +33,7 @@ from langchain_core.callbacks import BaseCallbackHandler
 
 # 人民币 / 百万 token（2026-10-09 查证；改价时更新这里）
 _PRICE_CNY_PER_M: Dict[str, Dict[str, float]] = {
+    "deepseek-v4.1-flash-1214": {"in": 2.0, "out": 8.0},  # 阿里云百炼，2026-12-17 核对
     "deepseek-v4-flash": {"in": 1.0, "out": 2.8},
     "deepseek-v4-pro": {"in": 3.1, "out": 6.2},
     "deepseek-chat": {"in": 1.0, "out": 2.8},
